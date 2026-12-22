@@ -10,6 +10,10 @@ import { WebBtManager } from './webbt.js';
  * @typedef {import('./client.js').BleScanSnapshot} BleScanSnapshot
  */
 
+const KMH_TO_MPH = 0.621371192;
+const M_TO_MI = 1 / 1609.344;
+const KG_TO_LB = 2.20462262;
+
 /**
  * @param {number} seconds
  */
@@ -228,12 +232,16 @@ export class GtbApp extends LitElement {
    * @param {string} field
    * @param {number} serverValue
    * @param {Event} event
+   * @param {number} [scaleToServer]
    */
-  #commitNumber(field, serverValue, event) {
+  #commitNumber(field, serverValue, event, scaleToServer = 1) {
     this.#editingNumberField = null;
     const val = this.#numValue(event);
-    if (Number.isFinite(val) && val !== serverValue) {
-      this.patchControl({ [field]: val });
+    if (Number.isFinite(val)) {
+      const nextVal = val * scaleToServer;
+      if (Math.abs(nextVal - serverValue) > 1e-4) {
+        this.patchControl({ [field]: nextVal });
+      }
     }
   }
 
@@ -619,12 +627,25 @@ export class GtbApp extends LitElement {
     const mockBrake = this.#sliderVal('mock_brake', ctrl?.mock_brake ?? 0);
     const mockHr = this.#sliderVal('mock_hr', ctrl?.mock_hr ?? 0);
     const mockSteer = this.#sliderVal('mock_steer_deg', ctrl?.mock_steer_deg ?? 0);
+    const steerDeadband = this.#sliderVal('steer_deadband_deg', ctrl?.steer_deadband_deg ?? 1.5);
+    const steerScale = this.#sliderVal('steer_scale', ctrl?.steer_scale ?? 1.0);
     const mockGrade = this.#sliderVal('mock_grade_pct', ctrl?.mock_grade_pct ?? 0);
     const trainerDiff = this.#sliderVal(
       'trainer_difficulty_pct',
       ctrl?.trainer_difficulty_pct ?? 100,
     );
     const slopeScale = this.#sliderVal('slope_scale', ctrl?.slope_scale ?? 0.5);
+    const isImperial = (ctrl?.units ?? 'metric') === 'imperial';
+    const speedFactor = isImperial ? KMH_TO_MPH : 1;
+    const speedUnit = isImperial ? 'mph' : 'km/h';
+    const distVal = isImperial ? (snap?.distance_m ?? 0) * M_TO_MI : (snap?.distance_m ?? 0) / 1000;
+    const distUnit = isImperial ? 'mi' : 'km';
+    const riderDisplayWeight = isImperial
+      ? Number(((ctrl?.rider_weight_kg ?? 75) * KG_TO_LB).toFixed(1))
+      : (ctrl?.rider_weight_kg ?? 75);
+    const bikeDisplayWeight = isImperial
+      ? Number(((ctrl?.bike_weight_kg ?? 7.5) * KG_TO_LB).toFixed(1))
+      : (ctrl?.bike_weight_kg ?? 7.5);
 
     return html`
       <div class="shell">
@@ -658,6 +679,14 @@ export class GtbApp extends LitElement {
               GAME: ${snap?.game_state ?? 'WAIT'}
             </span>
             ${snap?.recording ? html`<span class="badge ok">REC</span>` : null}
+            <button
+              type="button"
+              class="compact ghost"
+              data-testid="btn-toggle-units"
+              @click=${() => this.patchControl({ units: isImperial ? 'metric' : 'imperial' })}
+            >
+              ${isImperial ? 'Units: Imperial' : 'Units: Metric'}
+            </button>
             <button type="button" class="compact ghost" @click=${this.#openHelp}>Hotkeys</button>
           </div>
         </header>
@@ -687,10 +716,10 @@ export class GtbApp extends LitElement {
             <article class="telemetry-cell primary">
               <span class="metric-label">Virtual Speed</span>
               <div class="metric-value" data-testid="val-speed">
-                ${(snap?.target_speed_kmh ?? 0).toFixed(1)}<span class="metric-unit">km/h</span>
+                ${((snap?.target_speed_kmh ?? 0) * speedFactor).toFixed(1)}<span class="metric-unit">${speedUnit}</span>
               </div>
               <span class="metric-sub">
-                In-game: ${(snap?.actual_speed_kmh ?? 0).toFixed(1)} km/h
+                In-game: ${((snap?.actual_speed_kmh ?? 0) * speedFactor).toFixed(1)} ${speedUnit}
               </span>
             </article>
           </div>
@@ -728,7 +757,7 @@ export class GtbApp extends LitElement {
             <article class="telemetry-cell">
               <span class="metric-label">Ride</span>
               <div class="metric-value" data-testid="val-distance">
-                ${((snap?.distance_m ?? 0) / 1000).toFixed(2)}<span class="metric-unit">km</span>
+                ${distVal.toFixed(2)}<span class="metric-unit">${distUnit}</span>
               </div>
               <span class="metric-sub">
                 ${formatDuration(snap?.elapsed_s ?? 0)} · ${snap?.trackpoints ?? 0} pts
@@ -1086,6 +1115,40 @@ export class GtbApp extends LitElement {
                 </div>
               </div>
 
+              <div class="fields-2col">
+                <div class="control-row">
+                  <div class="control-head">
+                    <label for="steer-deadband">Deadband</label>
+                    <span class="control-readout">${steerDeadband.toFixed(1)}°</span>
+                  </div>
+                  <input
+                    id="steer-deadband"
+                    type="range"
+                    min="0"
+                    max="15"
+                    step="0.5"
+                    .value=${String(steerDeadband)}
+                    @input=${(/** @type {Event} */ e) => this.#patchSlider('steer_deadband_deg', e)}
+                  />
+                </div>
+
+                <div class="control-row">
+                  <div class="control-head">
+                    <label for="steer-scale">Scale</label>
+                    <span class="control-readout">${steerScale.toFixed(2)}×</span>
+                  </div>
+                  <input
+                    id="steer-scale"
+                    type="range"
+                    min="0.1"
+                    max="3"
+                    step="0.05"
+                    .value=${String(steerScale)}
+                    @input=${(/** @type {Event} */ e) => this.#patchSlider('steer_scale', e)}
+                  />
+                </div>
+              </div>
+
               ${
                 mockSterzo
                   ? html`
@@ -1212,6 +1275,23 @@ export class GtbApp extends LitElement {
                 </select>
               </div>
 
+              <div class="control-row">
+                <label for="autopilot-mode">Autopilot Mode</label>
+                <select
+                  id="autopilot-mode"
+                  .value=${ctrl?.autopilot_mode ?? 'native_ai'}
+                  @change=${(/** @type {Event} */ e) =>
+                    this.patchControl({
+                      autopilot_mode: /** @type {'road_follower' | 'native_ai'} */ (
+                        /** @type {HTMLSelectElement} */ (e.currentTarget).value
+                      ),
+                    })}
+                >
+                  <option value="native_ai">Native AI (GTA Drive Task)</option>
+                  <option value="road_follower">Road Follower (Steer Bias)</option>
+                </select>
+              </div>
+
               <div class="toggle-grid-3">
                 <button
                   type="button"
@@ -1284,14 +1364,14 @@ export class GtbApp extends LitElement {
               <div class="physics-body">
                 <div class="fields-2col">
                   <div class="control-row">
-                    <label for="rider-weight">Rider (kg)</label>
+                    <label for="rider-weight">Rider (${isImperial ? 'lb' : 'kg'})</label>
                     <input
                       id="rider-weight"
                       type="number"
-                      min="30"
-                      max="200"
+                      min=${isImperial ? '66' : '30'}
+                      max=${isImperial ? '440' : '200'}
                       step="0.5"
-                      .value=${this.#numberVal('rider_weight_kg', '#rider-weight', ctrl?.rider_weight_kg ?? 75)}
+                      .value=${this.#numberVal('rider_weight_kg', '#rider-weight', riderDisplayWeight)}
                       @focus=${() => {
                         this.#editingNumberField = 'rider_weight_kg';
                       }}
@@ -1299,18 +1379,23 @@ export class GtbApp extends LitElement {
                         this.#editingNumberField = null;
                       }}
                       @change=${(/** @type {Event} */ e) =>
-                        this.#commitNumber('rider_weight_kg', ctrl?.rider_weight_kg ?? 75, e)}
+                        this.#commitNumber(
+                          'rider_weight_kg',
+                          ctrl?.rider_weight_kg ?? 75,
+                          e,
+                          isImperial ? 1 / KG_TO_LB : 1,
+                        )}
                     />
                   </div>
                   <div class="control-row">
-                    <label for="bike-weight">Bike (kg)</label>
+                    <label for="bike-weight">Bike (${isImperial ? 'lb' : 'kg'})</label>
                     <input
                       id="bike-weight"
                       type="number"
-                      min="3"
-                      max="40"
+                      min=${isImperial ? '7' : '3'}
+                      max=${isImperial ? '88' : '40'}
                       step="0.5"
-                      .value=${this.#numberVal('bike_weight_kg', '#bike-weight', ctrl?.bike_weight_kg ?? 7.5)}
+                      .value=${this.#numberVal('bike_weight_kg', '#bike-weight', bikeDisplayWeight)}
                       @focus=${() => {
                         this.#editingNumberField = 'bike_weight_kg';
                       }}
@@ -1318,7 +1403,12 @@ export class GtbApp extends LitElement {
                         this.#editingNumberField = null;
                       }}
                       @change=${(/** @type {Event} */ e) =>
-                        this.#commitNumber('bike_weight_kg', ctrl?.bike_weight_kg ?? 7.5, e)}
+                        this.#commitNumber(
+                          'bike_weight_kg',
+                          ctrl?.bike_weight_kg ?? 7.5,
+                          e,
+                          isImperial ? 1 / KG_TO_LB : 1,
+                        )}
                     />
                   </div>
                 </div>

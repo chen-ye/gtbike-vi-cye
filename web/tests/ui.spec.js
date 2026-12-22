@@ -42,6 +42,23 @@ test('granular mock controls drive telemetry, grade override, Sterzo, and hotkey
   await page.locator('#mock-steer').fill('18');
   await page.locator('#mock-steer').dispatchEvent('input');
   await expect(page.getByTestId('val-steer')).toContainText('+18.0');
+
+  // Configurable Sterzo deadband & scaling factor affect live LX output.
+  await page.locator('#mock-steer').fill('6');
+  await page.locator('#mock-steer').dispatchEvent('input');
+  await page.locator('#steer-deadband').fill('8');
+  await page.locator('#steer-deadband').dispatchEvent('input');
+  await expect(page.getByTestId('val-steer')).toContainText('LX +0.00');
+  await page.locator('#steer-deadband').fill('1.5');
+  await page.locator('#steer-deadband').dispatchEvent('input');
+  await page.locator('#mock-steer').fill('18');
+  await page.locator('#mock-steer').dispatchEvent('input');
+  await page.locator('#steer-scale').fill('2');
+  await page.locator('#steer-scale').dispatchEvent('input');
+  await expect(page.getByTestId('val-steer')).toContainText('LX +1.00');
+  await page.locator('#steer-scale').fill('1');
+  await page.locator('#steer-scale').dispatchEvent('input');
+
   await page.getByRole('button', { name: 'Center 0°' }).click();
   await expect(page.getByTestId('val-steer')).toContainText('+0.0');
 
@@ -86,6 +103,28 @@ test('granular mock controls drive telemetry, grade override, Sterzo, and hotkey
   await expect(page.locator('#invert-steer')).toBeChecked();
   await page.locator('#invert-steer').uncheck();
   await page.locator('#steer-mode').selectOption('native');
+
+  // Units toggle switches speed, distance, and weight labels between metric and imperial.
+  await expect(page.getByTestId('btn-toggle-units')).toContainText('Units: Metric');
+  await page.getByTestId('btn-toggle-units').click();
+  await expect(page.getByTestId('btn-toggle-units')).toContainText('Units: Imperial');
+  await expect(page.getByTestId('val-speed')).toContainText('mph');
+  await expect(page.getByTestId('val-distance')).toContainText('mi');
+  await expect(page.locator('label[for="rider-weight"]')).toHaveText('Rider (lb)');
+  await expect(page.locator('label[for="bike-weight"]')).toHaveText('Bike (lb)');
+  await page.getByTestId('btn-toggle-units').click();
+  await expect(page.getByTestId('btn-toggle-units')).toContainText('Units: Metric');
+  await expect(page.getByTestId('val-speed')).toContainText('km/h');
+  await expect(page.getByTestId('val-distance')).toContainText('km');
+  await expect(page.locator('label[for="rider-weight"]')).toHaveText('Rider (kg)');
+  await expect(page.locator('label[for="bike-weight"]')).toHaveText('Bike (kg)');
+
+  // Autopilot mode selector switches between native AI and road follower.
+  await expect(page.locator('#autopilot-mode')).toHaveValue('native_ai');
+  await page.locator('#autopilot-mode').selectOption('road_follower');
+  await expect(page.locator('#autopilot-mode')).toHaveValue('road_follower');
+  await page.locator('#autopilot-mode').selectOption('native_ai');
+  await expect(page.locator('#autopilot-mode')).toHaveValue('native_ai');
 
   // Reset ride returns speed to 0.0 km/h.
   await page.getByRole('button', { name: 'Coast 0W' }).click();

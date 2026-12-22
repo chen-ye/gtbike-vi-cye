@@ -15,6 +15,7 @@ pub struct SterzoCalibration {
     pub center_deg: f32,
     pub max_angle_deg: f32,
     pub deadzone_deg: f32,
+    pub scale: f32,
     pub invert: bool,
 }
 
@@ -24,6 +25,7 @@ impl Default for SterzoCalibration {
             center_deg: 0.0,
             max_angle_deg: 34.0,
             deadzone_deg: 1.5,
+            scale: 1.0,
             invert: false,
         }
     }
@@ -52,6 +54,7 @@ impl SterzoCalibration {
         } else {
             1.0
         };
-        (mag * damping).copysign(delta)
+        let scaled = (mag * damping * self.scale.max(0.0)).clamp(0.0, 1.0);
+        scaled.copysign(delta)
     }
 }

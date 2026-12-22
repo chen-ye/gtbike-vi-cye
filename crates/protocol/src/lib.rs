@@ -16,6 +16,8 @@ pub mod cmd_flags {
     pub const RECORDING: u16 = 1 << 4;
     pub const MOCK_MODE: u16 = 1 << 5;
     pub const NATIVE_STEER: u16 = 1 << 6;
+    pub const AUTO_NATIVE_AI: u16 = 1 << 7;
+    pub const IMPERIAL_UNITS: u16 = 1 << 8;
 }
 
 pub mod plugin_action {
@@ -35,6 +37,7 @@ pub mod tel_flags {
     pub const OVERRIDE_ON: u16 = 1 << 3;
     pub const AUTOPILOT_ON: u16 = 1 << 4;
     pub const HUD_ON: u16 = 1 << 5;
+    pub const AI_SLOWING: u16 = 1 << 6;
     pub const BIKE_IDX_SHIFT: u16 = 8;
     pub const BIKE_IDX_MASK: u16 = 0x0F00;
 
@@ -187,7 +190,9 @@ mod tests {
             flags: cmd_flags::ACTIVE
                 | cmd_flags::TRAINER_OK
                 | cmd_flags::STERZO_OK
-                | cmd_flags::NATIVE_STEER,
+                | cmd_flags::NATIVE_STEER
+                | cmd_flags::AUTO_NATIVE_AI
+                | cmd_flags::IMPERIAL_UNITS,
             target_speed_mps: 9.85,
             power_w: 235.0,
             cadence_rpm: 88.5,

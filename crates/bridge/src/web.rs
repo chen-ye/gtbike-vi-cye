@@ -41,6 +41,10 @@ pub struct ControlState {
     pub slope_scale: f32,
     pub steer_mode: String,
     pub invert_steer: bool,
+    pub steer_deadband_deg: f32,
+    pub steer_scale: f32,
+    pub autopilot_mode: String,
+    pub units: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -62,6 +66,10 @@ pub struct ControlPatch {
     pub slope_scale: Option<f32>,
     pub steer_mode: Option<String>,
     pub invert_steer: Option<bool>,
+    pub steer_deadband_deg: Option<f32>,
+    pub steer_scale: Option<f32>,
+    pub autopilot_mode: Option<String>,
+    pub units: Option<String>,
 }
 
 impl ControlState {
@@ -142,6 +150,28 @@ impl ControlState {
         }
         if let Some(v) = patch.invert_steer {
             self.invert_steer = v;
+        }
+        if let Some(v) = patch.steer_deadband_deg {
+            if v.is_finite() {
+                self.steer_deadband_deg = v.clamp(0.0, 15.0);
+            }
+        }
+        if let Some(v) = patch.steer_scale {
+            if v.is_finite() {
+                self.steer_scale = v.clamp(0.1, 3.0);
+            }
+        }
+        if let Some(v) = patch.autopilot_mode {
+            match v.as_str() {
+                "road_follower" | "native_ai" => self.autopilot_mode = v,
+                _ => {}
+            }
+        }
+        if let Some(v) = patch.units {
+            match v.as_str() {
+                "metric" | "imperial" => self.units = v,
+                _ => {}
+            }
         }
     }
 }
@@ -526,6 +556,10 @@ mod tests {
             slope_scale: 0.5,
             steer_mode: "native".to_string(),
             invert_steer: false,
+            steer_deadband_deg: 1.5,
+            steer_scale: 1.0,
+            autopilot_mode: "road_follower".to_string(),
+            units: "metric".to_string(),
         }
     }
 
@@ -567,5 +601,64 @@ mod tests {
             ..Default::default()
         });
         assert!(ctrl.mock_enabled);
+    }
+
+    #[test]
+    fn apply_patch_validates_autopilot_mode_and_units() {
+        let mut ctrl = default_ctrl();
+
+        ctrl.apply_patch(ControlPatch {
+            autopilot_mode: Some("native_ai".to_string()),
+            units: Some("imperial".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(ctrl.autopilot_mode, "native_ai");
+        assert_eq!(ctrl.units, "imperial");
+
+        // Invalid values are ignored.
+        ctrl.apply_patch(ControlPatch {
+            autopilot_mode: Some("bogus".to_string()),
+            units: Some("furlongs".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(ctrl.autopilot_mode, "native_ai");
+        assert_eq!(ctrl.units, "imperial");
+
+        ctrl.apply_patch(ControlPatch {
+            autopilot_mode: Some("road_follower".to_string()),
+            units: Some("metric".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(ctrl.autopilot_mode, "road_follower");
+        assert_eq!(ctrl.units, "metric");
+    }
+
+    #[test]
+    fn apply_patch_clamps_steer_deadband_and_scale() {
+        let mut ctrl = default_ctrl();
+
+        ctrl.apply_patch(ControlPatch {
+            steer_deadband_deg: Some(4.5),
+            steer_scale: Some(1.6),
+            ..Default::default()
+        });
+        assert_eq!(ctrl.steer_deadband_deg, 4.5);
+        assert_eq!(ctrl.steer_scale, 1.6);
+
+        ctrl.apply_patch(ControlPatch {
+            steer_deadband_deg: Some(-5.0),
+            steer_scale: Some(0.0),
+            ..Default::default()
+        });
+        assert_eq!(ctrl.steer_deadband_deg, 0.0);
+        assert_eq!(ctrl.steer_scale, 0.1);
+
+        ctrl.apply_patch(ControlPatch {
+            steer_deadband_deg: Some(99.0),
+            steer_scale: Some(10.0),
+            ..Default::default()
+        });
+        assert_eq!(ctrl.steer_deadband_deg, 15.0);
+        assert_eq!(ctrl.steer_scale, 3.0);
     }
 }

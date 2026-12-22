@@ -25,13 +25,20 @@ const VK_OEM_5: u32 = 0xDC; // '\' — toggle HUD overlay
 const VK_OEM_6: u32 = 0xDD; // ']' — toggle autopilot
 
 const VH_PEDAL_GAS: i32 = 0;
-const DRIVE_STYLE_AUTOPILOT: u32 = 0x0010_4087; // GTA VI 1.0.2.1 verified everyday driving style (ViceHook docs/DRIVING.md)
+const VH_PEDAL_BRAKE: i32 = 1;
+const VH_HANDLING_SPEED_CAP: u32 = 0x03F0_E258;
+const DRIVE_STYLE_AUTOPILOT: u32 = 0x023C; // GTBikeV-style weave/avoid (0x4|0x8|0x10|0x20|0x200), no dead-stops
+const AI_CRUISE_MPS: f32 = 20.0;
 
 #[derive(Clone, Copy, PartialEq)]
 enum ActiveDriveTask {
     None,
     Wander { veh: Entity },
-    Waypoint { veh: Entity, x: f32, y: f32 },
+    Waypoint {
+        veh: Entity,
+        wp_x: f32,
+        wp_y: f32,
+    },
 }
 
 static PLUGIN_SOCKET: Mutex<Option<UdpSocket>> = Mutex::new(None);
@@ -118,6 +125,177 @@ fn snap_to_road(spot: Vector3) -> Option<(Vector3, f32)> {
     }
 }
 
+fn fwd_from_heading(h: f32) -> (f32, f32) {
+    (-h.sin(), h.cos())
+}
+
+fn rot2(v: (f32, f32), angle: f32) -> (f32, f32) {
+    let (s, c) = angle.sin_cos();
+    (v.0 * c - v.1 * s, v.0 * s + v.1 * c)
+}
+
+fn signed_angle(from: (f32, f32), to: (f32, f32)) -> f32 {
+    (from.0 * to.1 - from.1 * to.0).atan2(from.0 * to.0 + from.1 * to.1)
+}
+
+fn wrap_angle_rad(delta: f32) -> f32 {
+    delta.sin().atan2(delta.cos())
+}
+
+fn align_road_dir(rhdg: f32, fwd: (f32, f32)) -> (f32, f32) {
+    let r = fwd_from_heading(rhdg);
+    if r.0 * fwd.0 + r.1 * fwd.1 < 0.0 {
+        (-r.0, -r.1)
+    } else {
+        r
+    }
+}
+
+struct AutoTarget {
+    x: f32,
+    y: f32,
+    road_dir: Option<(f32, f32)>,
+    mode: &'static str,
+}
+
+fn pick_autopilot_target(
+    pos: Vector3,
+    fwd: (f32, f32),
+    speed_mps: f32,
+    waypoint: Option<(f32, f32)>,
+    prev_dir: Option<(f32, f32)>,
+) -> Option<AutoTarget> {
+    let (px, py, pz) = (pos.x, pos.y, pos.z);
+    let lookahead = (speed_mps * 2.0).clamp(14.0, 30.0);
+    let wp_dir = waypoint.and_then(|(wx, wy)| {
+        let d = (wx - px).hypot(wy - py);
+        if d > 18.0 {
+            Some(((wx - px) / d, (wy - py) / d))
+        } else {
+            None
+        }
+    });
+
+    let mut best: Option<(f32, AutoTarget)> = None;
+    let eval_probes = |probes: &[(f32, f32, bool)], best: &mut Option<(f32, AutoTarget)>| {
+        for &(ang, dist, is_straight) in probes {
+            let dir = rot2(fwd, ang);
+            let probe = Vector3::new(px + dir.0 * dist, py + dir.1 * dist, pz);
+            if let Some((node, rhdg)) = snap_to_road(probe) {
+                let (nx, ny, nz) = (node.x, node.y, node.z);
+                let dx = nx - px;
+                let dy = ny - py;
+                let d = dx.hypot(dy);
+                if !(4.5..=65.0).contains(&d) || (nz - pz).abs() > 8.0 {
+                    continue;
+                }
+                let to_node = (dx / d, dy / d);
+                let fwd_dot = to_node.0 * fwd.0 + to_node.1 * fwd.1;
+                if fwd_dot < 0.15 {
+                    continue;
+                }
+                let raw_road = fwd_from_heading(rhdg);
+                let native_dot = raw_road.0 * fwd.0 + raw_road.1 * fwd.1;
+                let lane_bonus = if native_dot > 0.30 { 0.25 } else { 0.0 };
+                let cont_bonus =
+                    prev_dir.map_or(0.0, |p| (to_node.0 * p.0 + to_node.1 * p.1).max(0.0) * 0.30);
+
+                let (score, mode) = if let Some(wdir) = wp_dir {
+                    let wp_dot = to_node.0 * wdir.0 + to_node.1 * wdir.1;
+                    let straight_bonus = if is_straight { 0.15 } else { 0.0 };
+                    (
+                        wp_dot * 1.2 + fwd_dot * 0.45 + straight_bonus + lane_bonus + cont_bonus,
+                        "wp_road",
+                    )
+                } else {
+                    let straight_bonus = if is_straight { 0.22 } else { 0.0 };
+                    (fwd_dot + straight_bonus + lane_bonus + cont_bonus, "road")
+                };
+                if best.as_ref().is_none_or(|(s, _)| score > *s) {
+                    *best = Some((
+                        score,
+                        AutoTarget {
+                            x: nx,
+                            y: ny,
+                            road_dir: Some(align_road_dir(rhdg, fwd)),
+                            mode,
+                        },
+                    ));
+                }
+            }
+        }
+    };
+
+    let stage1: [(f32, f32, bool); 5] = [
+        (0.0, lookahead, true),
+        (0.42, lookahead, false),
+        (-0.42, lookahead, false),
+        (0.84, lookahead * 0.9, false),
+        (-0.84, lookahead * 0.9, false),
+    ];
+    eval_probes(&stage1, &mut best);
+
+    let need_sharp =
+        best.is_none() || wp_dir.is_some_and(|wdir| signed_angle(fwd, wdir).abs() > 0.85);
+    if need_sharp {
+        let stage2: [(f32, f32, bool); 2] = [
+            (1.26, lookahead * 0.85, false),
+            (-1.26, lookahead * 0.85, false),
+        ];
+        eval_probes(&stage2, &mut best);
+    }
+
+    if let Some((_, target)) = best {
+        return Some(target);
+    }
+
+    // Off-road recovery fallback: steer toward closest loaded road node around the player.
+    let left = rot2(fwd, 1.57);
+    let right = rot2(fwd, -1.57);
+    let recover_probes = [
+        pos,
+        Vector3::new(px + fwd.0 * 45.0, py + fwd.1 * 45.0, pz),
+        Vector3::new(px + left.0 * 45.0, py + left.1 * 45.0, pz),
+        Vector3::new(px + right.0 * 45.0, py + right.1 * 45.0, pz),
+        Vector3::new(px + fwd.0 * 80.0, py + fwd.1 * 80.0, pz),
+    ];
+    let mut best_recover: Option<(f32, AutoTarget)> = None;
+    for probe in recover_probes {
+        if let Some((node, rhdg)) = snap_to_road(probe) {
+            let (nx, ny, nz) = (node.x, node.y, node.z);
+            let d = (nx - px).hypot(ny - py);
+            if !(3.0..=95.0).contains(&d) || (nz - pz).abs() > 12.0 {
+                continue;
+            }
+            if best_recover.as_ref().is_none_or(|(bd, _)| d < *bd) {
+                best_recover = Some((
+                    d,
+                    AutoTarget {
+                        x: nx,
+                        y: ny,
+                        road_dir: Some(align_road_dir(rhdg, fwd)),
+                        mode: "recover",
+                    },
+                ));
+            }
+        }
+    }
+    if let Some((_, target)) = best_recover {
+        return Some(target);
+    }
+
+    // Direct waypoint fallback when no road nodes are streamed nearby.
+    if let (Some((wx, wy)), Some(_)) = (waypoint, wp_dir) {
+        return Some(AutoTarget {
+            x: wx,
+            y: wy,
+            road_dir: None,
+            mode: "wp_direct",
+        });
+    }
+    None
+}
+
 fn spawn_bike(bike_idx: usize) -> Option<Entity> {
     let me = PLAYER::PLAYER_PED_ID();
     let pos = ENTITY::GET_ENTITY_COORDS(me, false);
@@ -150,13 +328,8 @@ fn toggle_override_state(override_enabled: &mut bool) {
     });
 }
 
-fn toggle_autopilot_state(autopilot: &mut bool, active_drive: &mut ActiveDriveTask) {
+fn toggle_autopilot_state(autopilot: &mut bool) {
     *autopilot = !*autopilot;
-    if !*autopilot {
-        let me = PLAYER::PLAYER_PED_ID();
-        TASK::CLEAR_PED_TASKS(me, true, false);
-        *active_drive = ActiveDriveTask::None;
-    }
     vicehook::log(if *autopilot {
         "GTBikeVI: autopilot toggled ON"
     } else {
@@ -213,8 +386,18 @@ fn main() {
     let mut tel_seq: u32 = 0;
     let mut smoothed_grade: f32 = 0.0;
     let mut last_tel_send = Instant::now() - Duration::from_millis(100);
+    let mut auto_target: Option<AutoTarget> = None;
+    let mut auto_steer: f32 = 0.0;
     let mut active_drive = ActiveDriveTask::None;
-    let mut last_cruise_update = Instant::now() - Duration::from_secs(1);
+    let mut applied_speed_cap: Option<(Entity, f32)> = None;
+    let mut applied_cruise_speed: Option<(Entity, f32)> = None;
+    let mut drive_task_issued_at = Instant::now() - Duration::from_secs(5);
+    let mut prev_kinematics: Option<(Entity, Instant, f32, f32)> = None;
+    let mut smoothed_yaw_rate: f32 = 0.0;
+    let mut smoothed_accel: f32 = 0.0;
+    let mut ai_slowing_for_tel = false;
+    let mut speed_cap_ok = false;
+    let mut last_auto_probe = Instant::now() - Duration::from_secs(1);
     let mut last_auto_diag = Instant::now() - Duration::from_secs(5);
     let mut recv_buf = [0u8; 128];
 
@@ -231,7 +414,7 @@ fn main() {
             toggle_override_state(&mut override_enabled);
         }
         if vicehook::key_pressed(VK_OEM_6) {
-            toggle_autopilot_state(&mut autopilot, &mut active_drive);
+            toggle_autopilot_state(&mut autopilot);
         }
         if vicehook::key_pressed(VK_F11) {
             if let Some(veh) = spawn_bike(bike_idx) {
@@ -279,7 +462,7 @@ fn main() {
                                         toggle_override_state(&mut override_enabled);
                                     }
                                     plugin_action::TOGGLE_AUTOPILOT => {
-                                        toggle_autopilot_state(&mut autopilot, &mut active_drive);
+                                        toggle_autopilot_state(&mut autopilot);
                                     }
                                     plugin_action::TOGGLE_HUD => {
                                         show_hud = !show_hud;
@@ -315,6 +498,30 @@ fn main() {
         } else {
             0.0
         };
+
+        if on_bike {
+            let veh_hdg = ENTITY::GET_ENTITY_HEADING(veh);
+            match prev_kinematics {
+                Some((v, prev_ts, prev_spd, prev_hdg)) if v == veh => {
+                    let dt = now.duration_since(prev_ts).as_secs_f32();
+                    if (0.005..=0.25).contains(&dt) {
+                        let inst_yaw = wrap_angle_rad(veh_hdg - prev_hdg) / dt;
+                        let inst_acc = (actual_speed - prev_spd) / dt;
+                        smoothed_yaw_rate = smoothed_yaw_rate * 0.75 + inst_yaw * 0.25;
+                        smoothed_accel = smoothed_accel * 0.75 + inst_acc * 0.25;
+                    }
+                }
+                _ => {
+                    smoothed_yaw_rate = 0.0;
+                    smoothed_accel = 0.0;
+                }
+            }
+            prev_kinematics = Some((veh, now, actual_speed, veh_hdg));
+        } else {
+            prev_kinematics = None;
+            smoothed_yaw_rate = 0.0;
+            smoothed_accel = 0.0;
+        }
 
         if on_bike && !in_air && !in_water {
             let fwd = ENTITY::GET_ENTITY_FORWARD_VECTOR(veh);
@@ -352,6 +559,9 @@ fn main() {
                     if show_hud {
                         flags |= tel_flags::HUD_ON;
                     }
+                    if ai_slowing_for_tel {
+                        flags |= tel_flags::AI_SLOWING;
+                    }
                     tel_seq = tel_seq.wrapping_add(1);
                     let tel = TelemetryPacket {
                         seq: tel_seq,
@@ -369,140 +579,324 @@ fn main() {
             }
         }
 
-        // 5. Apply physics target speed, native steering bias, & cycling protections
+        // 5. Apply physics target speed, native steering bias / autopilot (road follower or native AI), & cycling protections
         let mut steer_applied_this_frame = false;
-        let mut want_drive = false;
-        let mut drive_speed_mps = 0.0f32;
+        let mut native_ai_active = false;
+        let mut native_ai_stopped = false;
+        ai_slowing_for_tel = false;
+        let mut last_assist_accel: f32 = 0.0;
         if let Some(cmd) = cmd_fresh {
             if override_enabled && on_bike && (cmd.flags & cmd_flags::ACTIVE) != 0 {
                 ENTITY::SET_ENTITY_INVINCIBLE(me, true);
                 PED::SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE(me, 1);
                 PLAYER::CLEAR_PLAYER_WANTED_LEVEL(me);
 
-                if !in_air {
-                    VEHICLE::SET_VEHICLE_FORWARD_SPEED(veh, cmd.target_speed_mps, false);
-                }
-                if (cmd.cadence_rpm > 0.0 || cmd.power_w > 5.0) && cmd.target_speed_mps > 0.1 {
-                    unsafe {
-                        sys::vehiclePedal(veh, VH_PEDAL_GAS, 0.4, 60);
+                let sterzo_active = (cmd.flags & cmd_flags::STERZO_OK) != 0
+                    && (cmd.flags & cmd_flags::NATIVE_STEER) != 0;
+                let use_native_ai = (cmd.flags & cmd_flags::AUTO_NATIVE_AI) != 0;
+
+                if autopilot && use_native_ai {
+                    auto_steer = 0.0;
+                    auto_target = None;
+                    let should_drive = if active_drive != ActiveDriveTask::None {
+                        cmd.target_speed_mps > 0.25
+                    } else {
+                        cmd.target_speed_mps > 0.45
+                            && (cmd.power_w > 5.0
+                                || cmd.cadence_rpm > 5.0
+                                || cmd.target_speed_mps > 1.2)
+                    };
+                    if should_drive {
+                        native_ai_active = true;
+                        if HUD::IS_WAYPOINT_ACTIVE() {
+                            let wp = MAP::_GET_WAYPOINT_COORDS();
+                            let (wx, wy) = (wp.x, wp.y);
+                            let need_issue = !matches!(
+                                active_drive,
+                                ActiveDriveTask::Waypoint {
+                                    veh: v,
+                                    wp_x,
+                                    wp_y,
+                                } if v == veh && (wx - wp_x).hypot(wy - wp_y) < 5.0
+                            );
+                            if need_issue {
+                                TASK::TASK_VEHICLE_DRIVE_TO_COORD(
+                                    me,
+                                    veh,
+                                    wp,
+                                    25.0,
+                                    0,
+                                    0,
+                                    DRIVE_STYLE_AUTOPILOT as i32,
+                                    10.0,
+                                    -1.0,
+                                );
+                                active_drive = ActiveDriveTask::Waypoint {
+                                    veh,
+                                    wp_x: wx,
+                                    wp_y: wy,
+                                };
+                                drive_task_issued_at = now;
+                                applied_cruise_speed = None;
+                                vicehook::log(&format!(
+                                    "GTBikeVI: autopilot [native_ai] -> driveToWaypoint ({wx:.1}, {wy:.1}) (style=0x23c)"
+                                ));
+                            }
+                        } else if active_drive != (ActiveDriveTask::Wander { veh }) {
+                            TASK::TASK_VEHICLE_DRIVE_WANDER(
+                                me,
+                                veh,
+                                AI_CRUISE_MPS,
+                                DRIVE_STYLE_AUTOPILOT,
+                                false,
+                            );
+                            TASK::SET_DRIVE_TASK_CRUISE_SPEED(me, AI_CRUISE_MPS);
+                            active_drive = ActiveDriveTask::Wander { veh };
+                            drive_task_issued_at = now;
+                            applied_cruise_speed = None;
+                            vicehook::log(
+                                "GTBikeVI: autopilot [native_ai] -> wander (style=0x23c)",
+                            );
+                        }
+
+                        // Layer 1: VH_HANDLING_SPEED_CAP + synced drive task cruise speed
+                        // Never call SET_VEHICLE_FORWARD_SPEED in native_ai mode — it overrides
+                        // bicycle steering physics and disables GTA VI's AI driver.
+                        let desired_cap = cmd.target_speed_mps.max(0.25);
+                        let need_cap_update = match applied_speed_cap {
+                            Some((v, prev)) => v != veh || (prev - desired_cap).abs() >= 0.15,
+                            None => true,
+                        };
+                        if need_cap_update {
+                            if let Some((prev_veh, _)) = applied_speed_cap {
+                                if prev_veh != veh {
+                                    unsafe { sys::vehicleHandlingReset(prev_veh) };
+                                }
+                            }
+                            let ok = unsafe {
+                                sys::vehicleHandlingSet(veh, VH_HANDLING_SPEED_CAP, desired_cap)
+                                    != 0
+                            };
+                            if applied_speed_cap.is_none_or(|(v, _)| v != veh) {
+                                vicehook::log(&format!(
+                                    "GTBikeVI: native_ai speed cap {desired_cap:.1} m/s -> ok={ok}"
+                                ));
+                            }
+                            speed_cap_ok = ok;
+                            applied_speed_cap = Some((veh, desired_cap));
+                        }
+                        if now.duration_since(drive_task_issued_at) >= Duration::from_millis(250) {
+                            let desired_cruise = (cmd.target_speed_mps + 1.5).clamp(4.0, 25.0);
+                            let need_cruise = match applied_cruise_speed {
+                                Some((v, prev)) => {
+                                    v != veh || (prev - desired_cruise).abs() >= 1.0
+                                }
+                                None => true,
+                            };
+                            if need_cruise {
+                                TASK::SET_DRIVE_TASK_CRUISE_SPEED(me, desired_cruise);
+                                applied_cruise_speed = Some((veh, desired_cruise));
+                            }
+                        }
+
+                        // Layer 2: yaw/brake-gated gentle CoM assist
+                        let ai_turning = smoothed_yaw_rate.abs() > 0.22;
+                        let ai_braking = smoothed_accel < -0.65
+                            && cmd.target_speed_mps >= actual_speed - 0.2;
+                        ai_slowing_for_tel = ai_turning
+                            || ai_braking
+                            || (actual_speed + 0.8 < cmd.target_speed_mps
+                                && smoothed_accel < -0.25);
+
+                        if !in_air && !in_water {
+                            let speed_err = cmd.target_speed_mps - actual_speed;
+                            let want_assist = !ai_turning
+                                && !ai_braking
+                                && (cmd.power_w > 5.0 || smoothed_grade < -1.5);
+                            let accel = if want_assist && speed_err > 0.6 {
+                                ((speed_err - 0.6) * 1.2).clamp(0.0, 2.2)
+                            } else if !speed_cap_ok && speed_err < -0.5 {
+                                (speed_err * 3.0).clamp(-6.0, 0.0)
+                            } else {
+                                0.0
+                            };
+                            last_assist_accel = accel;
+                            if accel != 0.0 {
+                                let fwd = ENTITY::GET_ENTITY_FORWARD_VECTOR(veh);
+                                let (fx, fy, fz) = (fwd.x, fwd.y, fwd.z);
+                                ENTITY::APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS(
+                                    veh,
+                                    1,
+                                    Vector3::new(fx * accel, fy * accel, fz * accel),
+                                    false,
+                                    false,
+                                    true,
+                                    false,
+                                );
+                            }
+                        }
+
+                        if now.duration_since(last_auto_diag) >= Duration::from_secs(3) {
+                            last_auto_diag = now;
+                            let pos = ENTITY::GET_ENTITY_COORDS(veh, false);
+                            let (px, py) = (pos.x, pos.y);
+                            let hdg = ENTITY::GET_ENTITY_HEADING(veh);
+                            let on_road = PATHFIND::IS_POINT_ON_ROAD(pos, veh);
+                            let cruise = applied_cruise_speed.map_or(0.0, |(_, c)| c);
+                            if let Some((rn, rhdg)) = snap_to_road(pos) {
+                                let (rx, ry) = (rn.x, rn.y);
+                                let dist = (px - rx).hypot(py - ry);
+                                vicehook::log(&format!(
+                                    "GTBikeVI: auto [native_ai] pos=({px:.1},{py:.1}) hdg={hdg:.2} spd={actual_speed:.1}/{:.1} cruise={cruise:.1} cap_ok={speed_cap_ok} yaw={smoothed_yaw_rate:+.2} dv={smoothed_accel:+.2} assist={last_assist_accel:+.2} slow={ai_slowing_for_tel} on_road={on_road} road_dist={dist:.1}m rhdg={rhdg:.2}",
+                                    cmd.target_speed_mps
+                                ));
+                            } else {
+                                vicehook::log(&format!(
+                                    "GTBikeVI: auto [native_ai] pos=({px:.1},{py:.1}) hdg={hdg:.2} spd={actual_speed:.1}/{:.1} cruise={cruise:.1} cap_ok={speed_cap_ok} yaw={smoothed_yaw_rate:+.2} dv={smoothed_accel:+.2} assist={last_assist_accel:+.2} slow={ai_slowing_for_tel} on_road={on_road} road=none",
+                                    cmd.target_speed_mps
+                                ));
+                            }
+                        }
+                    } else {
+                        // Layer 3: clean coast-to-stop & standstill
+                        native_ai_stopped = true;
+                        if !in_air && actual_speed > 0.15 {
+                            unsafe {
+                                sys::vehiclePedal(veh, VH_PEDAL_BRAKE, 0.85, 60);
+                            }
+                        }
+                    }
+                } else if autopilot && cmd.target_speed_mps > 0.15 {
+                    if sterzo_active && cmd.steer_norm.abs() > 0.08 {
+                        let bias = (-cmd.steer_norm).clamp(-1.0, 1.0);
+                        auto_steer = bias;
+                        VEHICLE::SET_VEHICLE_STEER_BIAS(veh, bias);
+                        applied_steer_bias = true;
+                        steer_applied_this_frame = true;
+                    } else {
+                        let pos = ENTITY::GET_ENTITY_COORDS(veh, false);
+                        let (px, py) = (pos.x, pos.y);
+                        let hdg = ENTITY::GET_ENTITY_HEADING(veh);
+                        let fwd = fwd_from_heading(hdg);
+
+                        if now.duration_since(last_auto_probe) >= Duration::from_millis(100) {
+                            let wp = if HUD::IS_WAYPOINT_ACTIVE() {
+                                let w = MAP::_GET_WAYPOINT_COORDS();
+                                Some((w.x, w.y))
+                            } else {
+                                None
+                            };
+                            let prev_dir = auto_target.as_ref().and_then(|t| {
+                                let dx = t.x - px;
+                                let dy = t.y - py;
+                                let d = dx.hypot(dy);
+                                if d > 1.0 {
+                                    Some((dx / d, dy / d))
+                                } else {
+                                    None
+                                }
+                            });
+                            auto_target = pick_autopilot_target(
+                                pos,
+                                fwd,
+                                cmd.target_speed_mps.max(actual_speed),
+                                wp,
+                                prev_dir,
+                            );
+                            last_auto_probe = now;
+                        }
+
+                        let steer_denom = 0.72 + (cmd.target_speed_mps * 0.045).min(0.45);
+                        let (desired_steer, combined_err) = if let Some(ref tgt) = auto_target {
+                            let dx = tgt.x - px;
+                            let dy = tgt.y - py;
+                            let d = dx.hypot(dy);
+                            if d > 0.5 {
+                                let to_tgt = (dx / d, dy / d);
+                                let alpha = signed_angle(fwd, to_tgt);
+                                let err = if let Some(rdir) = tgt.road_dir {
+                                    if d < 22.0 {
+                                        0.75 * alpha + 0.25 * signed_angle(fwd, rdir)
+                                    } else {
+                                        alpha
+                                    }
+                                } else {
+                                    alpha
+                                };
+                                ((err / steer_denom).clamp(-1.0, 1.0), err)
+                            } else {
+                                (0.0, 0.0)
+                            }
+                        } else {
+                            (0.0, 0.0)
+                        };
+
+                        let blended = auto_steer * 0.78 + desired_steer * 0.22;
+                        let delta = (blended - auto_steer).clamp(-0.055, 0.055);
+                        auto_steer = (auto_steer + delta).clamp(-1.0, 1.0);
+                        VEHICLE::SET_VEHICLE_STEER_BIAS(veh, auto_steer);
+                        applied_steer_bias = true;
+                        steer_applied_this_frame = true;
+
+                        if now.duration_since(last_auto_diag) >= Duration::from_secs(3) {
+                            last_auto_diag = now;
+                            if let Some(ref tgt) = auto_target {
+                                vicehook::log(&format!(
+                                    "GTBikeVI: auto [{}] pos=({px:.1},{py:.1}) hdg={hdg:.2} tgt=({:.1},{:.1}) err={combined_err:+.2}rad steer={auto_steer:+.2} spd={actual_speed:.1}/{:.1}",
+                                    tgt.mode, tgt.x, tgt.y, cmd.target_speed_mps
+                                ));
+                            } else {
+                                vicehook::log(&format!(
+                                    "GTBikeVI: auto [none] pos=({px:.1},{py:.1}) hdg={hdg:.2} steer={auto_steer:+.2} spd={actual_speed:.1}/{:.1}",
+                                    cmd.target_speed_mps
+                                ));
+                            }
+                        }
+                    }
+                } else {
+                    auto_steer = 0.0;
+                    auto_target = None;
+                    if sterzo_active {
+                        VEHICLE::SET_VEHICLE_STEER_BIAS(veh, (-cmd.steer_norm).clamp(-1.0, 1.0));
+                        applied_steer_bias = true;
+                        steer_applied_this_frame = true;
                     }
                 }
 
-                if !autopilot
-                    && (cmd.flags & cmd_flags::STERZO_OK) != 0
-                    && (cmd.flags & cmd_flags::NATIVE_STEER) != 0
-                {
-                    VEHICLE::SET_VEHICLE_STEER_BIAS(veh, (-cmd.steer_norm).clamp(-1.0, 1.0));
-                    applied_steer_bias = true;
-                    steer_applied_this_frame = true;
-                } else if applied_steer_bias {
-                    VEHICLE::SET_VEHICLE_STEER_BIAS(veh, 0.0);
-                    applied_steer_bias = false;
-                }
-
-                if autopilot && cmd.target_speed_mps > 0.2 {
-                    want_drive = true;
-                    drive_speed_mps = cmd.target_speed_mps;
+                if !native_ai_active && !native_ai_stopped {
+                    let applied_speed = if autopilot && auto_steer.abs() > 0.45 {
+                        let turn_cap = (11.0 - (auto_steer.abs() - 0.45) * 9.0).max(5.5);
+                        cmd.target_speed_mps.min(turn_cap)
+                    } else {
+                        cmd.target_speed_mps
+                    };
+                    if !in_air {
+                        VEHICLE::SET_VEHICLE_FORWARD_SPEED(veh, applied_speed, false);
+                    }
+                    if (cmd.cadence_rpm > 0.0 || cmd.power_w > 5.0) && applied_speed > 0.1 {
+                        unsafe {
+                            sys::vehiclePedal(veh, VH_PEDAL_GAS, 0.4, 60);
+                        }
+                    }
                 }
             }
         }
-        if want_drive {
-            let cruise = drive_speed_mps.max(2.0);
-            if HUD::IS_WAYPOINT_ACTIVE() {
-                let wp = MAP::_GET_WAYPOINT_COORDS();
-                let (wx, wy) = (wp.x, wp.y);
-                let same_wp = matches!(
-                    active_drive,
-                    ActiveDriveTask::Waypoint { veh: v, x, y }
-                        if v == veh && (wx - x).hypot(wy - y) < 5.0
-                );
-                if !same_wp {
-                    let approx_z = PATHFIND::GET_APPROX_HEIGHT_FOR_POINT(wx, wy);
-                    let probe = Vector3::new(wx, wy, approx_z);
-                    let (goal, snapped) = match snap_to_road(probe) {
-                        Some((node, _)) => (node, true),
-                        None => (probe, false),
-                    };
-                    let (gx, gy, gz) = (goal.x, goal.y, goal.z);
-                    TASK::TASK_VEHICLE_DRIVE_TO_COORD(
-                        me,
-                        veh,
-                        goal,
-                        cruise,
-                        0,
-                        0,
-                        DRIVE_STYLE_AUTOPILOT as i32,
-                        10.0,
-                        -1.0,
-                    );
-                    TASK::SET_DRIVE_TASK_CRUISE_SPEED(me, cruise);
-                    TASK::SET_DRIVE_TASK_MAX_CRUISE_SPEED(me, cruise);
-                    last_cruise_update = now;
-                    active_drive = ActiveDriveTask::Waypoint {
-                        veh,
-                        x: wx,
-                        y: wy,
-                    };
-                    if snapped {
-                        vicehook::log(&format!(
-                            "GTBikeVI: autopilot -> waypoint ({wx:.1}, {wy:.1}) snapped to road ({gx:.1}, {gy:.1}, {gz:.1}) at {cruise:.1} m/s"
-                        ));
-                    } else {
-                        vicehook::log(&format!(
-                            "GTBikeVI: autopilot -> waypoint ({wx:.1}, {wy:.1}, z~{gz:.1}) [no road node] at {cruise:.1} m/s"
-                        ));
-                    }
-                } else if now.duration_since(last_cruise_update) >= Duration::from_millis(250) {
-                    TASK::SET_DRIVE_TASK_CRUISE_SPEED(me, cruise);
-                    TASK::SET_DRIVE_TASK_MAX_CRUISE_SPEED(me, cruise);
-                    last_cruise_update = now;
-                }
-            } else {
-                let same_wander = active_drive == ActiveDriveTask::Wander { veh };
-                if !same_wander {
-                    TASK::TASK_VEHICLE_DRIVE_WANDER(
-                        me,
-                        veh,
-                        cruise,
-                        DRIVE_STYLE_AUTOPILOT,
-                        false,
-                    );
-                    TASK::SET_DRIVE_TASK_CRUISE_SPEED(me, cruise);
-                    TASK::SET_DRIVE_TASK_MAX_CRUISE_SPEED(me, cruise);
-                    last_cruise_update = now;
-                    active_drive = ActiveDriveTask::Wander { veh };
-                    vicehook::log(&format!(
-                        "GTBikeVI: autopilot -> wander at {:.1} m/s",
-                        cruise
-                    ));
-                } else if now.duration_since(last_cruise_update) >= Duration::from_millis(250) {
-                    TASK::SET_DRIVE_TASK_CRUISE_SPEED(me, cruise);
-                    TASK::SET_DRIVE_TASK_MAX_CRUISE_SPEED(me, cruise);
-                    last_cruise_update = now;
-                }
-            }
-            if now.duration_since(last_auto_diag) >= Duration::from_secs(3) {
-                last_auto_diag = now;
-                let pos = ENTITY::GET_ENTITY_COORDS(veh, false);
-                let (px, py, pz) = (pos.x, pos.y, pos.z);
-                let hdg = ENTITY::GET_ENTITY_HEADING(veh);
-                let on_road = PATHFIND::IS_POINT_ON_ROAD(pos, veh);
-                if let Some((rn, rhdg)) = snap_to_road(pos) {
-                    let (rx, ry) = (rn.x, rn.y);
-                    let dist = (px - rx).hypot(py - ry);
-                    vicehook::log(&format!(
-                        "GTBikeVI: auto diag pos=({px:.1},{py:.1},{pz:.1}) hdg={hdg:.2}rad spd={actual_speed:.1}/{cruise:.1} on_road={on_road} road_dist={dist:.1}m rhdg={rhdg:.2}rad"
-                    ));
-                } else {
-                    vicehook::log(&format!(
-                        "GTBikeVI: auto diag pos=({px:.1},{py:.1},{pz:.1}) hdg={hdg:.2}rad spd={actual_speed:.1}/{cruise:.1} on_road={on_road} road=none"
-                    ));
-                }
-            }
-        } else if active_drive != ActiveDriveTask::None {
+        if !native_ai_active && active_drive != ActiveDriveTask::None {
             TASK::CLEAR_PED_TASKS(me, true, false);
             active_drive = ActiveDriveTask::None;
-            vicehook::log("GTBikeVI: autopilot -> cleared");
+            applied_cruise_speed = None;
+            vicehook::log("GTBikeVI: autopilot [native_ai] -> cleared");
+        }
+        if !native_ai_active {
+            applied_cruise_speed = None;
+            if let Some((capped_veh, _)) = applied_speed_cap.take() {
+                unsafe { sys::vehicleHandlingReset(capped_veh) };
+                speed_cap_ok = false;
+            }
+        }
+        if !autopilot || !on_bike {
+            auto_steer = 0.0;
+            auto_target = None;
         }
         if !steer_applied_this_frame && applied_steer_bias {
             if on_bike {
@@ -532,11 +926,20 @@ fn main() {
                     "{:.0} W  |  {:.0} RPM  |  {} BPM",
                     cmd.power_w, cmd.cadence_rpm, hr_str
                 );
-                let line2 = format!(
-                    "{:.1} km/h  |  {:.2} km",
-                    cmd.target_speed_mps * 3.6,
-                    cmd.distance_m / 1000.0
-                );
+                let imperial = (cmd.flags & cmd_flags::IMPERIAL_UNITS) != 0;
+                let line2 = if imperial {
+                    format!(
+                        "{:.1} mph  |  {:.2} mi",
+                        cmd.target_speed_mps * 2.236_936_3,
+                        cmd.distance_m / 1609.344
+                    )
+                } else {
+                    format!(
+                        "{:.1} km/h  |  {:.2} km",
+                        cmd.target_speed_mps * 3.6,
+                        cmd.distance_m / 1000.0
+                    )
+                };
                 let grade_str = format!("{:+.1}%", smoothed_grade);
                 let mode = if (cmd.flags & cmd_flags::MOCK_MODE) != 0 {
                     "MOCK"
@@ -555,7 +958,13 @@ fn main() {
                 } else {
                     "IDLE"
                 };
-                let auto = if autopilot { "AUTO" } else { "MAN" };
+                let auto = if !autopilot {
+                    "MAN"
+                } else if (cmd.flags & cmd_flags::AUTO_NATIVE_AI) != 0 {
+                    "AI"
+                } else {
+                    "AUTO"
+                };
                 let ovr = if override_enabled { "ON" } else { "OFF" };
                 let status = format!("{mode} | {sterzo} | {auto} | {rec} | {ovr}");
 

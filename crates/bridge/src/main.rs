@@ -118,6 +118,15 @@ struct Args {
     /// Disable the companion Web UI HTTP/WebSocket server
     #[arg(long)]
     no_web: bool,
+    /// Display speed, distance, and weight in imperial units (mph, mi, lb)
+    #[arg(long)]
+    imperial: bool,
+    /// Sterzo steering deadband in degrees (0..15)
+    #[arg(long, default_value_t = 1.5)]
+    steer_deadband: f32,
+    /// Sterzo steering output scaling multiplier (0.1..3.0)
+    #[arg(long, default_value_t = 1.0)]
+    steer_scale: f32,
 }
 
 fn resolve_web_dir(explicit: Option<PathBuf>) -> PathBuf {
@@ -190,6 +199,14 @@ async fn main() -> anyhow::Result<()> {
         slope_scale: args.slope_scale,
         steer_mode: "native".to_string(),
         invert_steer: false,
+        steer_deadband_deg: args.steer_deadband.clamp(0.0, 15.0),
+        steer_scale: args.steer_scale.clamp(0.1, 3.0),
+        autopilot_mode: "native_ai".to_string(),
+        units: if args.imperial {
+            "imperial".to_string()
+        } else {
+            "metric".to_string()
+        },
     };
 
     let trainer_cfg = TrainerConfig {
@@ -523,6 +540,8 @@ async fn main() -> anyhow::Result<()> {
                 trainer.cfg.trainer_difficulty = (ctrl.trainer_difficulty_pct / 100.0).clamp(0.0, 1.0);
                 trainer.cfg.slope_scale = ctrl.slope_scale;
                 sterzo_cal.invert = ctrl.invert_steer;
+                sterzo_cal.deadzone_deg = ctrl.steer_deadband_deg;
+                sterzo_cal.scale = ctrl.steer_scale;
 
                 let tel_fresh = latest_tel
                     .as_ref()
@@ -544,6 +563,9 @@ async fn main() -> anyhow::Result<()> {
                 let show_hud = tel_fresh
                     .map(|t| (t.flags & tel_flags::HUD_ON) != 0)
                     .unwrap_or(true);
+                let ai_slowing = tel_fresh
+                    .map(|t| (t.flags & tel_flags::AI_SLOWING) != 0)
+                    .unwrap_or(false);
                 let bike_index = tel_fresh
                     .map(|t| tel_flags::decode_bike_idx(t.flags))
                     .unwrap_or(0);
@@ -629,7 +651,8 @@ async fn main() -> anyhow::Result<()> {
                     0.0
                 };
 
-                let target_speed_mps = trainer.step(
+                let use_native_ai = ctrl.autopilot_mode == "native_ai";
+                let mut target_speed_mps = trainer.step(
                     dt_s,
                     power_w,
                     cadence_rpm,
@@ -637,6 +660,15 @@ async fn main() -> anyhow::Result<()> {
                     wind_mps,
                     brake,
                 );
+                let ai_decel_active = on_bike
+                    && !in_air
+                    && override_enabled
+                    && autopilot
+                    && use_native_ai
+                    && (ai_slowing || (actual_speed_mps < 0.5 && target_speed_mps > 2.5));
+                if ai_decel_active {
+                    target_speed_mps = trainer.sync_external_decel(dt_s, actual_speed_mps, true);
+                }
 
                 let grade_active = on_bike || ctrl.mock_grade_override;
                 let display_trainer_grade = if grade_active {
@@ -701,6 +733,7 @@ async fn main() -> anyhow::Result<()> {
                     }
                 }
 
+                let imperial_units = ctrl.units == "imperial";
                 let mut flags = cmd_flags::ACTIVE;
                 if trainer_ok {
                     flags |= cmd_flags::TRAINER_OK;
@@ -716,6 +749,12 @@ async fn main() -> anyhow::Result<()> {
                 }
                 if use_native_steer {
                     flags |= cmd_flags::NATIVE_STEER;
+                }
+                if use_native_ai {
+                    flags |= cmd_flags::AUTO_NATIVE_AI;
+                }
+                if imperial_units {
+                    flags |= cmd_flags::IMPERIAL_UNITS;
                 }
 
                 seq = seq.wrapping_add(1);
@@ -787,17 +826,34 @@ async fn main() -> anyhow::Result<()> {
 
                 if last_print.elapsed() >= Duration::from_millis(500) {
                     last_print = now;
+                    let (spd_val, spd_unit, dist_val, dist_unit) = if imperial_units {
+                        (
+                            target_speed_mps * 2.236_936_3,
+                            "mph",
+                            recorder.total_distance_m / 1609.344,
+                            "mi",
+                        )
+                    } else {
+                        (
+                            target_speed_mps * 3.6,
+                            "km/h",
+                            recorder.total_distance_m / 1000.0,
+                            "km",
+                        )
+                    };
                     eprint!(
-                        "\r[LIVE] {} | {:.0}W {:.0}RPM {:.0}BPM | {:.1}km/h | G:{:+.1}% (T:{:+.1}%) | S:{:+.1}° | {:.2}km ({}pts)   ",
+                        "\r[LIVE] {} | {:.0}W {:.0}RPM {:.0}BPM | {:.1}{} | G:{:+.1}% (T:{:+.1}%) | S:{:+.1}° | {:.2}{} ({}pts)   ",
                         game_state,
                         power_w,
                         cadence_rpm,
                         hr_bpm,
-                        target_speed_mps * 3.6,
+                        spd_val,
+                        spd_unit,
                         grade_pct,
                         display_trainer_grade,
                         steer_angle_deg,
-                        recorder.total_distance_m / 1000.0,
+                        dist_val,
+                        dist_unit,
                         recorder.point_count(),
                     );
                     let _ = std::io::stderr().flush();

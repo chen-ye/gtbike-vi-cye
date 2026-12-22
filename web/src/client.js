@@ -17,6 +17,10 @@
  * @property {number} slope_scale
  * @property {'native' | 'pipe' | 'both'} steer_mode
  * @property {boolean} invert_steer
+ * @property {number} steer_deadband_deg
+ * @property {number} steer_scale
+ * @property {'road_follower' | 'native_ai'} autopilot_mode
+ * @property {'metric' | 'imperial'} units
  */
 
 /**

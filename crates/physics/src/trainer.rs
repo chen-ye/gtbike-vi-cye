@@ -97,6 +97,25 @@ impl VirtualTrainer {
         self.zero_effort_elapsed_s = 0.0;
     }
 
+    /// Blend virtual speed downward toward `actual_speed_mps + 0.5` when the native AI
+    /// driver slows for a corner, traffic, or obstacle. Never pulls speed upward; the
+    /// +0.5 m/s headroom lets the AI begin accelerating out of an apex without hitting
+    /// `VH_HANDLING_SPEED_CAP` prematurely.
+    pub fn sync_external_decel(&mut self, dt_s: f32, actual_speed_mps: f32, active: bool) -> f32 {
+        if active {
+            let dt = (dt_s as f64).clamp(0.0, 0.5);
+            let floor = (actual_speed_mps.max(0.0) as f64) + 0.5;
+            if floor < self.current_speed_mps && dt > 0.0 {
+                let alpha = 1.0 - (-dt / 0.35).exp();
+                self.current_speed_mps += (floor - self.current_speed_mps) * alpha;
+                if self.current_speed_mps < MIN_SPEED_EPS {
+                    self.current_speed_mps = 0.0;
+                }
+            }
+        }
+        self.current_speed_mps as f32
+    }
+
     /// Steady-state resistive force at `speed_mps` (positive opposes forward motion).
     pub fn resistive_force(&self, speed_mps: f64, slope: f64, crr: f64, wind_mps: f64) -> f64 {
         let mass = self.cfg.total_mass_kg();

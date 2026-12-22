@@ -771,6 +771,10 @@ mod tests {
             slope_scale: 0.5,
             steer_mode: "native".to_string(),
             invert_steer: false,
+            steer_deadband_deg: 1.5,
+            steer_scale: 1.0,
+            autopilot_mode: "road_follower".to_string(),
+            units: "metric".to_string(),
         }
     }
 

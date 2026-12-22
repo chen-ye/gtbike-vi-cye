@@ -45,6 +45,36 @@ mod tests {
     }
 
     #[test]
+    fn external_decel_bleeds_down_only_when_active() {
+        let mut t = VirtualTrainer::new(TrainerConfig::default());
+        for _ in 0..1200 {
+            t.step(0.05, 250.0, 90.0, 0.0, 0.0, 0.0);
+        }
+        let initial = t.current_speed_mps();
+        assert!(initial > 9.0, "initial = {initial:.2}");
+
+        // Inactive: speed does not change.
+        assert_eq!(t.sync_external_decel(0.05, 4.0, false), initial);
+
+        // Active with higher actual speed: never pulls speed upward.
+        assert_eq!(t.sync_external_decel(0.05, 18.0, true), initial);
+
+        // Active with lower actual speed (4 m/s): blends smoothly toward 4.5 m/s.
+        let mut after = initial;
+        for _ in 0..20 {
+            after = t.sync_external_decel(0.05, 4.0, true);
+        }
+        assert!(
+            after < 5.5 && after >= 4.5,
+            "after 1s external decel = {after:.2}"
+        );
+
+        // Normal pedaling accelerates smoothly back up from the post-corner speed.
+        let after_resume = t.step(0.05, 250.0, 90.0, 0.0, 0.0, 0.0);
+        assert!(after_resume > after, "resume {after_resume:.2} <= {after:.2}");
+    }
+
+    #[test]
     fn trainer_grade_scales_uphill_only() {
         let cfg = TrainerConfig {
             slope_scale: 0.5,
@@ -79,6 +109,27 @@ mod tests {
         let slow = cal.normalize(20.0, 2.0);
         let fast = cal.normalize(20.0, 18.0);
         assert!(fast > 0.0 && fast < slow);
+    }
+
+    #[test]
+    fn sterzo_configurable_deadband_and_scale() {
+        let mut cal = SterzoCalibration {
+            deadzone_deg: 5.0,
+            scale: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(cal.normalize(4.9, 0.0), 0.0);
+        assert_eq!(cal.normalize(-4.9, 0.0), 0.0);
+        let base = cal.normalize(15.0, 0.0);
+        assert!(base > 0.0 && base < 1.0);
+
+        cal.scale = 0.5;
+        assert!((cal.normalize(15.0, 0.0) - base * 0.5).abs() < 1e-5);
+
+        cal.scale = 2.0;
+        assert!((cal.normalize(15.0, 0.0) - (base * 2.0).min(1.0)).abs() < 1e-5);
+        assert_eq!(cal.normalize(25.0, 0.0), 1.0);
+        assert_eq!(cal.normalize(-25.0, 0.0), -1.0);
     }
 
     #[test]
