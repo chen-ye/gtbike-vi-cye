@@ -13,7 +13,7 @@ export default defineConfig({
     headless: true,
   },
   webServer: {
-    command: `${bridgeBin} --mock --no-pipe-steer --web-addr 127.0.0.1:47622 --web-dir . --bind 127.0.0.1:47621 --plugin-addr 127.0.0.1:47620 --out-dir test-results/gpx`,
+    command: `${bridgeBin} --mock --sim-native-ble --no-pipe-steer --web-addr 127.0.0.1:47622 --web-dir . --bind 127.0.0.1:47621 --plugin-addr 127.0.0.1:47620 --out-dir test-results/gpx`,
     url: 'http://127.0.0.1:47622/api/state',
     reuseExistingServer: false,
     timeout: 15_000,

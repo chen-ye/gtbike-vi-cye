@@ -2,8 +2,8 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
@@ -12,10 +12,13 @@ use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 use tower_http::services::ServeDir;
 
-use crate::sensors::{DeviceStatus, SensorKind, SimTargetSnapshot, WebBtSensorEvent};
+use crate::sensors::{
+    BleScanAction, BleScanSnapshot, DeviceStatus, NativeBleAction, SensorKind, ServerClientNotice,
+    SimTargetSnapshot, WebBtSensorEvent,
+};
 
 static NEXT_WS_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -181,6 +184,8 @@ pub struct UiSnapshot {
     pub hrm_status: DeviceStatus,
     pub sterzo_status: DeviceStatus,
     pub sim_target: SimTargetSnapshot,
+    pub web_clients: usize,
+    pub ble_scan: BleScanSnapshot,
     pub recording: bool,
     pub power_w: f32,
     pub cadence_rpm: f32,
@@ -204,6 +209,9 @@ pub struct WebState {
     pub snapshot_rx: watch::Receiver<UiSnapshot>,
     pub action_tx: mpsc::Sender<BridgeAction>,
     pub webbt_tx: mpsc::Sender<WebBtSensorEvent>,
+    pub ble_cmd_tx: mpsc::Sender<NativeBleAction>,
+    pub notice_tx: broadcast::Sender<ServerClientNotice>,
+    pub ws_clients_count: Arc<AtomicUsize>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -245,6 +253,25 @@ enum WsInbound {
         heart_rate_bpm: Option<f32>,
         #[serde(default)]
         angle_deg: Option<f32>,
+    },
+    BleScan {
+        action: BleScanAction,
+        #[serde(default)]
+        filter: Option<SensorKind>,
+    },
+    NativeConnect {
+        sensor: SensorKind,
+        device_id: String,
+        device_name: String,
+    },
+    NativeDisconnect {
+        sensor: SensorKind,
+    },
+    NativeAuto {
+        sensor: SensorKind,
+    },
+    ReleaseWebbt {
+        sensor: SensorKind,
     },
 }
 
@@ -311,22 +338,59 @@ async fn ws_handler(
     ws.on_upgrade(move |socket| handle_ws(socket, state))
 }
 
+struct ClientCountGuard(Arc<AtomicUsize>);
+
+impl Drop for ClientCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn handle_ws(mut socket: WebSocket, state: WebState) {
     let conn_id = NEXT_WS_CONN_ID.fetch_add(1, Ordering::Relaxed);
-    let initial = serde_json::to_string(&*state.snapshot_rx.borrow()).unwrap_or_default();
-    if socket.send(Message::Text(initial.into())).await.is_err() {
+    state.ws_clients_count.fetch_add(1, Ordering::Relaxed);
+    let _guard = ClientCountGuard(state.ws_clients_count.clone());
+
+    let welcome = serde_json::json!({
+        "type": "welcome",
+        "client_id": conn_id,
+    })
+    .to_string();
+    if socket.send(Message::Text(welcome.into())).await.is_err() {
         return;
     }
 
     let mut snap_rx = state.snapshot_rx.clone();
-    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut notice_rx = state.notice_tx.subscribe();
+    let initial = serde_json::to_string(&*snap_rx.borrow_and_update()).unwrap_or_default();
+    if socket.send(Message::Text(initial.into())).await.is_err() {
+        return;
+    }
 
     loop {
         tokio::select! {
-            _ = tick.tick() => {
+            changed = snap_rx.changed() => {
+                if changed.is_err() {
+                    break;
+                }
                 let payload = serde_json::to_string(&*snap_rx.borrow_and_update()).unwrap_or_default();
                 if socket.send(Message::Text(payload.into())).await.is_err() {
                     break;
+                }
+            }
+            notice = notice_rx.recv() => {
+                if let Ok(ServerClientNotice::SensorReleased { target_conn_id, sensor, reason }) = notice {
+                    if target_conn_id == conn_id {
+                        let msg = serde_json::json!({
+                            "type": "sensor_released",
+                            "sensor": sensor,
+                            "reason": reason,
+                        })
+                        .to_string();
+                        if socket.send(Message::Text(msg.into())).await.is_err() {
+                            break;
+                        }
+                    }
                 }
             }
             incoming = socket.recv() => {
@@ -383,6 +447,44 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
                                             heart_rate_bpm,
                                             angle_deg,
                                         })
+                                        .await;
+                                }
+                                WsInbound::BleScan { action, filter } => {
+                                    let _ = state
+                                        .ble_cmd_tx
+                                        .send(NativeBleAction::Scan { action, filter })
+                                        .await;
+                                }
+                                WsInbound::NativeConnect {
+                                    sensor,
+                                    device_id,
+                                    device_name,
+                                } => {
+                                    let _ = state
+                                        .ble_cmd_tx
+                                        .send(NativeBleAction::NativeConnect {
+                                            sensor,
+                                            device_id,
+                                            device_name,
+                                        })
+                                        .await;
+                                }
+                                WsInbound::NativeDisconnect { sensor } => {
+                                    let _ = state
+                                        .ble_cmd_tx
+                                        .send(NativeBleAction::NativeDisconnect { sensor })
+                                        .await;
+                                }
+                                WsInbound::NativeAuto { sensor } => {
+                                    let _ = state
+                                        .ble_cmd_tx
+                                        .send(NativeBleAction::NativeAuto { sensor })
+                                        .await;
+                                }
+                                WsInbound::ReleaseWebbt { sensor } => {
+                                    let _ = state
+                                        .ble_cmd_tx
+                                        .send(NativeBleAction::ReleaseWebbt { sensor })
                                         .await;
                                 }
                             }

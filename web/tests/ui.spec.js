@@ -411,3 +411,209 @@ test('responsive viewports have no horizontal overflow and capture screenshots',
     });
   }
 });
+
+test('interactive Bridge BLE scan and pick synchronizes across multiple web clients', async ({
+  browser,
+}) => {
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const pageA = await ctxA.newPage();
+  const pageB = await ctxB.newPage();
+
+  /** @type {string[]} */
+  const errors = [];
+  for (const p of [pageA, pageB]) {
+    p.on('pageerror', (err) => errors.push(err.message));
+    p.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(msg.text());
+    });
+  }
+
+  await pageA.goto('/');
+  await pageB.goto('/');
+
+  await expect(pageA.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(pageB.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(pageA.getByTestId('client-count')).toHaveText('2 CLIENTS');
+  await expect(pageB.getByTestId('client-count')).toHaveText('2 CLIENTS');
+
+  // Client A scans Bridge BLE -> both clients see the discovered peripherals.
+  await pageA.getByTestId('btn-scan-ble').click();
+  await expect(pageA.getByTestId('ble-device-sim-kickr')).toBeVisible();
+  await expect(pageB.getByTestId('ble-device-sim-kickr')).toBeVisible();
+  await expect(pageA.getByTestId('ble-device-sim-neo')).toBeVisible();
+  await expect(pageA.getByTestId('ble-device-sim-polar')).toBeVisible();
+  await expect(pageA.getByTestId('ble-device-sim-sterzo')).toBeVisible();
+
+  // Capture desktop & mobile screenshots with scan tray open.
+  await pageA.setViewportSize({ width: 1280, height: 800 });
+  await pageA.waitForTimeout(150);
+  await pageA.screenshot({
+    path: `${SCREENSHOT_DIR}\\gtbikevi-ble-scan-desktop.png`,
+    fullPage: true,
+  });
+  await pageA.setViewportSize({ width: 390, height: 844 });
+  await pageA.waitForTimeout(150);
+  const mobileOverflow = await pageA.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  expect(mobileOverflow, 'mobile scan tray horizontal overflow').toBeLessThanOrEqual(0);
+  await pageA.screenshot({
+    path: `${SCREENSHOT_DIR}\\gtbikevi-ble-scan-mobile.png`,
+    fullPage: true,
+  });
+  await pageA.setViewportSize({ width: 1280, height: 800 });
+
+  // Client A connects Wahoo KICKR CORE (FTMS) and Polar H10 (HRM) via native bridge BLE.
+  await pageA.getByTestId('btn-connect-native-ftms-sim-kickr').click();
+  await pageA.getByTestId('btn-connect-native-hrm-sim-polar').click();
+
+  for (const p of [pageA, pageB]) {
+    await expect(p.getByTestId('source-ftms')).toHaveText('NATIVE');
+    await expect(p.getByTestId('meta-ftms')).toContainText('Wahoo KICKR CORE');
+    await expect(p.getByTestId('val-power')).toContainText('275');
+    await expect(p.getByTestId('val-cadence')).toContainText('90');
+    await expect(p.getByTestId('btn-disconnect-native-ftms')).toBeVisible();
+
+    await expect(p.getByTestId('source-hrm')).toHaveText('NATIVE');
+    await expect(p.getByTestId('meta-hrm')).toContainText('Polar H10');
+    await expect(p.getByTestId('val-hr')).toContainText('154');
+  }
+
+  // Client B clears the scan tray -> clears on Client A too.
+  await pageB.getByTestId('btn-clear-scan').click();
+  await expect(pageA.getByTestId('ble-scan-tray')).toBeHidden();
+
+  // Client B disconnects native FTMS -> both clients return to IDLE with Auto-Scan and 0 W.
+  await pageB.getByTestId('btn-disconnect-native-ftms').click();
+  for (const p of [pageA, pageB]) {
+    await expect(p.getByTestId('source-ftms')).toHaveText('IDLE');
+    await expect(p.getByTestId('btn-native-auto-ftms')).toBeVisible();
+    await expect(p.getByTestId('val-power')).toContainText('0');
+  }
+
+  // Client B enables Mock Sterzo and sets +18° -> Client A mirrors immediately.
+  await pageB.getByTestId('toggle-mock-sterzo').check();
+  await pageB.locator('#mock-steer').fill('18');
+  await pageB.locator('#mock-steer').dispatchEvent('input');
+  await expect(pageA.getByTestId('drawer-mock-sterzo')).toBeVisible();
+  await expect(pageA.getByTestId('val-steer')).toContainText('+18.0');
+
+  await ctxA.close();
+  await ctxB.close();
+  expect(errors).toEqual([]);
+});
+
+test('multi-client WebBT ownership, remote release, and tab-close cleanup', async ({ browser }) => {
+  const ctxA = await browser.newContext();
+  const ctxB = await browser.newContext();
+  const pageA = await ctxA.newPage();
+  const pageB = await ctxB.newPage();
+
+  /** @type {string[]} */
+  const errors = [];
+  for (const p of [pageA, pageB]) {
+    p.on('pageerror', (err) => errors.push(err.message));
+    p.on('console', (msg) => {
+      if (msg.type() === 'error') errors.push(msg.text());
+    });
+  }
+
+  // Give Client A a virtual WebBT FTMS trainer.
+  await pageA.addInitScript(() => {
+    const target = new EventTarget();
+    /** @type {{ uuid: string; value: DataView | undefined; properties: { notify: boolean; indicate: boolean; write: boolean; writeWithoutResponse: boolean }; startNotifications(): Promise<any>; stopNotifications(): Promise<any>; writeValueWithResponse(): Promise<void>; writeValue(): Promise<void> } & EventTarget} */
+    const bikeData = Object.assign(new EventTarget(), {
+      uuid: String(0x2ad2),
+      value: /** @type {DataView | undefined} */ (undefined),
+      properties: { notify: true, indicate: false, write: false, writeWithoutResponse: false },
+      async startNotifications() {
+        return bikeData;
+      },
+      async stopNotifications() {
+        return bikeData;
+      },
+      async writeValueWithResponse() {},
+      async writeValue() {},
+    });
+    const gatt = {
+      /** @type {any} */
+      device: null,
+      connected: false,
+      async connect() {
+        this.connected = true;
+        return this;
+      },
+      disconnect() {
+        if (!this.connected) return;
+        this.connected = false;
+        target.dispatchEvent(new Event('gattserverdisconnected'));
+      },
+      async getPrimaryService() {
+        return {
+          uuid: String(0x1826),
+          /** @param {string | number} chUuid */
+          async getCharacteristic(chUuid) {
+            if (String(chUuid) === String(0x2ad2)) return bikeData;
+            throw new Error(`Missing ${chUuid}`);
+          },
+        };
+      },
+    };
+    const dev = Object.assign(target, { id: 'mc-ftms', name: 'Tab A Kickr', gatt });
+    gatt.device = dev;
+
+    Object.defineProperty(navigator, 'bluetooth', {
+      configurable: true,
+      value: {
+        async requestDevice() {
+          return dev;
+        },
+      },
+    });
+
+    // @ts-ignore
+    window.__mcBle = { dev, bikeData };
+  });
+
+  await pageA.goto('/');
+  await pageB.goto('/');
+  await expect(pageA.getByTestId('client-count')).toHaveText('2 CLIENTS');
+  await expect(pageB.getByTestId('client-count')).toHaveText('2 CLIENTS');
+
+  // Client A pairs FTMS via WebBT.
+  await pageA.getByTestId('btn-pair-ftms').click();
+  await expect(pageA.getByTestId('source-ftms')).toHaveText('WEBBT');
+  await expect(pageA.getByTestId('meta-ftms')).toContainText('this browser');
+  await expect(pageA.getByTestId('btn-disconnect-ftms')).toBeVisible();
+
+  // Client B sees ownership belongs to another client and shows Release button.
+  await expect(pageB.getByTestId('source-ftms')).toHaveText('WEBBT');
+  await expect(pageB.getByTestId('meta-ftms')).toContainText('another client');
+  await expect(pageB.getByTestId('btn-release-webbt-ftms')).toBeVisible();
+
+  // Client B clicks Release -> Client A drops GATT cleanly and stays released.
+  await pageB.getByTestId('btn-release-webbt-ftms').click();
+  await expect
+    .poll(async () =>
+      pageA.evaluate(() => {
+        // @ts-ignore
+        return window.__mcBle.dev.gatt.connected;
+      }),
+    )
+    .toBe(false);
+  await expect(pageA.getByTestId('notice-ftms')).toContainText('Released');
+  await expect(pageB.getByTestId('source-ftms')).not.toHaveText('WEBBT');
+  await expect(pageA.getByTestId('source-ftms')).not.toHaveText('WEBBT');
+
+  // Client A re-pairs and closes its tab -> Client B sees 1 client and WebBT cleared.
+  await pageA.getByTestId('btn-pair-ftms').click();
+  await expect(pageB.getByTestId('source-ftms')).toHaveText('WEBBT');
+  await pageA.close();
+  await expect(pageB.getByTestId('client-count')).toBeHidden();
+  await expect(pageB.getByTestId('source-ftms')).not.toHaveText('WEBBT');
+
+  await ctxA.close();
+  await ctxB.close();
+  expect(errors).toEqual([]);
+});

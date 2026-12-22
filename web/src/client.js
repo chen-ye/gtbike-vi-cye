@@ -33,6 +33,27 @@
  * @property {boolean} connected
  * @property {string | null} device_name
  * @property {boolean} native_scanning
+ * @property {number | null} owner_client_id
+ * @property {'auto' | 'pinned' | 'disconnected'} native_target
+ * @property {string | null} pinned_device_name
+ */
+
+/**
+ * @typedef {Object} BleDiscoveredDevice
+ * @property {string} id
+ * @property {string} address
+ * @property {string} name
+ * @property {number | null} rssi
+ * @property {Array<'ftms' | 'hrm' | 'sterzo'>} services
+ */
+
+/**
+ * @typedef {Object} BleScanSnapshot
+ * @property {boolean} scanning
+ * @property {'ftms' | 'hrm' | 'sterzo' | null} filter
+ * @property {BleDiscoveredDevice[]} devices
+ * @property {string | null} error
+ * @property {boolean} native_ble_available
  */
 
 /**
@@ -61,6 +82,8 @@
  * @property {DeviceStatus} hrm_status
  * @property {DeviceStatus} sterzo_status
  * @property {SimTargetSnapshot} sim_target
+ * @property {number} web_clients
+ * @property {BleScanSnapshot} ble_scan
  * @property {boolean} recording
  * @property {number} power_w
  * @property {number} cadence_rpm
@@ -89,6 +112,8 @@ export class BridgeClient extends EventTarget {
   #closed = false;
   /** @type {number | null} */
   #timer = null;
+  /** @type {number | null} */
+  clientId = null;
 
   connect() {
     this.#closed = false;
@@ -167,6 +192,61 @@ export class BridgeClient extends EventTarget {
     }
   }
 
+  /**
+   * @param {'start' | 'stop' | 'clear'} action
+   * @param {'ftms' | 'hrm' | 'sterzo' | null} [filter]
+   */
+  sendBleScan(action, filter = null) {
+    if (this.#ws?.readyState === WebSocket.OPEN) {
+      this.#ws.send(
+        JSON.stringify({
+          type: 'ble_scan',
+          action,
+          filter,
+        }),
+      );
+    }
+  }
+
+  /**
+   * @param {'ftms' | 'hrm' | 'sterzo'} sensor
+   * @param {string} deviceId
+   * @param {string} deviceName
+   */
+  sendNativeConnect(sensor, deviceId, deviceName) {
+    if (this.#ws?.readyState === WebSocket.OPEN) {
+      this.#ws.send(
+        JSON.stringify({
+          type: 'native_connect',
+          sensor,
+          device_id: deviceId,
+          device_name: deviceName,
+        }),
+      );
+    }
+  }
+
+  /** @param {'ftms' | 'hrm' | 'sterzo'} sensor */
+  sendNativeDisconnect(sensor) {
+    if (this.#ws?.readyState === WebSocket.OPEN) {
+      this.#ws.send(JSON.stringify({ type: 'native_disconnect', sensor }));
+    }
+  }
+
+  /** @param {'ftms' | 'hrm' | 'sterzo'} sensor */
+  sendNativeAuto(sensor) {
+    if (this.#ws?.readyState === WebSocket.OPEN) {
+      this.#ws.send(JSON.stringify({ type: 'native_auto', sensor }));
+    }
+  }
+
+  /** @param {'ftms' | 'hrm' | 'sterzo'} sensor */
+  sendReleaseWebbt(sensor) {
+    if (this.#ws?.readyState === WebSocket.OPEN) {
+      this.#ws.send(JSON.stringify({ type: 'release_webbt', sensor }));
+    }
+  }
+
   #openSocket() {
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     const ws = new WebSocket(`${proto}//${location.host}/ws`);
@@ -179,15 +259,28 @@ export class BridgeClient extends EventTarget {
 
     ws.addEventListener('message', (event) => {
       try {
-        /** @type {UiSnapshot} */
-        const snapshot = JSON.parse(String(event.data));
-        this.dispatchEvent(new CustomEvent('snapshot', { detail: snapshot }));
+        const parsed = JSON.parse(String(event.data));
+        if (parsed?.type === 'welcome' && typeof parsed.client_id === 'number') {
+          this.clientId = parsed.client_id;
+          this.dispatchEvent(new CustomEvent('welcome', { detail: parsed.client_id }));
+        } else if (parsed?.type === 'sensor_released') {
+          this.dispatchEvent(
+            new CustomEvent('sensor_released', {
+              detail: { sensor: parsed.sensor, reason: String(parsed.reason ?? '') },
+            }),
+          );
+        } else {
+          this.dispatchEvent(
+            new CustomEvent('snapshot', { detail: /** @type {UiSnapshot} */ (parsed) }),
+          );
+        }
       } catch {
         // Ignore malformed messages.
       }
     });
 
     ws.addEventListener('close', () => {
+      this.clientId = null;
       this.dispatchEvent(new CustomEvent('status', { detail: false }));
       if (!this.#closed) {
         const wait = this.#retryMs;

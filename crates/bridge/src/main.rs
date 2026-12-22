@@ -1,4 +1,5 @@
 mod ble_ftms;
+mod ble_manager;
 mod ble_sterzo;
 mod sensors;
 mod vicehook_pipe;
@@ -7,6 +8,8 @@ mod web;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Local, Utc};
@@ -17,12 +20,14 @@ use gtbikevi_protocol::{
     BRIDGE_UDP_ADDR, PLUGIN_UDP_ADDR,
 };
 use tokio::net::UdpSocket;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch};
 
 use ble_ftms::{FtmsReading, HrReading, SimTarget};
+use ble_manager::{BleScanCommand, SharedBle};
 use ble_sterzo::SterzoReading;
 use sensors::{
-    physical_trainer_grade_pct, resolve_sensors, DeviceStatus, SensorKind, SimTargetSnapshot,
+    physical_trainer_grade_pct, resolve_sensors, BleScanAction, BleScanSnapshot, DeviceStatus,
+    NativeBleAction, NativeTargetConfig, SensorKind, ServerClientNotice, SimTargetSnapshot,
     WebBtRegistry, WebBtSensorEvent,
 };
 use vicehook_pipe::SteerPipeCommand;
@@ -49,6 +54,9 @@ struct Args {
     /// Disable all native (btleplug) BLE tasks (Web Bluetooth & mock remain available)
     #[arg(long)]
     no_native_ble: bool,
+    /// Simulated native BLE peripherals for deterministic UI/E2E testing
+    #[arg(long, hide = true)]
+    sim_native_ble: bool,
     #[arg(long, default_value_t = 200.0)]
     mock_watts: f32,
     #[arg(long, default_value_t = 85.0)]
@@ -220,9 +228,29 @@ async fn main() -> anyhow::Result<()> {
     let (want_sterzo_tx, want_sterzo_rx) =
         watch::channel(!args.no_native_ble && !args.no_sterzo && !mock_sterzo);
 
-    let (control_tx, control_rx) = watch::channel(initial_control.clone());
+    let (target_ftms_tx, target_ftms_rx) = watch::channel(NativeTargetConfig::Auto);
+    let (target_hrm_tx, target_hrm_rx) = watch::channel(NativeTargetConfig::Auto);
+    let (target_sterzo_tx, target_sterzo_rx) = watch::channel(NativeTargetConfig::Auto);
+
+    let shared_ble = Arc::new(SharedBle::new(args.sim_native_ble, !args.no_native_ble));
+    let (scan_cmd_tx, scan_cmd_rx) = mpsc::channel::<BleScanCommand>(16);
+    let initial_ble_scan = BleScanSnapshot {
+        native_ble_available: !args.no_native_ble,
+        ..Default::default()
+    };
+    let (ble_scan_tx, mut ble_scan_rx) = watch::channel(initial_ble_scan.clone());
+    tokio::spawn(ble_manager::run_interactive_scan_task(
+        shared_ble.clone(),
+        scan_cmd_rx,
+        ble_scan_tx,
+    ));
+
+    let (control_tx, mut control_rx) = watch::channel(initial_control.clone());
     let (action_tx, mut action_rx) = mpsc::channel::<BridgeAction>(16);
     let (webbt_tx, mut webbt_rx) = mpsc::channel::<WebBtSensorEvent>(64);
+    let (ble_cmd_tx, mut ble_cmd_rx) = mpsc::channel::<NativeBleAction>(32);
+    let (notice_tx, _) = broadcast::channel::<ServerClientNotice>(64);
+    let ws_clients_count = Arc::new(AtomicUsize::new(0));
     let mut webbt_registry = WebBtRegistry::default();
     let initial_snapshot = UiSnapshot {
         game_state: "WAIT".to_string(),
@@ -241,6 +269,8 @@ async fn main() -> anyhow::Result<()> {
         hrm_status: DeviceStatus::default(),
         sterzo_status: DeviceStatus::default(),
         sim_target: SimTargetSnapshot::default(),
+        web_clients: 0,
+        ble_scan: initial_ble_scan,
         recording: false,
         power_w: 0.0,
         cadence_rpm: 0.0,
@@ -262,20 +292,29 @@ async fn main() -> anyhow::Result<()> {
     if !args.no_native_ble {
         let trainer_filter = args.trainer.clone();
         tokio::spawn(ble_ftms::run_ftms_task(
+            shared_ble.clone(),
             trainer_filter,
             ftms_tx,
             sim_rx,
             want_ftms_rx,
+            target_ftms_rx,
         ));
         if !args.no_hr {
-            tokio::spawn(ble_ftms::run_hr_task(hr_tx, want_hrm_rx));
+            tokio::spawn(ble_ftms::run_hr_task(
+                shared_ble.clone(),
+                hr_tx,
+                want_hrm_rx,
+                target_hrm_rx,
+            ));
         }
         if !args.no_sterzo {
             let sterzo_filter = args.sterzo.clone();
             tokio::spawn(ble_sterzo::run_sterzo_task(
+                shared_ble.clone(),
                 sterzo_filter,
                 sterzo_tx,
                 want_sterzo_rx,
+                target_sterzo_rx,
             ));
         }
     }
@@ -292,6 +331,9 @@ async fn main() -> anyhow::Result<()> {
             snapshot_rx,
             action_tx,
             webbt_tx,
+            ble_cmd_tx,
+            notice_tx: notice_tx.clone(),
+            ws_clients_count: ws_clients_count.clone(),
         };
         tokio::spawn(async move {
             if let Err(err) = web::run_web_server(web_addr, web_dir, web_state).await {
@@ -311,6 +353,7 @@ async fn main() -> anyhow::Result<()> {
     let mut last_tick = Instant::now();
     let mut last_print = Instant::now();
     let mut last_ui_push = Instant::now() - Duration::from_millis(200);
+    let mut ui_dirty = false;
     let mut loop_tick = tokio::time::interval(Duration::from_millis(33)); // ~30 Hz
 
     let ctrl_c = tokio::signal::ctrl_c();
@@ -322,10 +365,83 @@ async fn main() -> anyhow::Result<()> {
                 eprintln!("\n[BRIDGE] Stopping...");
                 break;
             }
+            Ok(()) = control_rx.changed() => {
+                ui_dirty = true;
+            }
+            Ok(()) = ble_scan_rx.changed() => {
+                ui_dirty = true;
+            }
             Some(ev) = webbt_rx.recv() => {
-                webbt_registry.apply_event(ev, Instant::now());
+                if let Some(notice) = webbt_registry.apply_event(ev, Instant::now()) {
+                    let _ = notice_tx.send(notice);
+                }
+                ui_dirty = true;
+            }
+            Some(cmd) = ble_cmd_rx.recv() => {
+                match cmd {
+                    NativeBleAction::Scan { action, filter } => {
+                        let scan_cmd = match action {
+                            BleScanAction::Start => BleScanCommand::Start { filter },
+                            BleScanAction::Stop => BleScanCommand::Stop,
+                            BleScanAction::Clear => BleScanCommand::Clear,
+                        };
+                        let _ = scan_cmd_tx.send(scan_cmd).await;
+                    }
+                    NativeBleAction::NativeConnect { sensor, device_id, device_name } => {
+                        let _ = scan_cmd_tx.send(BleScanCommand::Stop).await;
+                        if let Some(notice) = webbt_registry.force_release(sensor, "native_takeover") {
+                            let _ = notice_tx.send(notice);
+                        }
+                        let mut updated = control_tx.borrow().clone();
+                        match sensor {
+                            SensorKind::Ftms => updated.mock_ftms = false,
+                            SensorKind::Hrm => updated.mock_hrm = false,
+                            SensorKind::Sterzo => updated.mock_sterzo = false,
+                        }
+                        updated.mock_enabled = updated.mock_ftms && updated.mock_hrm && updated.mock_sterzo;
+                        let _ = control_tx.send(updated);
+                        let target = NativeTargetConfig::Pinned { id: device_id, name: device_name };
+                        match sensor {
+                            SensorKind::Ftms => { let _ = target_ftms_tx.send(target); }
+                            SensorKind::Hrm => { let _ = target_hrm_tx.send(target); }
+                            SensorKind::Sterzo => { let _ = target_sterzo_tx.send(target); }
+                        }
+                    }
+                    NativeBleAction::NativeDisconnect { sensor } => {
+                        match sensor {
+                            SensorKind::Ftms => { let _ = target_ftms_tx.send(NativeTargetConfig::Disconnected); }
+                            SensorKind::Hrm => { let _ = target_hrm_tx.send(NativeTargetConfig::Disconnected); }
+                            SensorKind::Sterzo => { let _ = target_sterzo_tx.send(NativeTargetConfig::Disconnected); }
+                        }
+                    }
+                    NativeBleAction::NativeAuto { sensor } => {
+                        if let Some(notice) = webbt_registry.force_release(sensor, "native_takeover") {
+                            let _ = notice_tx.send(notice);
+                        }
+                        let mut updated = control_tx.borrow().clone();
+                        match sensor {
+                            SensorKind::Ftms => updated.mock_ftms = false,
+                            SensorKind::Hrm => updated.mock_hrm = false,
+                            SensorKind::Sterzo => updated.mock_sterzo = false,
+                        }
+                        updated.mock_enabled = updated.mock_ftms && updated.mock_hrm && updated.mock_sterzo;
+                        let _ = control_tx.send(updated);
+                        match sensor {
+                            SensorKind::Ftms => { let _ = target_ftms_tx.send(NativeTargetConfig::Auto); }
+                            SensorKind::Hrm => { let _ = target_hrm_tx.send(NativeTargetConfig::Auto); }
+                            SensorKind::Sterzo => { let _ = target_sterzo_tx.send(NativeTargetConfig::Auto); }
+                        }
+                    }
+                    NativeBleAction::ReleaseWebbt { sensor } => {
+                        if let Some(notice) = webbt_registry.force_release(sensor, "released_by_client") {
+                            let _ = notice_tx.send(notice);
+                        }
+                    }
+                }
+                ui_dirty = true;
             }
             Some(action) = action_rx.recv() => {
+                ui_dirty = true;
                 let mut enqueue_plugin = |code: u8, arg: u8| {
                     plugin_action_seq = plugin_action_seq.wrapping_add(1);
                     if plugin_action_seq == 0 {
@@ -355,7 +471,7 @@ async fn main() -> anyhow::Result<()> {
                             eprintln!("\n[STERZO] Reset mock steering angle to 0.0°");
                         } else {
                             let now = Instant::now();
-                            let angle = if let Some((wb, _)) = webbt_registry.active_sterzo(now) {
+                            let angle = if let Some((wb, _, _)) = webbt_registry.active_sterzo(now) {
                                 wb.angle_deg.unwrap_or(0.0)
                             } else {
                                 let s = sterzo_rx.borrow().clone();
@@ -441,16 +557,24 @@ async fn main() -> anyhow::Result<()> {
                 let wind_mps = tel_fresh.map(|t| t.wind_speed_mps).unwrap_or(0.0);
                 let actual_speed_mps = tel_fresh.map(|t| t.actual_speed_mps).unwrap_or(0.0);
 
-                let want_native_ftms =
-                    !args.no_native_ble && !ctrl.mock_ftms && !webbt_registry.is_claimed(SensorKind::Ftms);
+                let ftms_target = target_ftms_tx.borrow().clone();
+                let hrm_target = target_hrm_tx.borrow().clone();
+                let sterzo_target = target_sterzo_tx.borrow().clone();
+
+                let want_native_ftms = !args.no_native_ble
+                    && !ctrl.mock_ftms
+                    && !webbt_registry.is_claimed(SensorKind::Ftms)
+                    && !ftms_target.is_disconnected();
                 let want_native_hrm = !args.no_native_ble
                     && !args.no_hr
                     && !ctrl.mock_hrm
-                    && !webbt_registry.is_claimed(SensorKind::Hrm);
+                    && !webbt_registry.is_claimed(SensorKind::Hrm)
+                    && !hrm_target.is_disconnected();
                 let want_native_sterzo = !args.no_native_ble
                     && !args.no_sterzo
                     && !ctrl.mock_sterzo
-                    && !webbt_registry.is_claimed(SensorKind::Sterzo);
+                    && !webbt_registry.is_claimed(SensorKind::Sterzo)
+                    && !sterzo_target.is_disconnected();
 
                 want_ftms_tx.send_if_modified(|cur| {
                     if *cur != want_native_ftms {
@@ -488,6 +612,7 @@ async fn main() -> anyhow::Result<()> {
                     &native_hr,
                     &sterzo_reading,
                     (want_native_ftms, want_native_hrm, want_native_sterzo),
+                    (&ftms_target, &hrm_target, &sterzo_target),
                     now,
                 );
                 let trainer_ok = resolved.trainer_ok;
@@ -618,8 +743,11 @@ async fn main() -> anyhow::Result<()> {
                     None => "WAIT",
                 };
 
-                if now.duration_since(last_ui_push) >= Duration::from_millis(100) {
+                if ui_dirty || now.duration_since(last_ui_push) >= Duration::from_millis(100) {
+                    ui_dirty = false;
                     last_ui_push = now;
+                    let ble_scan = ble_scan_rx.borrow().clone();
+                    let web_clients = ws_clients_count.load(Ordering::Relaxed);
                     let _ = snapshot_tx.send(UiSnapshot {
                         game_state: game_state.to_string(),
                         on_bike,
@@ -637,6 +765,8 @@ async fn main() -> anyhow::Result<()> {
                         hrm_status: resolved.hrm_status,
                         sterzo_status: resolved.sterzo_status,
                         sim_target: sim_target_snapshot,
+                        web_clients,
+                        ble_scan,
                         recording,
                         power_w,
                         cadence_rpm,

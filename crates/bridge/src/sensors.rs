@@ -1,4 +1,4 @@
-//! Sensor registry, Web Bluetooth ingestion state, and per-device source resolution.
+//! Sensor registry, Web Bluetooth ingestion state, native BLE target state, and precedence resolution.
 
 use std::time::{Duration, Instant};
 
@@ -28,12 +28,49 @@ pub enum SensorSource {
     None,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeTargetState {
+    #[default]
+    Auto,
+    Pinned,
+    Disconnected,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum NativeTargetConfig {
+    #[default]
+    Auto,
+    Pinned {
+        id: String,
+        name: String,
+    },
+    Disconnected,
+}
+
+impl NativeTargetConfig {
+    pub fn to_state(&self) -> (NativeTargetState, Option<String>) {
+        match self {
+            Self::Auto => (NativeTargetState::Auto, None),
+            Self::Pinned { name, .. } => (NativeTargetState::Pinned, Some(name.clone())),
+            Self::Disconnected => (NativeTargetState::Disconnected, None),
+        }
+    }
+
+    pub fn is_disconnected(&self) -> bool {
+        matches!(self, Self::Disconnected)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceStatus {
     pub source: SensorSource,
     pub connected: bool,
     pub device_name: Option<String>,
     pub native_scanning: bool,
+    pub owner_client_id: Option<u64>,
+    pub native_target: NativeTargetState,
+    pub pinned_device_name: Option<String>,
 }
 
 impl Default for DeviceStatus {
@@ -43,8 +80,80 @@ impl Default for DeviceStatus {
             connected: false,
             device_name: None,
             native_scanning: false,
+            owner_client_id: None,
+            native_target: NativeTargetState::Auto,
+            pinned_device_name: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleDiscoveredDevice {
+    pub id: String,
+    pub address: String,
+    pub name: String,
+    pub rssi: Option<i16>,
+    pub services: Vec<SensorKind>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BleScanSnapshot {
+    pub scanning: bool,
+    pub filter: Option<SensorKind>,
+    pub devices: Vec<BleDiscoveredDevice>,
+    pub error: Option<String>,
+    pub native_ble_available: bool,
+}
+
+impl Default for BleScanSnapshot {
+    fn default() -> Self {
+        Self {
+            scanning: false,
+            filter: None,
+            devices: Vec::new(),
+            error: None,
+            native_ble_available: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BleScanAction {
+    Start,
+    Stop,
+    Clear,
+}
+
+#[derive(Debug, Clone)]
+pub enum NativeBleAction {
+    Scan {
+        action: BleScanAction,
+        filter: Option<SensorKind>,
+    },
+    NativeConnect {
+        sensor: SensorKind,
+        device_id: String,
+        device_name: String,
+    },
+    NativeDisconnect {
+        sensor: SensorKind,
+    },
+    NativeAuto {
+        sensor: SensorKind,
+    },
+    ReleaseWebbt {
+        sensor: SensorKind,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerClientNotice {
+    SensorReleased {
+        target_conn_id: u64,
+        sensor: SensorKind,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -128,28 +237,60 @@ impl<T: Default + Clone> WebBtSlot<T> {
         self.data = T::default();
     }
 
-    fn apply_claim(&mut self, conn_id: u64, claimed: bool, device_name: Option<String>) {
+    fn apply_claim(
+        &mut self,
+        conn_id: u64,
+        sensor: SensorKind,
+        claimed: bool,
+        device_name: Option<String>,
+    ) -> Option<ServerClientNotice> {
         if claimed {
-            if self.owner != Some(conn_id) {
-                self.connected = false;
-                self.last_seen = None;
-                self.data = T::default();
-                self.device_name = None;
+            let mut notice = None;
+            if let Some(prev_owner) = self.owner {
+                if prev_owner != conn_id {
+                    notice = Some(ServerClientNotice::SensorReleased {
+                        target_conn_id: prev_owner,
+                        sensor,
+                        reason: "taken_over".to_string(),
+                    });
+                    self.connected = false;
+                    self.last_seen = None;
+                    self.data = T::default();
+                    self.device_name = None;
+                }
             }
             self.owner = Some(conn_id);
             self.claimed = true;
             if device_name.is_some() {
                 self.device_name = device_name;
             }
-        } else if self.owner.is_none() || self.owner == Some(conn_id) {
-            self.clear();
+            notice
+        } else {
+            if self.owner.is_none() || self.owner == Some(conn_id) {
+                self.clear();
+            }
+            None
         }
+    }
+
+    fn force_release(&mut self, sensor: SensorKind, reason: &str) -> Option<ServerClientNotice> {
+        let prev_owner = self.owner;
+        self.clear();
+        prev_owner.map(|target_conn_id| ServerClientNotice::SensorReleased {
+            target_conn_id,
+            sensor,
+            reason: reason.to_string(),
+        })
     }
 
     fn clear_if_owner(&mut self, conn_id: u64) {
         if self.owner == Some(conn_id) {
             self.clear();
         }
+    }
+
+    fn accepts_reading_from(&self, conn_id: u64) -> bool {
+        !self.claimed || self.owner.is_none() || self.owner == Some(conn_id)
     }
 
     fn is_fresh(&self, now: Instant) -> bool {
@@ -159,9 +300,9 @@ impl<T: Default + Clone> WebBtSlot<T> {
                 .is_some_and(|ts| now.saturating_duration_since(ts) <= WEBBT_STALE_TIMEOUT)
     }
 
-    fn active(&self, now: Instant) -> Option<(&T, Option<&str>)> {
+    fn active(&self, now: Instant) -> Option<(&T, Option<&str>, Option<u64>)> {
         self.is_fresh(now)
-            .then_some((&self.data, self.device_name.as_deref()))
+            .then_some((&self.data, self.device_name.as_deref(), self.owner))
     }
 }
 
@@ -173,7 +314,7 @@ pub struct WebBtRegistry {
 }
 
 impl WebBtRegistry {
-    pub fn apply_event(&mut self, event: WebBtSensorEvent, now: Instant) {
+    pub fn apply_event(&mut self, event: WebBtSensorEvent, now: Instant) -> Option<ServerClientNotice> {
         match event {
             WebBtSensorEvent::Claim {
                 conn_id,
@@ -181,9 +322,9 @@ impl WebBtRegistry {
                 claimed,
                 device_name,
             } => match sensor {
-                SensorKind::Ftms => self.ftms.apply_claim(conn_id, claimed, device_name),
-                SensorKind::Hrm => self.hrm.apply_claim(conn_id, claimed, device_name),
-                SensorKind::Sterzo => self.sterzo.apply_claim(conn_id, claimed, device_name),
+                SensorKind::Ftms => self.ftms.apply_claim(conn_id, sensor, claimed, device_name),
+                SensorKind::Hrm => self.hrm.apply_claim(conn_id, sensor, claimed, device_name),
+                SensorKind::Sterzo => self.sterzo.apply_claim(conn_id, sensor, claimed, device_name),
             },
             WebBtSensorEvent::Reading {
                 conn_id,
@@ -195,88 +336,109 @@ impl WebBtRegistry {
                 speed_mps,
                 heart_rate_bpm,
                 angle_deg,
-            } => match sensor {
-                SensorKind::Ftms => {
-                    if self.ftms.owner != Some(conn_id) {
-                        self.ftms.data = WebBtFtmsData::default();
-                        self.ftms.device_name = None;
+            } => {
+                match sensor {
+                    SensorKind::Ftms => {
+                        if !self.ftms.accepts_reading_from(conn_id) {
+                            return None;
+                        }
+                        if self.ftms.owner != Some(conn_id) {
+                            self.ftms.data = WebBtFtmsData::default();
+                            self.ftms.device_name = None;
+                        }
+                        self.ftms.owner = Some(conn_id);
+                        self.ftms.claimed = true;
+                        if device_name.is_some() {
+                            self.ftms.device_name = device_name;
+                        }
+                        if connected {
+                            self.ftms.connected = true;
+                            self.ftms.last_seen = Some(now);
+                            if let Some(v) = power_w.filter(|v| v.is_finite()) {
+                                self.ftms.data.power_w = Some(v.clamp(0.0, 4000.0));
+                            }
+                            if let Some(v) = cadence_rpm.filter(|v| v.is_finite()) {
+                                self.ftms.data.cadence_rpm = Some(v.clamp(0.0, 300.0));
+                            }
+                            if let Some(v) = speed_mps.filter(|v| v.is_finite()) {
+                                self.ftms.data.speed_mps = Some(v.max(0.0));
+                            }
+                            if let Some(v) = heart_rate_bpm.filter(|v| v.is_finite() && *v > 0.0) {
+                                self.ftms.data.heart_rate_bpm = Some(v.clamp(0.0, 260.0));
+                            }
+                        } else {
+                            self.ftms.connected = false;
+                            self.ftms.last_seen = None;
+                            self.ftms.data = WebBtFtmsData::default();
+                        }
                     }
-                    self.ftms.owner = Some(conn_id);
-                    self.ftms.claimed = true;
-                    if device_name.is_some() {
-                        self.ftms.device_name = device_name;
+                    SensorKind::Hrm => {
+                        if !self.hrm.accepts_reading_from(conn_id) {
+                            return None;
+                        }
+                        if self.hrm.owner != Some(conn_id) {
+                            self.hrm.data = WebBtHrmData::default();
+                            self.hrm.device_name = None;
+                        }
+                        self.hrm.owner = Some(conn_id);
+                        self.hrm.claimed = true;
+                        if device_name.is_some() {
+                            self.hrm.device_name = device_name;
+                        }
+                        if connected {
+                            self.hrm.connected = true;
+                            self.hrm.last_seen = Some(now);
+                            if let Some(v) = heart_rate_bpm.filter(|v| v.is_finite() && *v > 0.0) {
+                                self.hrm.data.bpm = Some(v.clamp(0.0, 260.0));
+                            }
+                        } else {
+                            self.hrm.connected = false;
+                            self.hrm.last_seen = None;
+                            self.hrm.data = WebBtHrmData::default();
+                        }
                     }
-                    if connected {
-                        self.ftms.connected = true;
-                        self.ftms.last_seen = Some(now);
-                        if let Some(v) = power_w.filter(|v| v.is_finite()) {
-                            self.ftms.data.power_w = Some(v.clamp(0.0, 4000.0));
+                    SensorKind::Sterzo => {
+                        if !self.sterzo.accepts_reading_from(conn_id) {
+                            return None;
                         }
-                        if let Some(v) = cadence_rpm.filter(|v| v.is_finite()) {
-                            self.ftms.data.cadence_rpm = Some(v.clamp(0.0, 300.0));
+                        if self.sterzo.owner != Some(conn_id) {
+                            self.sterzo.data = WebBtSterzoData::default();
+                            self.sterzo.device_name = None;
                         }
-                        if let Some(v) = speed_mps.filter(|v| v.is_finite()) {
-                            self.ftms.data.speed_mps = Some(v.max(0.0));
+                        self.sterzo.owner = Some(conn_id);
+                        self.sterzo.claimed = true;
+                        if device_name.is_some() {
+                            self.sterzo.device_name = device_name;
                         }
-                        if let Some(v) = heart_rate_bpm.filter(|v| v.is_finite() && *v > 0.0) {
-                            self.ftms.data.heart_rate_bpm = Some(v.clamp(0.0, 260.0));
+                        if connected {
+                            self.sterzo.connected = true;
+                            self.sterzo.last_seen = Some(now);
+                            if let Some(v) = angle_deg.filter(|v| v.is_finite()) {
+                                self.sterzo.data.angle_deg = Some(v.clamp(-90.0, 90.0));
+                            }
+                        } else {
+                            self.sterzo.connected = false;
+                            self.sterzo.last_seen = None;
+                            self.sterzo.data = WebBtSterzoData::default();
                         }
-                    } else {
-                        self.ftms.connected = false;
-                        self.ftms.last_seen = None;
-                        self.ftms.data = WebBtFtmsData::default();
                     }
                 }
-                SensorKind::Hrm => {
-                    if self.hrm.owner != Some(conn_id) {
-                        self.hrm.data = WebBtHrmData::default();
-                        self.hrm.device_name = None;
-                    }
-                    self.hrm.owner = Some(conn_id);
-                    self.hrm.claimed = true;
-                    if device_name.is_some() {
-                        self.hrm.device_name = device_name;
-                    }
-                    if connected {
-                        self.hrm.connected = true;
-                        self.hrm.last_seen = Some(now);
-                        if let Some(v) = heart_rate_bpm.filter(|v| v.is_finite() && *v > 0.0) {
-                            self.hrm.data.bpm = Some(v.clamp(0.0, 260.0));
-                        }
-                    } else {
-                        self.hrm.connected = false;
-                        self.hrm.last_seen = None;
-                        self.hrm.data = WebBtHrmData::default();
-                    }
-                }
-                SensorKind::Sterzo => {
-                    if self.sterzo.owner != Some(conn_id) {
-                        self.sterzo.data = WebBtSterzoData::default();
-                        self.sterzo.device_name = None;
-                    }
-                    self.sterzo.owner = Some(conn_id);
-                    self.sterzo.claimed = true;
-                    if device_name.is_some() {
-                        self.sterzo.device_name = device_name;
-                    }
-                    if connected {
-                        self.sterzo.connected = true;
-                        self.sterzo.last_seen = Some(now);
-                        if let Some(v) = angle_deg.filter(|v| v.is_finite()) {
-                            self.sterzo.data.angle_deg = Some(v.clamp(-90.0, 90.0));
-                        }
-                    } else {
-                        self.sterzo.connected = false;
-                        self.sterzo.last_seen = None;
-                        self.sterzo.data = WebBtSterzoData::default();
-                    }
-                }
-            },
+                None
+            }
             WebBtSensorEvent::Disconnected { conn_id } => {
                 self.ftms.clear_if_owner(conn_id);
                 self.hrm.clear_if_owner(conn_id);
                 self.sterzo.clear_if_owner(conn_id);
+                None
             }
+        }
+    }
+
+    pub fn force_release(&mut self, sensor: SensorKind, reason: &str) -> Option<ServerClientNotice> {
+        match sensor {
+            SensorKind::Ftms => self.ftms.force_release(sensor, reason),
+            SensorKind::Hrm => self.hrm.force_release(sensor, reason),
+            SensorKind::Sterzo => self.sterzo.force_release(sensor, reason),
         }
     }
 
@@ -288,15 +450,27 @@ impl WebBtRegistry {
         }
     }
 
-    pub fn active_ftms(&self, now: Instant) -> Option<(&WebBtFtmsData, Option<&str>)> {
+    #[cfg(test)]
+    pub fn owner(&self, sensor: SensorKind) -> Option<u64> {
+        match sensor {
+            SensorKind::Ftms => self.ftms.owner,
+            SensorKind::Hrm => self.hrm.owner,
+            SensorKind::Sterzo => self.sterzo.owner,
+        }
+    }
+
+    pub fn active_ftms(&self, now: Instant) -> Option<(&WebBtFtmsData, Option<&str>, Option<u64>)> {
         self.ftms.active(now)
     }
 
-    pub fn active_hrm(&self, now: Instant) -> Option<(&WebBtHrmData, Option<&str>)> {
+    pub fn active_hrm(&self, now: Instant) -> Option<(&WebBtHrmData, Option<&str>, Option<u64>)> {
         self.hrm.active(now)
     }
 
-    pub fn active_sterzo(&self, now: Instant) -> Option<(&WebBtSterzoData, Option<&str>)> {
+    pub fn active_sterzo(
+        &self,
+        now: Instant,
+    ) -> Option<(&WebBtSterzoData, Option<&str>, Option<u64>)> {
         self.sterzo.active(now)
     }
 }
@@ -325,9 +499,14 @@ pub fn resolve_sensors(
     native_hr: &HrReading,
     native_sterzo: &SterzoReading,
     want_native: (bool, bool, bool),
+    native_targets: (&NativeTargetConfig, &NativeTargetConfig, &NativeTargetConfig),
     now: Instant,
 ) -> ResolvedSensors {
     let (want_ftms, want_hrm, want_sterzo) = want_native;
+    let (ftms_target, hrm_target, sterzo_target) = native_targets;
+    let (ftms_target_state, ftms_pinned_name) = ftms_target.to_state();
+    let (hrm_target_state, hrm_pinned_name) = hrm_target.to_state();
+    let (sterzo_target_state, sterzo_pinned_name) = sterzo_target.to_state();
 
     // 1. FTMS precedence: Mock -> WebBT -> Native -> None.
     //    When mocked, never leak mock HR into live HRM fallback.
@@ -345,9 +524,12 @@ pub fn resolve_sensors(
                     connected: true,
                     device_name: None,
                     native_scanning: false,
+                    owner_client_id: None,
+                    native_target: ftms_target_state,
+                    pinned_device_name: ftms_pinned_name,
                 },
             )
-        } else if let Some((wb, name)) = webbt.active_ftms(now) {
+        } else if let Some((wb, name, owner)) = webbt.active_ftms(now) {
             let owned_name = name.map(str::to_string);
             (
                 true,
@@ -361,6 +543,9 @@ pub fn resolve_sensors(
                     connected: true,
                     device_name: owned_name,
                     native_scanning: false,
+                    owner_client_id: owner,
+                    native_target: ftms_target_state,
+                    pinned_device_name: ftms_pinned_name,
                 },
             )
         } else if native_ftms.connected {
@@ -377,6 +562,9 @@ pub fn resolve_sensors(
                     connected: true,
                     device_name: owned_name,
                     native_scanning: false,
+                    owner_client_id: None,
+                    native_target: ftms_target_state,
+                    pinned_device_name: ftms_pinned_name,
                 },
             )
         } else {
@@ -391,7 +579,10 @@ pub fn resolve_sensors(
                     source: SensorSource::None,
                     connected: false,
                     device_name: None,
-                    native_scanning: want_ftms,
+                    native_scanning: want_ftms && !ftms_target.is_disconnected(),
+                    owner_client_id: None,
+                    native_target: ftms_target_state,
+                    pinned_device_name: ftms_pinned_name,
                 },
             )
         };
@@ -406,9 +597,12 @@ pub fn resolve_sensors(
                 connected: true,
                 device_name: None,
                 native_scanning: false,
+                owner_client_id: None,
+                native_target: hrm_target_state,
+                pinned_device_name: hrm_pinned_name,
             },
         )
-    } else if let Some((wb, name)) = webbt.active_hrm(now) {
+    } else if let Some((wb, name, owner)) = webbt.active_hrm(now) {
         (
             true,
             wb.bpm.unwrap_or(0.0),
@@ -417,6 +611,9 @@ pub fn resolve_sensors(
                 connected: true,
                 device_name: name.map(str::to_string),
                 native_scanning: false,
+                owner_client_id: owner,
+                native_target: hrm_target_state,
+                pinned_device_name: hrm_pinned_name,
             },
         )
     } else if native_hr.connected {
@@ -428,6 +625,9 @@ pub fn resolve_sensors(
                 connected: true,
                 device_name: native_hr.device_name.clone(),
                 native_scanning: false,
+                owner_client_id: None,
+                native_target: hrm_target_state,
+                pinned_device_name: hrm_pinned_name,
             },
         )
     } else if let Some(bpm) = live_ftms_hr {
@@ -438,7 +638,10 @@ pub fn resolve_sensors(
                 source: SensorSource::Ftms,
                 connected: true,
                 device_name: ftms_device_name,
-                native_scanning: want_hrm,
+                native_scanning: want_hrm && !hrm_target.is_disconnected(),
+                owner_client_id: None,
+                native_target: hrm_target_state,
+                pinned_device_name: hrm_pinned_name,
             },
         )
     } else {
@@ -449,7 +652,10 @@ pub fn resolve_sensors(
                 source: SensorSource::None,
                 connected: false,
                 device_name: None,
-                native_scanning: want_hrm,
+                native_scanning: want_hrm && !hrm_target.is_disconnected(),
+                owner_client_id: None,
+                native_target: hrm_target_state,
+                pinned_device_name: hrm_pinned_name,
             },
         )
     };
@@ -465,9 +671,12 @@ pub fn resolve_sensors(
                 connected: true,
                 device_name: None,
                 native_scanning: false,
+                owner_client_id: None,
+                native_target: sterzo_target_state,
+                pinned_device_name: sterzo_pinned_name,
             },
         )
-    } else if let Some((wb, name)) = webbt.active_sterzo(now) {
+    } else if let Some((wb, name, owner)) = webbt.active_sterzo(now) {
         (
             true,
             wb.angle_deg.unwrap_or(0.0),
@@ -477,6 +686,9 @@ pub fn resolve_sensors(
                 connected: true,
                 device_name: name.map(str::to_string),
                 native_scanning: false,
+                owner_client_id: owner,
+                native_target: sterzo_target_state,
+                pinned_device_name: sterzo_pinned_name,
             },
         )
     } else if native_sterzo.connected {
@@ -489,6 +701,9 @@ pub fn resolve_sensors(
                 connected: true,
                 device_name: native_sterzo.device_name.clone(),
                 native_scanning: false,
+                owner_client_id: None,
+                native_target: sterzo_target_state,
+                pinned_device_name: sterzo_pinned_name,
             },
         )
     } else {
@@ -500,7 +715,10 @@ pub fn resolve_sensors(
                 source: SensorSource::None,
                 connected: false,
                 device_name: None,
-                native_scanning: want_sterzo,
+                native_scanning: want_sterzo && !sterzo_target.is_disconnected(),
+                owner_client_id: None,
+                native_target: sterzo_target_state,
+                pinned_device_name: sterzo_pinned_name,
             },
         )
     };
@@ -561,6 +779,7 @@ mod tests {
         let now = Instant::now();
         let mut ctrl = base_control();
         let mut webbt = WebBtRegistry::default();
+        let auto = NativeTargetConfig::Auto;
 
         let native_ftms = FtmsReading {
             connected: true,
@@ -585,6 +804,7 @@ mod tests {
             &native_hr,
             &native_sterzo,
             (true, true, true),
+            (&auto, &auto, &auto),
             now,
         );
         assert_eq!(r.ftms_status.source, SensorSource::Native);
@@ -631,9 +851,11 @@ mod tests {
             &native_hr,
             &native_sterzo,
             (false, true, false),
+            (&auto, &auto, &auto),
             now,
         );
         assert_eq!(r.ftms_status.source, SensorSource::Webbt);
+        assert_eq!(r.ftms_status.owner_client_id, Some(1));
         assert_eq!(r.power_w, 260.0);
         assert_eq!(r.hrm_status.source, SensorSource::Ftms);
         assert_eq!(r.hr_bpm, 152.0);
@@ -649,6 +871,7 @@ mod tests {
             &native_hr,
             &native_sterzo,
             (false, true, false),
+            (&auto, &auto, &auto),
             now,
         );
         assert_eq!(r.ftms_status.source, SensorSource::Mock);
@@ -669,11 +892,121 @@ mod tests {
             &native_hr,
             &native_sterzo,
             (false, true, false),
+            (&auto, &auto, &auto),
             now,
         );
         assert_eq!(r.sterzo_status.source, SensorSource::Mock);
         assert!(r.sterzo_use_zero_center);
         assert_eq!(r.steer_angle_deg, 12.0);
+    }
+
+    #[test]
+    fn takeover_notifies_previous_owner_and_ignores_stale_readings() {
+        let now = Instant::now();
+        let mut reg = WebBtRegistry::default();
+
+        // Client 1 claims and sends reading.
+        assert!(reg
+            .apply_event(
+                WebBtSensorEvent::Claim {
+                    conn_id: 1,
+                    sensor: SensorKind::Ftms,
+                    claimed: true,
+                    device_name: Some("Tab1 Kickr".to_string()),
+                },
+                now,
+            )
+            .is_none());
+        reg.apply_event(
+            WebBtSensorEvent::Reading {
+                conn_id: 1,
+                sensor: SensorKind::Ftms,
+                connected: true,
+                device_name: None,
+                power_w: Some(200.0),
+                cadence_rpm: None,
+                speed_mps: None,
+                heart_rate_bpm: None,
+                angle_deg: None,
+            },
+            now,
+        );
+        assert_eq!(reg.owner(SensorKind::Ftms), Some(1));
+
+        // Client 2 takes over -> notifies Client 1 and clears Client 1's reading.
+        let notice = reg.apply_event(
+            WebBtSensorEvent::Claim {
+                conn_id: 2,
+                sensor: SensorKind::Ftms,
+                claimed: true,
+                device_name: Some("Tab2 Neo".to_string()),
+            },
+            now,
+        );
+        assert_eq!(
+            notice,
+            Some(ServerClientNotice::SensorReleased {
+                target_conn_id: 1,
+                sensor: SensorKind::Ftms,
+                reason: "taken_over".to_string(),
+            })
+        );
+        assert_eq!(reg.owner(SensorKind::Ftms), Some(2));
+        assert!(reg.active_ftms(now).is_none());
+
+        // Late reading from Client 1 is ignored and cannot steal ownership back.
+        reg.apply_event(
+            WebBtSensorEvent::Reading {
+                conn_id: 1,
+                sensor: SensorKind::Ftms,
+                connected: true,
+                device_name: Some("Tab1 Kickr".to_string()),
+                power_w: Some(999.0),
+                cadence_rpm: None,
+                speed_mps: None,
+                heart_rate_bpm: None,
+                angle_deg: None,
+            },
+            now,
+        );
+        assert_eq!(reg.owner(SensorKind::Ftms), Some(2));
+        assert!(reg.active_ftms(now).is_none());
+
+        // force_release clears Client 2 and emits SensorReleased.
+        let rel = reg.force_release(SensorKind::Ftms, "released_by_client");
+        assert_eq!(
+            rel,
+            Some(ServerClientNotice::SensorReleased {
+                target_conn_id: 2,
+                sensor: SensorKind::Ftms,
+                reason: "released_by_client".to_string(),
+            })
+        );
+        assert!(!reg.is_claimed(SensorKind::Ftms));
+    }
+
+    #[test]
+    fn disconnected_native_target_suppresses_scanning_flag() {
+        let now = Instant::now();
+        let ctrl = base_control();
+        let webbt = WebBtRegistry::default();
+        let dis = NativeTargetConfig::Disconnected;
+        let auto = NativeTargetConfig::Auto;
+
+        let r = resolve_sensors(
+            &ctrl,
+            &webbt,
+            &FtmsReading::default(),
+            &HrReading::default(),
+            &SterzoReading::default(),
+            (true, true, true),
+            (&dis, &auto, &auto),
+            now,
+        );
+        assert!(!r.ftms_status.native_scanning);
+        assert_eq!(r.ftms_status.native_target, NativeTargetState::Disconnected);
+        assert!(r.hrm_status.native_scanning);
+        assert_eq!(r.hrm_status.native_target, NativeTargetState::Auto);
     }
 
     #[test]

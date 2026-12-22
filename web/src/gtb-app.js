@@ -6,6 +6,8 @@ import { WebBtManager } from './webbt.js';
  * @typedef {import('./webbt.js').SensorKind} SensorKind
  * @typedef {import('./webbt.js').WebBtDeviceState} WebBtDeviceState
  * @typedef {import('./client.js').DeviceStatus} DeviceStatus
+ * @typedef {import('./client.js').BleDiscoveredDevice} BleDiscoveredDevice
+ * @typedef {import('./client.js').BleScanSnapshot} BleScanSnapshot
  */
 
 /**
@@ -53,21 +55,36 @@ function formatSourceBadge(status, mocked) {
   return { label: 'IDLE', cls: '' };
 }
 
+/** @param {SensorKind} sensor */
+function sensorShortLabel(sensor) {
+  if (sensor === 'ftms') return 'FTMS';
+  if (sensor === 'hrm') return 'HRM';
+  return 'Sterzo';
+}
+
 /** @returns {WebBtDeviceState} */
 function idleBt() {
-  return { status: 'idle', deviceName: null, canReconnect: false, error: null };
+  return { status: 'idle', deviceName: null, canReconnect: false, error: null, notice: null };
 }
 
 export class GtbApp extends LitElement {
   static properties = {
     connected: { state: true },
+    clientId: { state: true },
     snapshot: { state: true },
     webbtStates: { state: true },
   };
 
+  /** @type {string | null} */
+  #editingNumberField = null;
+  /** @type {Map<string, { value: number; until: number }>} */
+  #localSliderOverrides = new Map();
+
   constructor() {
     super();
     this.connected = false;
+    /** @type {number | null} */
+    this.clientId = null;
     /** @type {import('./client.js').UiSnapshot | null} */
     this.snapshot = null;
     /** @type {Record<SensorKind, WebBtDeviceState>} */
@@ -80,10 +97,22 @@ export class GtbApp extends LitElement {
     this.client = new BridgeClient();
     this.webbt = new WebBtManager();
 
+    this.client.addEventListener('welcome', (ev) => {
+      this.clientId = /** @type {CustomEvent<number>} */ (ev).detail;
+    });
+
+    this.client.addEventListener('sensor_released', (ev) => {
+      const { sensor, reason } =
+        /** @type {CustomEvent<{ sensor: SensorKind; reason: string }>} */ (ev).detail;
+      this.webbt.forceReleaseLocal(sensor, reason);
+    });
+
     this.client.addEventListener('status', (ev) => {
       const isUp = /** @type {CustomEvent<boolean>} */ (ev).detail;
       this.connected = isUp;
-      if (isUp) {
+      if (!isUp) {
+        this.clientId = null;
+      } else {
         this.webbt.resyncActiveSessions(
           (sensor, claimed, deviceName) => this.client.sendSensorClaim(sensor, claimed, deviceName),
           (payload) => this.client.sendSensorReading(payload),
@@ -146,7 +175,66 @@ export class GtbApp extends LitElement {
 
   /** @param {import('./client.js').ControlPatch} patch */
   patchControl(patch) {
+    // Preset clicks clear temporary local slider guards immediately.
+    for (const key of Object.keys(patch)) {
+      this.#localSliderOverrides.delete(key);
+    }
     this.client.sendPatch(patch);
+  }
+
+  /**
+   * Patch a slider with a brief 250 ms local value hold so 10 Hz server snapshots
+   * never jitter the thumb backward mid-drag while other clients still mirror live.
+   * @param {string} field
+   * @param {Event} event
+   */
+  #patchSlider(field, event) {
+    const val = this.#numValue(event);
+    this.#localSliderOverrides.set(field, { value: val, until: performance.now() + 250 });
+    this.client.sendPatch({ [field]: val });
+  }
+
+  /**
+   * @param {string} field
+   * @param {number} serverValue
+   */
+  #sliderVal(field, serverValue) {
+    const entry = this.#localSliderOverrides.get(field);
+    if (entry && performance.now() < entry.until) {
+      return entry.value;
+    }
+    if (entry) {
+      this.#localSliderOverrides.delete(field);
+    }
+    return serverValue;
+  }
+
+  /**
+   * @param {string} field
+   * @param {string} selector
+   * @param {number} serverValue
+   */
+  #numberVal(field, selector, serverValue) {
+    if (this.#editingNumberField === field) {
+      const el = this.querySelector(selector);
+      if (el instanceof HTMLInputElement) {
+        return el.value;
+      }
+    }
+    return String(serverValue);
+  }
+
+  /**
+   * @param {string} field
+   * @param {number} serverValue
+   * @param {Event} event
+   */
+  #commitNumber(field, serverValue, event) {
+    this.#editingNumberField = null;
+    const val = this.#numValue(event);
+    if (Number.isFinite(val) && val !== serverValue) {
+      this.patchControl({ [field]: val });
+    }
   }
 
   /** @param {SensorKind} sensor */
@@ -194,27 +282,92 @@ export class GtbApp extends LitElement {
   }
 
   /**
-   * @param {SensorKind} sensor
+   * @param {DeviceStatus | undefined} status
+   * @param {string} deviceName
    */
-  #renderBtActions(sensor) {
+  #isNativeDeviceConnected(status, deviceName) {
+    return status?.source === 'native' && status.device_name === deviceName;
+  }
+
+  /**
+   * @param {SensorKind} sensor
+   * @param {DeviceStatus | undefined} status
+   * @param {boolean} mocked
+   */
+  #renderSensorActions(sensor, status, mocked) {
     const bt = this.webbtStates[sensor];
     const supported = this.webbt.support.supported;
     const busy = bt.status === 'pairing' || bt.status === 'connecting';
+    const nativeAvailable = this.snapshot?.ble_scan?.native_ble_available ?? true;
 
-    if (bt.status === 'connected') {
+    if (status?.source === 'native') {
       return html`
         <button
           type="button"
           class="compact ghost"
-          data-testid="btn-disconnect-${sensor}"
-          @click=${() => this.#disconnectSensor(sensor)}
+          data-testid="btn-disconnect-native-${sensor}"
+          @click=${() => this.client.sendNativeDisconnect(sensor)}
         >
           Disconnect
         </button>
       `;
     }
 
+    if (status?.source === 'webbt') {
+      const ownedByMe = this.clientId !== null && status.owner_client_id === this.clientId;
+      if (ownedByMe) {
+        return html`
+          <button
+            type="button"
+            class="compact ghost"
+            data-testid="btn-disconnect-${sensor}"
+            @click=${() => this.#disconnectSensor(sensor)}
+          >
+            Disconnect
+          </button>
+        `;
+      }
+      return html`
+        <button
+          type="button"
+          class="compact ghost"
+          data-testid="btn-release-webbt-${sensor}"
+          @click=${() => this.client.sendReleaseWebbt(sensor)}
+        >
+          Release
+        </button>
+      `;
+    }
+
     return html`
+      ${
+        !mocked && status?.native_target === 'disconnected' && nativeAvailable
+          ? html`
+              <button
+                type="button"
+                class="compact"
+                data-testid="btn-native-auto-${sensor}"
+                @click=${() => this.client.sendNativeAuto(sensor)}
+              >
+                Auto-Scan
+              </button>
+            `
+          : null
+      }
+      ${
+        nativeAvailable
+          ? html`
+              <button
+                type="button"
+                class="compact ghost"
+                data-testid="btn-scan-${sensor}"
+                @click=${() => this.client.sendBleScan('start', sensor)}
+              >
+                Scan Bridge
+              </button>
+            `
+          : null
+      }
       ${
         bt.canReconnect && bt.status === 'disconnected'
           ? html`
@@ -239,6 +392,152 @@ export class GtbApp extends LitElement {
         ${busy ? 'Pairing…' : 'Pair WebBT'}
       </button>
     `;
+  }
+
+  /**
+   * @param {BleScanSnapshot | undefined} scan
+   */
+  #renderBleScanTray(scan) {
+    if (!scan) return null;
+    if (!scan.scanning && scan.devices.length === 0 && !scan.error) {
+      return null;
+    }
+
+    const snap = this.snapshot;
+    /** @param {SensorKind} s */
+    const statusFor = (s) =>
+      s === 'ftms' ? snap?.ftms_status : s === 'hrm' ? snap?.hrm_status : snap?.sterzo_status;
+
+    const filterLabel = scan.filter ? ` (${sensorShortLabel(scan.filter)})` : '';
+
+    return html`
+      <div class="ble-scan-tray" data-testid="ble-scan-tray">
+        <div class="ble-scan-head">
+          <div class="ble-scan-title">
+            <span class="badge ${scan.scanning ? 'warn' : ''}">
+              ${scan.scanning ? 'SCANNING' : 'READY'}
+            </span>
+            <span>
+              ${
+                scan.scanning
+                  ? `Scanning bridge Bluetooth${filterLabel}…`
+                  : `Nearby Bridge BLE${filterLabel} (${scan.devices.length})`
+              }
+            </span>
+          </div>
+          <div class="header-actions">
+            ${
+              scan.scanning
+                ? html`
+                    <button
+                      type="button"
+                      class="compact ghost"
+                      @click=${() => this.client.sendBleScan('stop')}
+                    >
+                      Stop
+                    </button>
+                  `
+                : html`
+                    <button
+                      type="button"
+                      class="compact"
+                      @click=${() => this.client.sendBleScan('start', scan.filter)}
+                    >
+                      Rescan
+                    </button>
+                  `
+            }
+            <button
+              type="button"
+              class="compact ghost"
+              data-testid="btn-clear-scan"
+              @click=${() => this.client.sendBleScan('clear')}
+            >
+              Clear
+            </button>
+          </div>
+        </div>
+
+        ${scan.error ? html`<p class="sensor-error" role="alert">${scan.error}</p>` : null}
+
+        ${
+          scan.devices.length > 0
+            ? html`
+                <div class="ble-device-list">
+                  ${scan.devices.map(
+                    (/** @type {BleDiscoveredDevice} */ dev) => html`
+                      <div class="ble-device-row" data-testid="ble-device-${dev.id}">
+                        <div class="ble-device-info">
+                          <span class="ble-device-name">${dev.name}</span>
+                          <span class="ble-device-meta">
+                            ${dev.address}${dev.rssi !== null ? ` · ${dev.rssi} dBm` : ''}
+                          </span>
+                        </div>
+                        <div class="ble-device-actions">
+                          ${dev.services.map((svc) => {
+                            const isConn = this.#isNativeDeviceConnected(statusFor(svc), dev.name);
+                            return html`
+                              <button
+                                type="button"
+                                class="compact ${isConn ? '' : 'primary'}"
+                                data-testid="btn-connect-native-${svc}-${dev.id}"
+                                ?disabled=${isConn}
+                                @click=${() => this.client.sendNativeConnect(svc, dev.id, dev.name)}
+                              >
+                                ${isConn ? `Connected (${sensorShortLabel(svc)})` : `Connect ${sensorShortLabel(svc)}`}
+                              </button>
+                            `;
+                          })}
+                        </div>
+                      </div>
+                    `,
+                  )}
+                </div>
+              `
+            : !scan.scanning && !scan.error
+              ? html`
+                  <p class="muted">
+                    No FTMS, HRM, or Sterzo sensors found. Wake your sensor and scan again.
+                  </p>
+                `
+              : null
+        }
+      </div>
+    `;
+  }
+
+  /**
+   * @param {DeviceStatus | undefined} status
+   * @param {boolean} mocked
+   * @param {string} fallbackIdle
+   * @param {boolean} [isHrm]
+   */
+  #sensorSubtitle(status, mocked, fallbackIdle, isHrm = false) {
+    if (mocked) {
+      return fallbackIdle;
+    }
+    if (status?.source === 'webbt') {
+      const ownerTag =
+        this.clientId !== null && status.owner_client_id === this.clientId
+          ? 'this browser'
+          : 'another client';
+      return `${status.device_name ?? 'WebBT sensor'} · ${ownerTag}`;
+    }
+    if (status?.source === 'native') {
+      return `${status.device_name ?? 'Native BLE sensor'} · bridge`;
+    }
+    if (isHrm && status?.source === 'ftms') {
+      return `From ${status.device_name ?? 'FTMS trainer'}`;
+    }
+    if (status?.native_target === 'disconnected') {
+      return 'Native BLE paused';
+    }
+    if (status?.native_scanning) {
+      return status.pinned_device_name
+        ? `Waiting for ${status.pinned_device_name}…`
+        : 'Scanning via native BLE…';
+    }
+    return fallbackIdle;
   }
 
   /**
@@ -299,32 +598,33 @@ export class GtbApp extends LitElement {
       snap?.game_state === 'BIKE' ? 'ok' : snap?.game_state === 'FOOT' ? 'warn' : '';
 
     const btSupport = this.webbt.support;
+    const scan = snap?.ble_scan;
+    const nativeAvailable = scan?.native_ble_available ?? true;
+    const webClients = snap?.web_clients ?? 0;
 
     const ftmsSubtitle = mockFtms
       ? 'Simulated output · physical trainer held at 0%'
-      : snap?.ftms_status?.device_name
-        ? snap.ftms_status.device_name
-        : snap?.ftms_status?.native_scanning
-          ? 'Scanning via native BLE…'
-          : 'No trainer connected';
+      : this.#sensorSubtitle(snap?.ftms_status, false, 'No trainer connected');
 
     const hrmSubtitle = mockHrm
       ? 'Simulated heart rate'
-      : snap?.hrm_status?.source === 'ftms'
-        ? `From ${snap.hrm_status.device_name ?? 'FTMS trainer'}`
-        : snap?.hrm_status?.device_name
-          ? snap.hrm_status.device_name
-          : snap?.hrm_status?.native_scanning
-            ? 'Scanning via native BLE…'
-            : 'No HRM connected';
+      : this.#sensorSubtitle(snap?.hrm_status, false, 'No HRM connected', true);
 
     const sterzoSubtitle = mockSterzo
       ? 'Simulated steering angle'
-      : snap?.sterzo_status?.device_name
-        ? snap.sterzo_status.device_name
-        : snap?.sterzo_status?.native_scanning
-          ? 'Scanning via native BLE…'
-          : 'Keyboard steering active';
+      : this.#sensorSubtitle(snap?.sterzo_status, false, 'Keyboard steering active');
+
+    const mockWatts = this.#sliderVal('mock_watts', ctrl?.mock_watts ?? 0);
+    const mockCadence = this.#sliderVal('mock_cadence', ctrl?.mock_cadence ?? 0);
+    const mockBrake = this.#sliderVal('mock_brake', ctrl?.mock_brake ?? 0);
+    const mockHr = this.#sliderVal('mock_hr', ctrl?.mock_hr ?? 0);
+    const mockSteer = this.#sliderVal('mock_steer_deg', ctrl?.mock_steer_deg ?? 0);
+    const mockGrade = this.#sliderVal('mock_grade_pct', ctrl?.mock_grade_pct ?? 0);
+    const trainerDiff = this.#sliderVal(
+      'trainer_difficulty_pct',
+      ctrl?.trainer_difficulty_pct ?? 100,
+    );
+    const slopeScale = this.#sliderVal('slope_scale', ctrl?.slope_scale ?? 0.5);
 
     return html`
       <div class="shell">
@@ -349,6 +649,11 @@ export class GtbApp extends LitElement {
             <span class="badge ${wsClass}" data-testid="ws-status">
               ${this.connected ? 'CONNECTED' : 'RECONNECTING'}
             </span>
+            ${
+              webClients > 1
+                ? html`<span class="badge" data-testid="client-count">${webClients} CLIENTS</span>`
+                : null
+            }
             <span class="badge ${gameClass}" data-testid="game-status">
               GAME: ${snap?.game_state ?? 'WAIT'}
             </span>
@@ -440,9 +745,19 @@ export class GtbApp extends LitElement {
                 <div class="header-actions">
                   <button
                     type="button"
+                    class="compact ${scan?.scanning ? 'primary' : ''}"
+                    data-testid="btn-scan-ble"
+                    ?disabled=${!nativeAvailable}
+                    @click=${() => this.client.sendBleScan(scan?.scanning ? 'stop' : 'start', null)}
+                  >
+                    ${scan?.scanning ? 'Stop Scan' : 'Scan Bridge BLE'}
+                  </button>
+                  <button
+                    type="button"
                     class="compact ghost"
                     data-testid="btn-live-all"
-                    @click=${() => this.patchControl({ mock_ftms: false, mock_hrm: false, mock_sterzo: false })}
+                    @click=${() =>
+                      this.patchControl({ mock_ftms: false, mock_hrm: false, mock_sterzo: false })}
                   >
                     Live All
                   </button>
@@ -450,7 +765,8 @@ export class GtbApp extends LitElement {
                     type="button"
                     class="compact"
                     data-testid="btn-mock-all"
-                    @click=${() => this.patchControl({ mock_ftms: true, mock_hrm: true, mock_sterzo: true })}
+                    @click=${() =>
+                      this.patchControl({ mock_ftms: true, mock_hrm: true, mock_sterzo: true })}
                   >
                     Mock All
                   </button>
@@ -467,6 +783,8 @@ export class GtbApp extends LitElement {
               }
             </div>
 
+            ${this.#renderBleScanTray(scan)}
+
             <!-- FTMS Smart Trainer -->
             <div class="sensor-row">
               <div class="sensor-head">
@@ -477,10 +795,10 @@ export class GtbApp extends LitElement {
                       ${ftmsBadge.label}
                     </span>
                   </div>
-                  <span class="sensor-meta">${ftmsSubtitle}</span>
+                  <span class="sensor-meta" data-testid="meta-ftms">${ftmsSubtitle}</span>
                 </div>
                 <div class="sensor-controls">
-                  ${this.#renderBtActions('ftms')}
+                  ${this.#renderSensorActions('ftms', snap?.ftms_status, mockFtms)}
                   <label class="switch ${mockFtms ? 'switch-label-active' : ''}">
                     <input
                       type="checkbox"
@@ -495,8 +813,11 @@ export class GtbApp extends LitElement {
                   </label>
                 </div>
               </div>
+              ${ftmsBt.error ? html`<p class="sensor-error" role="alert">${ftmsBt.error}</p>` : null}
               ${
-                ftmsBt.error ? html`<p class="sensor-error" role="alert">${ftmsBt.error}</p>` : null
+                ftmsBt.notice
+                  ? html`<p class="sensor-notice" data-testid="notice-ftms">${ftmsBt.notice}</p>`
+                  : null
               }
               ${
                 mockFtms
@@ -505,7 +826,7 @@ export class GtbApp extends LitElement {
                         <div class="control-row">
                           <div class="control-head">
                             <label for="mock-watts">Mock Power</label>
-                            <span class="control-readout">${(ctrl?.mock_watts ?? 0).toFixed(0)} W</span>
+                            <span class="control-readout">${mockWatts.toFixed(0)} W</span>
                           </div>
                           <input
                             id="mock-watts"
@@ -513,9 +834,8 @@ export class GtbApp extends LitElement {
                             min="0"
                             max="800"
                             step="5"
-                            .value=${String(ctrl?.mock_watts ?? 0)}
-                            @input=${(/** @type {Event} */ e) =>
-                              this.patchControl({ mock_watts: this.#numValue(e) })}
+                            .value=${String(mockWatts)}
+                            @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_watts', e)}
                           />
                           <div class="preset-row">
                             <button
@@ -553,7 +873,7 @@ export class GtbApp extends LitElement {
                           <div class="control-row">
                             <div class="control-head">
                               <label for="mock-cadence">Cadence</label>
-                              <span class="control-readout">${(ctrl?.mock_cadence ?? 0).toFixed(0)} RPM</span>
+                              <span class="control-readout">${mockCadence.toFixed(0)} RPM</span>
                             </div>
                             <input
                               id="mock-cadence"
@@ -561,16 +881,16 @@ export class GtbApp extends LitElement {
                               min="0"
                               max="130"
                               step="1"
-                              .value=${String(ctrl?.mock_cadence ?? 0)}
+                              .value=${String(mockCadence)}
                               @input=${(/** @type {Event} */ e) =>
-                                this.patchControl({ mock_cadence: this.#numValue(e) })}
+                                this.#patchSlider('mock_cadence', e)}
                             />
                           </div>
 
                           <div class="control-row">
                             <div class="control-head">
                               <label for="mock-brake">Brake</label>
-                              <span class="control-readout">${((ctrl?.mock_brake ?? 0) * 100).toFixed(0)}%</span>
+                              <span class="control-readout">${(mockBrake * 100).toFixed(0)}%</span>
                             </div>
                             <input
                               id="mock-brake"
@@ -578,9 +898,9 @@ export class GtbApp extends LitElement {
                               min="0"
                               max="1"
                               step="0.05"
-                              .value=${String(ctrl?.mock_brake ?? 0)}
+                              .value=${String(mockBrake)}
                               @input=${(/** @type {Event} */ e) =>
-                                this.patchControl({ mock_brake: this.#numValue(e) })}
+                                this.#patchSlider('mock_brake', e)}
                             />
                           </div>
                         </div>
@@ -600,10 +920,10 @@ export class GtbApp extends LitElement {
                       ${hrmBadge.label}
                     </span>
                   </div>
-                  <span class="sensor-meta">${hrmSubtitle}</span>
+                  <span class="sensor-meta" data-testid="meta-hrm">${hrmSubtitle}</span>
                 </div>
                 <div class="sensor-controls">
-                  ${this.#renderBtActions('hrm')}
+                  ${this.#renderSensorActions('hrm', snap?.hrm_status, mockHrm)}
                   <label class="switch ${mockHrm ? 'switch-label-active' : ''}">
                     <input
                       type="checkbox"
@@ -620,13 +940,18 @@ export class GtbApp extends LitElement {
               </div>
               ${hrmBt.error ? html`<p class="sensor-error" role="alert">${hrmBt.error}</p>` : null}
               ${
+                hrmBt.notice
+                  ? html`<p class="sensor-notice" data-testid="notice-hrm">${hrmBt.notice}</p>`
+                  : null
+              }
+              ${
                 mockHrm
                   ? html`
                       <div class="mock-drawer" data-testid="drawer-mock-hrm">
                         <div class="control-row">
                           <div class="control-head">
                             <label for="mock-hr">Mock Heart Rate</label>
-                            <span class="control-readout">${(ctrl?.mock_hr ?? 0).toFixed(0)} BPM</span>
+                            <span class="control-readout">${mockHr.toFixed(0)} BPM</span>
                           </div>
                           <input
                             id="mock-hr"
@@ -634,9 +959,8 @@ export class GtbApp extends LitElement {
                             min="0"
                             max="210"
                             step="1"
-                            .value=${String(ctrl?.mock_hr ?? 0)}
-                            @input=${(/** @type {Event} */ e) =>
-                              this.patchControl({ mock_hr: this.#numValue(e) })}
+                            .value=${String(mockHr)}
+                            @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_hr', e)}
                           />
                           <div class="preset-row">
                             <button
@@ -678,10 +1002,10 @@ export class GtbApp extends LitElement {
                       ${sterzoBadge.label}
                     </span>
                   </div>
-                  <span class="sensor-meta">${sterzoSubtitle}</span>
+                  <span class="sensor-meta" data-testid="meta-sterzo">${sterzoSubtitle}</span>
                 </div>
                 <div class="sensor-controls">
-                  ${this.#renderBtActions('sterzo')}
+                  ${this.#renderSensorActions('sterzo', snap?.sterzo_status, mockSterzo)}
                   <label class="switch ${mockSterzo ? 'switch-label-active' : ''}">
                     <input
                       type="checkbox"
@@ -699,6 +1023,11 @@ export class GtbApp extends LitElement {
               ${
                 sterzoBt.error
                   ? html`<p class="sensor-error" role="alert">${sterzoBt.error}</p>`
+                  : null
+              }
+              ${
+                sterzoBt.notice
+                  ? html`<p class="sensor-notice" data-testid="notice-sterzo">${sterzoBt.notice}</p>`
                   : null
               }
 
@@ -764,7 +1093,7 @@ export class GtbApp extends LitElement {
                         <div class="control-row">
                           <div class="control-head">
                             <label for="mock-steer">Mock Steering Angle</label>
-                            <span class="control-readout">${signed(ctrl?.mock_steer_deg ?? 0)}°</span>
+                            <span class="control-readout">${signed(mockSteer)}°</span>
                           </div>
                           <input
                             id="mock-steer"
@@ -772,9 +1101,9 @@ export class GtbApp extends LitElement {
                             min="-34"
                             max="34"
                             step="0.5"
-                            .value=${String(ctrl?.mock_steer_deg ?? 0)}
+                            .value=${String(mockSteer)}
                             @input=${(/** @type {Event} */ e) =>
-                              this.patchControl({ mock_steer_deg: this.#numValue(e) })}
+                              this.#patchSlider('mock_steer_deg', e)}
                           />
                           <div class="preset-row">
                             <button
@@ -822,7 +1151,7 @@ export class GtbApp extends LitElement {
                 <span class="control-readout ${ctrl?.mock_grade_override ? '' : 'muted'}">
                   ${
                     ctrl?.mock_grade_override
-                      ? `${signed(ctrl.mock_grade_pct)}% (forced)`
+                      ? `${signed(mockGrade)}% (forced)`
                       : `Live ${signed(snap?.raw_grade_pct ?? 0)}%`
                   }
                 </span>
@@ -834,9 +1163,8 @@ export class GtbApp extends LitElement {
                 max="18"
                 step="0.5"
                 ?disabled=${!(ctrl?.mock_grade_override ?? false)}
-                .value=${String(ctrl?.mock_grade_pct ?? 0)}
-                @input=${(/** @type {Event} */ e) =>
-                  this.patchControl({ mock_grade_pct: this.#numValue(e) })}
+                .value=${String(mockGrade)}
+                @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_grade_pct', e)}
               />
             </div>
           </section>
@@ -963,9 +1291,15 @@ export class GtbApp extends LitElement {
                       min="30"
                       max="200"
                       step="0.5"
-                      .value=${String(ctrl?.rider_weight_kg ?? 75)}
+                      .value=${this.#numberVal('rider_weight_kg', '#rider-weight', ctrl?.rider_weight_kg ?? 75)}
+                      @focus=${() => {
+                        this.#editingNumberField = 'rider_weight_kg';
+                      }}
+                      @blur=${() => {
+                        this.#editingNumberField = null;
+                      }}
                       @change=${(/** @type {Event} */ e) =>
-                        this.patchControl({ rider_weight_kg: this.#numValue(e) })}
+                        this.#commitNumber('rider_weight_kg', ctrl?.rider_weight_kg ?? 75, e)}
                     />
                   </div>
                   <div class="control-row">
@@ -976,9 +1310,15 @@ export class GtbApp extends LitElement {
                       min="3"
                       max="40"
                       step="0.5"
-                      .value=${String(ctrl?.bike_weight_kg ?? 7.5)}
+                      .value=${this.#numberVal('bike_weight_kg', '#bike-weight', ctrl?.bike_weight_kg ?? 7.5)}
+                      @focus=${() => {
+                        this.#editingNumberField = 'bike_weight_kg';
+                      }}
+                      @blur=${() => {
+                        this.#editingNumberField = null;
+                      }}
                       @change=${(/** @type {Event} */ e) =>
-                        this.patchControl({ bike_weight_kg: this.#numValue(e) })}
+                        this.#commitNumber('bike_weight_kg', ctrl?.bike_weight_kg ?? 7.5, e)}
                     />
                   </div>
                 </div>
@@ -987,7 +1327,7 @@ export class GtbApp extends LitElement {
                   <div class="control-head">
                     <label for="trainer-diff">Trainer Difficulty (uphill)</label>
                     <span class="control-readout">
-                      ${(ctrl?.trainer_difficulty_pct ?? 100).toFixed(0)}%
+                      ${trainerDiff.toFixed(0)}%
                     </span>
                   </div>
                   <input
@@ -996,16 +1336,16 @@ export class GtbApp extends LitElement {
                     min="0"
                     max="100"
                     step="5"
-                    .value=${String(ctrl?.trainer_difficulty_pct ?? 100)}
+                    .value=${String(trainerDiff)}
                     @input=${(/** @type {Event} */ e) =>
-                      this.patchControl({ trainer_difficulty_pct: this.#numValue(e) })}
+                      this.#patchSlider('trainer_difficulty_pct', e)}
                   />
                 </div>
 
                 <div class="control-row">
                   <div class="control-head">
                     <label for="slope-scale">Slope Scale</label>
-                    <span class="control-readout">${(ctrl?.slope_scale ?? 0.5).toFixed(2)}×</span>
+                    <span class="control-readout">${slopeScale.toFixed(2)}×</span>
                   </div>
                   <input
                     id="slope-scale"
@@ -1013,9 +1353,8 @@ export class GtbApp extends LitElement {
                     min="0.1"
                     max="1.5"
                     step="0.05"
-                    .value=${String(ctrl?.slope_scale ?? 0.5)}
-                    @input=${(/** @type {Event} */ e) =>
-                      this.patchControl({ slope_scale: this.#numValue(e) })}
+                    .value=${String(slopeScale)}
+                    @input=${(/** @type {Event} */ e) => this.#patchSlider('slope_scale', e)}
                   />
                 </div>
               </div>

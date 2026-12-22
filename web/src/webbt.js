@@ -24,6 +24,7 @@ import {
  * @property {string | null} deviceName
  * @property {boolean} canReconnect
  * @property {string | null} error
+ * @property {string | null} notice
  */
 
 /**
@@ -87,6 +88,7 @@ function createIdleState() {
     deviceName: null,
     canReconnect: false,
     error: null,
+    notice: null,
   };
 }
 
@@ -227,7 +229,7 @@ export class WebBtManager extends EventTarget {
     // Claim synchronously BEFORE requestDevice to preserve Chromium's user-gesture requirement
     // while signaling the native Rust BLE task to drop any exclusive GATT connection.
     this.#onClaim?.(sensor, true, null);
-    this.#setState(sensor, { status: 'pairing', error: null });
+    this.#setState(sensor, { status: 'pairing', error: null, notice: null });
 
     /** @type {BluetoothDevice} */
     let device;
@@ -256,6 +258,7 @@ export class WebBtManager extends EventTarget {
       deviceName,
       canReconnect: true,
       error: null,
+      notice: null,
     });
 
     await this.#connectDevice(sensor, device, deviceName);
@@ -282,6 +285,7 @@ export class WebBtManager extends EventTarget {
       deviceName,
       canReconnect: true,
       error: null,
+      notice: null,
     });
     await this.#connectDevice(sensor, device, deviceName);
   }
@@ -320,6 +324,43 @@ export class WebBtManager extends EventTarget {
       status: session.device ? 'disconnected' : 'idle',
       canReconnect: Boolean(session.device),
       error: null,
+      notice: null,
+    });
+  }
+
+  /**
+   * Cleanly drop a local WebBT GATT session when the server revokes ownership
+   * (another client released it, took it over, or connected native bridge BLE).
+   * Does NOT send claim(false) or reading(connected: false) back to the server.
+   * @param {SensorKind} sensor
+   * @param {string} reason
+   */
+  forceReleaseLocal(sensor, reason) {
+    const session = this.#sessions[sensor];
+    session.manualDisconnect = true;
+
+    if (sensor === 'ftms' && session.controlPoint && session.device?.gatt?.connected) {
+      const zeroFrame = encodeFtmsSimParams(0, 0, 0.004, 0.49);
+      writeCharacteristic(session.controlPoint, zeroFrame).catch(() => {});
+    }
+
+    this.#cleanupSession(sensor);
+    if (session.device?.gatt?.connected) {
+      session.device.gatt.disconnect();
+    }
+
+    const message =
+      reason === 'native_takeover'
+        ? 'Released — bridge BLE connected.'
+        : reason === 'taken_over'
+          ? 'Released — claimed by another client.'
+          : 'Released by another client.';
+
+    this.#setState(sensor, {
+      status: session.device ? 'disconnected' : 'idle',
+      canReconnect: Boolean(session.device),
+      error: null,
+      notice: message,
     });
   }
 
@@ -488,6 +529,7 @@ export class WebBtManager extends EventTarget {
         deviceName,
         canReconnect: true,
         error: null,
+        notice: null,
       });
       this.#emitReading(sensor, {
         sensor,
