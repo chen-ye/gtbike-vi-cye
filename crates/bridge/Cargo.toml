@@ -1,0 +1,24 @@
+[package]
+name = "gtbikevi-bridge"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "gtbikevi-bridge"
+path = "src/main.rs"
+
+[dependencies]
+gtbikevi-protocol = { path = "../protocol" }
+gtbikevi-physics = { path = "../physics" }
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+btleplug = "0.11"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4", features = ["derive"] }
+futures = "0.3"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["fs"] }
+uuid = "1"

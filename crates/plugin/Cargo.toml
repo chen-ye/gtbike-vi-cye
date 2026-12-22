@@ -1,0 +1,13 @@
+[package]
+name = "gtbikevi-plugin"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+# Compiled as a cdylib DLL and renamed to GTBikeVI.asi for ViceHook.
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+gtbikevi-protocol = { path = "../protocol" }
+vicehook = { git = "https://github.com/0x000NULL/vicehook" }

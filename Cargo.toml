@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/protocol",
+    "crates/physics",
+    "crates/bridge",
+    "crates/plugin",
+]
+
+[profile.release]
+# Required by vicehook::run_script's catch_unwind inside GTBikeVI.asi
+panic = "unwind"
+lto = "thin"

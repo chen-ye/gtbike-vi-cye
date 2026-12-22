@@ -1,0 +1,199 @@
+/**
+ * @typedef {Object} ControlState
+ * @property {boolean} mock_enabled
+ * @property {boolean} mock_ftms
+ * @property {boolean} mock_hrm
+ * @property {boolean} mock_sterzo
+ * @property {number} mock_watts
+ * @property {number} mock_cadence
+ * @property {number} mock_hr
+ * @property {number} mock_steer_deg
+ * @property {number} mock_brake
+ * @property {boolean} mock_grade_override
+ * @property {number} mock_grade_pct
+ * @property {number} rider_weight_kg
+ * @property {number} bike_weight_kg
+ * @property {number} trainer_difficulty_pct
+ * @property {number} slope_scale
+ * @property {'native' | 'pipe' | 'both'} steer_mode
+ * @property {boolean} invert_steer
+ */
+
+/**
+ * @typedef {Partial<ControlState>} ControlPatch
+ */
+
+/**
+ * @typedef {'mock' | 'webbt' | 'native' | 'ftms' | 'none'} SensorSource
+ */
+
+/**
+ * @typedef {Object} DeviceStatus
+ * @property {SensorSource} source
+ * @property {boolean} connected
+ * @property {string | null} device_name
+ * @property {boolean} native_scanning
+ */
+
+/**
+ * @typedef {Object} SimTargetSnapshot
+ * @property {number} wind_mps
+ * @property {number} grade_pct
+ * @property {number} crr
+ * @property {number} cw
+ */
+
+/**
+ * @typedef {Object} UiSnapshot
+ * @property {string} game_state
+ * @property {boolean} on_bike
+ * @property {boolean} in_air
+ * @property {boolean} override_enabled
+ * @property {boolean} autopilot
+ * @property {boolean} show_hud
+ * @property {string} bike_model
+ * @property {number} bike_index
+ * @property {boolean} pipe_connected
+ * @property {boolean} trainer_connected
+ * @property {boolean} sterzo_connected
+ * @property {boolean} hr_connected
+ * @property {DeviceStatus} ftms_status
+ * @property {DeviceStatus} hrm_status
+ * @property {DeviceStatus} sterzo_status
+ * @property {SimTargetSnapshot} sim_target
+ * @property {boolean} recording
+ * @property {number} power_w
+ * @property {number} cadence_rpm
+ * @property {number} heart_rate_bpm
+ * @property {number} target_speed_kmh
+ * @property {number} actual_speed_kmh
+ * @property {number} raw_grade_pct
+ * @property {number} trainer_grade_pct
+ * @property {number} steer_angle_deg
+ * @property {number} steer_norm
+ * @property {number} distance_m
+ * @property {number} elapsed_s
+ * @property {number} trackpoints
+ * @property {string | null} last_saved_gpx
+ * @property {ControlState} control
+ */
+
+/**
+ * @typedef {'save_gpx' | 'reset_ride' | 'zero_sterzo' | 'spawn_bike' | 'cycle_bike' | 'select_bike' | 'toggle_override' | 'toggle_autopilot' | 'toggle_hud'} BridgeAction
+ */
+
+export class BridgeClient extends EventTarget {
+  /** @type {WebSocket | null} */
+  #ws = null;
+  #retryMs = 400;
+  #closed = false;
+  /** @type {number | null} */
+  #timer = null;
+
+  connect() {
+    this.#closed = false;
+    this.#openSocket();
+  }
+
+  disconnect() {
+    this.#closed = true;
+    if (this.#timer !== null) {
+      window.clearTimeout(this.#timer);
+      this.#timer = null;
+    }
+    this.#ws?.close();
+    this.#ws = null;
+  }
+
+  /** @param {ControlPatch} patch */
+  sendPatch(patch) {
+    if (this.#ws?.readyState === WebSocket.OPEN) {
+      this.#ws.send(JSON.stringify({ type: 'patch', patch }));
+    } else {
+      fetch('/api/control', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(patch),
+      }).catch(() => {});
+    }
+  }
+
+  /**
+   * @param {BridgeAction} action
+   * @param {number} [arg]
+   */
+  sendAction(action, arg = 0) {
+    if (this.#ws?.readyState === WebSocket.OPEN) {
+      this.#ws.send(JSON.stringify({ type: 'action', action, arg }));
+    } else {
+      fetch('/api/action', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action, arg }),
+      }).catch(() => {});
+    }
+  }
+
+  /**
+   * Synchronously claim/release a sensor over WebSocket so native BLE drops it immediately.
+   * @param {'ftms' | 'hrm' | 'sterzo'} sensor
+   * @param {boolean} claimed
+   * @param {string | null} [deviceName]
+   */
+  sendSensorClaim(sensor, claimed, deviceName = null) {
+    if (this.#ws?.readyState === WebSocket.OPEN) {
+      this.#ws.send(
+        JSON.stringify({
+          type: 'sensor_claim',
+          sensor,
+          claimed,
+          ...(deviceName ? { device_name: deviceName } : {}),
+        }),
+      );
+    }
+  }
+
+  /**
+   * @param {import('./webbt.js').WebBtReadingPayload} payload
+   */
+  sendSensorReading(payload) {
+    if (this.#ws?.readyState === WebSocket.OPEN) {
+      this.#ws.send(
+        JSON.stringify({
+          type: 'sensor_reading',
+          ...payload,
+        }),
+      );
+    }
+  }
+
+  #openSocket() {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws`);
+    this.#ws = ws;
+
+    ws.addEventListener('open', () => {
+      this.#retryMs = 400;
+      this.dispatchEvent(new CustomEvent('status', { detail: true }));
+    });
+
+    ws.addEventListener('message', (event) => {
+      try {
+        /** @type {UiSnapshot} */
+        const snapshot = JSON.parse(String(event.data));
+        this.dispatchEvent(new CustomEvent('snapshot', { detail: snapshot }));
+      } catch {
+        // Ignore malformed messages.
+      }
+    });
+
+    ws.addEventListener('close', () => {
+      this.dispatchEvent(new CustomEvent('status', { detail: false }));
+      if (!this.#closed) {
+        const wait = this.#retryMs;
+        this.#retryMs = Math.min(this.#retryMs * 1.5, 4000);
+        this.#timer = window.setTimeout(() => this.#openSocket(), wait);
+      }
+    });
+  }
+}

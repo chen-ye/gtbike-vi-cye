@@ -1,0 +1,13 @@
+/target
+/recordings
+*.asi
+*.pdb
+*.log
+*.gpx
+
+# Web / Node / Playwright
+node_modules/
+test-results/
+playwright-report/
+blob-report/
+playwright/.cache/
