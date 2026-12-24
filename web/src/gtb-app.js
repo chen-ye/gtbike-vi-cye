@@ -76,7 +76,7 @@ const GRADE_PRESETS = [
  * @type {ReadonlyArray<{ idx: number; short: string; tag: string; color: string }>}
  */
 const ZONES = [
-  { idx: 0, short: 'Z1', tag: 'Z1 REC', color: '#94a3b8' },
+  { idx: 0, short: 'Z1', tag: 'Z1 RCV', color: '#94a3b8' },
   { idx: 1, short: 'Z2', tag: 'Z2 END', color: '#38bdf8' },
   { idx: 2, short: 'Z3', tag: 'Z3 TMP', color: '#22c55e' },
   { idx: 3, short: 'Z4', tag: 'Z4 THR', color: '#facc15' },
@@ -184,7 +184,7 @@ function formatSourceToken(status, mocked) {
     return { label: 'VIA FTMS', cls: 'is-ok' };
   }
   if (status?.native_scanning) {
-    return { label: 'SCANNING', cls: 'is-warn' };
+    return { label: 'AUTO-SCAN', cls: 'is-warn' };
   }
   return { label: 'IDLE', cls: 'is-nominal' };
 }
@@ -307,8 +307,13 @@ export class GtbApp extends LitElement {
     respawnOpen: { state: true },
     selectedBikeIndex: { state: true },
     ridePage: { state: true },
+    isDualPane: { state: true },
   };
 
+  /** @type {MediaQueryList | null} */
+  #dualPaneMq = null;
+  /** @type {((ev: MediaQueryListEvent) => void) | null} */
+  #onDualPaneChange = null;
   /** @type {string | null} */
   #editingNumberField = null;
   /** @type {Map<string, { value: number; until: number }>} */
@@ -351,8 +356,9 @@ export class GtbApp extends LitElement {
     this.resetArmed = false;
     this.respawnOpen = false;
     this.selectedBikeIndex = 0;
-    /** @type {'data' | 'map' | 'pause'} */
+    /** @type {'data' | 'map' | 'menu'} */
     this.ridePage = 'data';
+    this.isDualPane = false;
 
     this.client = new BridgeClient();
     this.webbt = new WebBtManager();
@@ -428,8 +434,8 @@ export class GtbApp extends LitElement {
           this.#disarmReset();
         } else if (this.respawnOpen) {
           this.respawnOpen = false;
-        } else if (this.activeTab === 'ride' && this.ridePage === 'pause') {
-          this.#resumeFromPause();
+        } else if (this.activeTab === 'ride' && this.ridePage === 'menu') {
+          this.#closeMenu();
         }
       }
     };
@@ -443,6 +449,15 @@ export class GtbApp extends LitElement {
   connectedCallback() {
     super.connectedCallback();
     this.activeTab = parseHashTab();
+    if (typeof window.matchMedia === 'function') {
+      const mq = window.matchMedia('(min-width: 1440px)');
+      this.isDualPane = mq.matches;
+      this.#dualPaneMq = mq;
+      this.#onDualPaneChange = (ev) => {
+        this.isDualPane = ev.matches;
+      };
+      mq.addEventListener('change', this.#onDualPaneChange);
+    }
     this.client.connect();
     window.addEventListener('beforeunload', this.#onBeforeUnload);
     window.addEventListener('hashchange', this.#onHashChange);
@@ -450,6 +465,11 @@ export class GtbApp extends LitElement {
   }
 
   disconnectedCallback() {
+    if (this.#dualPaneMq && this.#onDualPaneChange) {
+      this.#dualPaneMq.removeEventListener('change', this.#onDualPaneChange);
+    }
+    this.#dualPaneMq = null;
+    this.#onDualPaneChange = null;
     window.removeEventListener('beforeunload', this.#onBeforeUnload);
     window.removeEventListener('hashchange', this.#onHashChange);
     window.removeEventListener('keydown', this.#onKeyDown);
@@ -496,17 +516,17 @@ export class GtbApp extends LitElement {
     this.#prevRidePage = next;
   }
 
-  #togglePausePage() {
-    if (this.ridePage === 'pause') {
-      this.#resumeFromPause();
+  #toggleMenuPage() {
+    if (this.ridePage === 'menu') {
+      this.#closeMenu();
       return;
     }
-    this.#prevRidePage = this.ridePage === 'map' ? 'map' : 'data';
-    this.ridePage = 'pause';
+    this.#prevRidePage = !this.isDualPane && this.ridePage === 'map' ? 'map' : 'data';
+    this.ridePage = 'menu';
   }
 
-  #resumeFromPause() {
-    this.ridePage = this.#prevRidePage;
+  #closeMenu() {
+    this.ridePage = this.isDualPane && this.#prevRidePage === 'map' ? 'data' : this.#prevRidePage;
     this.respawnOpen = false;
     this.#disarmReset();
   }
@@ -1211,7 +1231,7 @@ export class GtbApp extends LitElement {
                   data-testid="btn-scan-${sensor}"
                   @click=${() => this.client.sendBleScan('start', sensor)}
                 >
-                  ${isInlineFtmsHrm ? 'Scan Separate HRM' : 'Scan Bridge'}
+                  ${isInlineFtmsHrm ? 'Find Separate HRM' : 'Find Device'}
                 </button>
               `
             : null
@@ -1267,7 +1287,7 @@ export class GtbApp extends LitElement {
             <span>
               ${
                 scan.scanning
-                  ? `Scanning bridge Bluetooth${filterLabel}…`
+                  ? `Bridge Bluetooth${filterLabel}…`
                   : `Nearby Bridge BLE${filterLabel} (${scan.devices.length})`
               }
             </span>
@@ -1326,7 +1346,7 @@ export class GtbApp extends LitElement {
                             return html`
                               <button
                                 type="button"
-                                class="keycap compact ${isConn ? '' : 'primary'}"
+                                class="keycap compact"
                                 data-testid="btn-connect-native-${svc}-${dev.id}"
                                 ?disabled=${isConn}
                                 @click=${() => this.client.sendNativeConnect(svc, dev.id, dev.name)}
@@ -1547,6 +1567,8 @@ export class GtbApp extends LitElement {
     const autosteerOn = snap?.autopilot ?? false;
     const activeRoute = snap?.active_route ?? null;
     const page = this.ridePage;
+    const dualPane = this.isDualPane;
+    const effectivePage = dualPane && page === 'map' ? 'data' : page;
     const speedDisplay = ((snap?.target_speed_kmh ?? 0) * speedFactor).toFixed(1);
 
     const routeTotalM = Math.max(1, activeRoute?.total_distance_m ?? 0);
@@ -1574,7 +1596,11 @@ export class GtbApp extends LitElement {
     const hrSub = this.#hrHudSubtitle(snap?.hrm_status, mockHrm);
 
     return html`
-      <section class="head-unit" aria-label="Live bike computer telemetry">
+      <h1 class="sr-only">Live Ride Telemetry</h1>
+      <section
+        class="head-unit ${dualPane ? 'is-dual-pane' : ''}"
+        aria-label="Live bike computer telemetry"
+      >
         <div class="head-unit-brow" aria-label="7-zone Coggan FTP LED bar">
           ${ZONES.map((z) => {
             const lit = z.idx <= activeZoneIdx;
@@ -1587,12 +1613,16 @@ export class GtbApp extends LitElement {
           })}
         </div>
 
-        <div class="head-unit-lcd" data-testid="head-unit-lcd" data-page=${page}>
+        <div
+          class="head-unit-lcd ${dualPane ? 'is-dual-pane' : ''}"
+          data-testid="head-unit-lcd"
+          data-page=${effectivePage}
+        >
           <div class="lcd-screen-stage">
             <div
-              class="lcd-page-data ${page !== 'data' ? 'is-obscured' : ''}"
-              ?inert=${page !== 'data'}
-              aria-hidden=${String(page !== 'data')}
+              class="lcd-page-data ${effectivePage !== 'data' ? 'is-obscured' : ''}"
+              ?inert=${effectivePage !== 'data'}
+              aria-hidden=${String(effectivePage !== 'data')}
             >
               <div class="lcd-bands">
             <article class="lcd-band">
@@ -1824,7 +1854,7 @@ export class GtbApp extends LitElement {
             </div>
 
             ${
-              page === 'map'
+              !dualPane && effectivePage === 'map'
                 ? html`
                     <div class="lcd-page-map" data-testid="lcd-map-page">
                       <gtb-ride-minimap
@@ -1865,189 +1895,180 @@ export class GtbApp extends LitElement {
             }
 
             ${
-              page === 'pause'
+              effectivePage === 'menu'
                 ? html`
                     <div
-                      class="lcd-page-pause"
-                      data-testid="lcd-pause-menu"
+                      class="lcd-page-menu"
+                      data-testid="lcd-menu"
                       role="region"
-                      aria-label="Ride pause menu"
+                      aria-label="Ride menu"
                     >
-                      <div class="pause-menu-head">
-                        <div class="pause-head-left">
-                          <span class="status-token is-warn">PAUSED</span>
-                          <span class="pause-head-title">RIDE MENU</span>
+                      <div class="menu-head">
+                        <div class="menu-head-left">
+                          <span class="menu-head-title">RIDE MENU</span>
                         </div>
-                        <div class="pause-head-meta">
-                          <span>${distVal.toFixed(2)} ${distUnit} · ${formatDuration(snap?.elapsed_s ?? 0)}</span>
-                          ${activeRoute ? html`<span class="pause-head-route">${activeRoute.name}</span>` : null}
+                        <div class="menu-head-meta" data-testid="menu-head-meta">
+                          <span>${distVal.toFixed(2)} ${distUnit} · ${formatDuration(snap?.elapsed_s ?? 0)}${sessionResumed ? ' · Restored' : ''}</span>
                         </div>
                       </div>
 
-                      <div class="pause-menu-list">
-                        <div class="pause-menu-row">
-                          <button
-                            type="button"
-                            class="keycap pause-menu-btn"
-                            data-testid="btn-pause-resume"
-                            @click=${() => this.#resumeFromPause()}
-                          >
-                            Resume Ride
-                          </button>
-                        </div>
+                      <div class="menu-stack">
+                        <div class="menu-list">
+                          <div class="menu-row">
+                            <button
+                              type="button"
+                              class="keycap primary menu-btn"
+                              data-testid="btn-menu-back"
+                              @click=${() => this.#closeMenu()}
+                            >
+                              Back to Ride
+                            </button>
+                          </div>
 
-                        <div class="pause-menu-row pause-save-row">
-                          <button
-                            type="button"
-                            class="keycap primary pause-menu-btn"
-                            data-testid="btn-save-gpx"
-                            title="Active ride checkpoints automatically to ~/.config/gtbikevi/active-session.jsonl"
-                            @click=${() => this.client.sendAction('save_gpx')}
-                          >
-                            Save GPX
-                          </button>
-                          ${
-                            savedGpx
-                              ? html`
-                                  <span
-                                    class="console-status-note is-saved"
-                                    data-testid="saved-gpx-note"
-                                    title=${savedGpx}
-                                    aria-live="polite"
-                                  >
-                                    Saved ${basename(savedGpx)}
-                                  </span>
-                                `
-                              : sessionResumed
+                          <div class="menu-row">
+                            <button
+                              type="button"
+                              class="keycap menu-btn"
+                              data-testid="btn-save-gpx"
+                              title="Active ride checkpoints automatically to ~/.config/gtbikevi/active-session.jsonl"
+                              @click=${() => this.client.sendAction('save_gpx')}
+                            >
+                              Save GPX
+                            </button>
+                          </div>
+
+                          <div class="menu-row">
+                            ${
+                              this.respawnOpen
                                 ? html`
-                                    <span
-                                      class="console-status-note is-resumed"
-                                      data-testid="badge-session-resumed"
-                                      title="Restored from active-session.jsonl"
-                                    >
-                                      RESUMED
-                                    </span>
+                                    <div class="menu-respawn-panel" data-testid="respawn-panel">
+                                      <div class="menu-respawn-head">
+                                        <span class="lcd-label">SELECT BIKE MODEL</span>
+                                      </div>
+                                      <div class="bike-model-grid" role="group" aria-label="Bike model">
+                                        ${BIKE_MODELS.map(
+                                          (m) => html`
+                                            <button
+                                              type="button"
+                                              class="keycap compact ${bikeIndex === m.index ? 'is-selected' : ''}"
+                                              data-bike-model=${String(m.index)}
+                                              aria-pressed=${String(bikeIndex === m.index)}
+                                              @click=${() => this.#selectBike(m.index)}
+                                            >
+                                              ${m.label}
+                                            </button>
+                                          `,
+                                        )}
+                                      </div>
+                                      <div class="menu-inline-confirm">
+                                        <button
+                                          type="button"
+                                          class="keycap compact"
+                                          data-testid="btn-spawn-bike-confirm"
+                                          @click=${() => this.#confirmRespawn()}
+                                        >
+                                          Confirm Respawn
+                                        </button>
+                                        <button
+                                          type="button"
+                                          class="keycap compact"
+                                          data-testid="btn-spawn-bike-cancel"
+                                          @click=${() => {
+                                            this.respawnOpen = false;
+                                          }}
+                                        >
+                                          Cancel
+                                        </button>
+                                      </div>
+                                    </div>
                                   `
-                                : null
-                          }
-                        </div>
+                                : html`
+                                    <button
+                                      type="button"
+                                      class="keycap menu-btn"
+                                      data-testid="btn-spawn-bike"
+                                      @click=${() => {
+                                        this.#disarmReset();
+                                        this.respawnOpen = true;
+                                      }}
+                                    >
+                                      Respawn Bike
+                                    </button>
+                                  `
+                            }
+                          </div>
 
-                        <div class="pause-menu-row pause-respawn-row">
                           ${
-                            this.respawnOpen
+                            activeRoute
                               ? html`
-                                  <div class="pause-respawn-panel" data-testid="respawn-panel">
-                                    <div class="pause-respawn-head">
-                                      <span class="lcd-label">SELECT BIKE MODEL</span>
-                                    </div>
-                                    <div class="bike-model-grid" role="group" aria-label="Bike model">
-                                      ${BIKE_MODELS.map(
-                                        (m) => html`
-                                          <button
-                                            type="button"
-                                            class="keycap compact ${bikeIndex === m.index ? 'is-selected' : ''}"
-                                            data-bike-model=${String(m.index)}
-                                            aria-pressed=${String(bikeIndex === m.index)}
-                                            @click=${() => this.#selectBike(m.index)}
-                                          >
-                                            ${m.label}
-                                          </button>
-                                        `,
-                                      )}
-                                    </div>
-                                    <div class="pause-inline-confirm">
+                                  <div class="menu-row">
+                                    <button
+                                      type="button"
+                                      class="keycap menu-btn"
+                                      data-testid="btn-menu-stop-route"
+                                      @click=${() => this.#stopActiveRoute()}
+                                    >
+                                      Stop Route (${activeRoute.name})
+                                    </button>
+                                  </div>
+                                `
+                              : null
+                          }
+
+                          <div class="menu-row menu-reset-row" data-testid="menu-reset-row">
+                            ${
+                              this.resetArmed
+                                ? html`
+                                    <div
+                                      class="menu-inline-confirm"
+                                      role="group"
+                                      aria-label="Confirm ride reset"
+                                      @focusin=${() => this.#pauseResetTimer()}
+                                      @focusout=${(/** @type {FocusEvent} */ e) => this.#resumeResetTimerIfLeft(e)}
+                                    >
                                       <button
                                         type="button"
-                                        class="keycap compact primary"
-                                        data-testid="btn-spawn-bike-confirm"
-                                        @click=${() => this.#confirmRespawn()}
+                                        class="keycap danger-armed"
+                                        data-testid="btn-reset-ride-confirm"
+                                        @click=${() => this.#confirmReset()}
                                       >
-                                        Confirm Respawn
+                                        Discard ${distVal.toFixed(2)} ${distUnit} · ${formatDuration(snap?.elapsed_s ?? 0)}
                                       </button>
                                       <button
                                         type="button"
-                                        class="keycap compact"
-                                        data-testid="btn-spawn-bike-cancel"
-                                        @click=${() => {
-                                          this.respawnOpen = false;
-                                        }}
+                                        class="keycap"
+                                        data-testid="btn-reset-ride-cancel"
+                                        @click=${() => this.#disarmReset()}
                                       >
                                         Cancel
                                       </button>
                                     </div>
-                                  </div>
-                                `
-                              : html`
-                                  <button
-                                    type="button"
-                                    class="keycap pause-menu-btn"
-                                    data-testid="btn-spawn-bike"
-                                    @click=${() => {
-                                      this.#disarmReset();
-                                      this.respawnOpen = true;
-                                    }}
-                                  >
-                                    Respawn Bike
-                                  </button>
-                                `
-                          }
-                        </div>
-
-                        <div class="pause-menu-row pause-reset-row" data-testid="pause-reset-row">
-                          ${
-                            this.resetArmed
-                              ? html`
-                                  <div
-                                    class="pause-inline-confirm"
-                                    role="group"
-                                    aria-label="Confirm ride reset"
-                                    @focusin=${() => this.#pauseResetTimer()}
-                                    @focusout=${(/** @type {FocusEvent} */ e) => this.#resumeResetTimerIfLeft(e)}
-                                  >
+                                  `
+                                : html`
                                     <button
                                       type="button"
-                                      class="keycap danger-armed"
-                                      data-testid="btn-reset-ride-confirm"
-                                      @click=${() => this.#confirmReset()}
+                                      class="keycap danger menu-btn"
+                                      data-testid="btn-reset-ride"
+                                      @click=${() => this.#armReset()}
                                     >
-                                      Discard ${distVal.toFixed(2)} ${distUnit} · ${formatDuration(snap?.elapsed_s ?? 0)}
+                                      Reset Ride
                                     </button>
-                                    <button
-                                      type="button"
-                                      class="keycap"
-                                      data-testid="btn-reset-ride-cancel"
-                                      @click=${() => this.#disarmReset()}
-                                    >
-                                      Cancel
-                                    </button>
-                                  </div>
-                                `
-                              : html`
-                                  <button
-                                    type="button"
-                                    class="keycap danger pause-menu-btn"
-                                    data-testid="btn-reset-ride"
-                                    @click=${() => this.#armReset()}
-                                  >
-                                    Reset Ride
-                                  </button>
-                                `
-                          }
+                                  `
+                            }
+                          </div>
                         </div>
 
                         ${
-                          activeRoute
+                          savedGpx
                             ? html`
-                                <div class="pause-menu-row">
-                                  <button
-                                    type="button"
-                                    class="keycap danger pause-menu-btn"
-                                    data-testid="btn-pause-stop-route"
-                                    @click=${() => this.#stopActiveRoute()}
-                                  >
-                                    Stop Route (${activeRoute.name})
-                                  </button>
-                                </div>
+                                <p
+                                  class="console-status-note is-saved menu-feedback"
+                                  data-testid="saved-gpx-note"
+                                  title=${savedGpx}
+                                  aria-live="polite"
+                                >
+                                  Saved ${basename(savedGpx)}
+                                </p>
                               `
                             : null
                         }
@@ -2058,32 +2079,28 @@ export class GtbApp extends LitElement {
             }
           </div>
 
-          <div class="lcd-status-bar" aria-label="Bike computer status bar">
-            <div class="chin-chips">
-              <span
-                class="chin-chip ${overrideOn ? 'is-nominal' : 'warn'}"
-                data-testid="chin-drive"
-              >
-                ${overrideOn ? 'DRIVE' : 'DRIVE OFF'}
-              </span>
-            </div>
-            <span class="chin-chip is-page" data-testid="chin-page">
-              ${page === 'map' ? 'MAP' : page === 'pause' ? 'PAUSED' : 'DATA'}
-            </span>
-            <div class="chin-chips chin-chips-right">
-              <span
-                class="chin-chip ${snap?.recording ? 'rec' : 'is-nominal'}"
-                data-testid="chin-rec"
-              >
-                ${snap?.recording ? 'REC' : 'IDLE'}
-              </span>
-            </div>
-          </div>
+          ${
+            dualPane
+              ? html`
+                  <div class="lcd-side-map" data-testid="lcd-side-map">
+                    <gtb-ride-minimap
+                      .client=${this.client}
+                      .snapshot=${snap}
+                      .embedded=${true}
+                    ></gtb-ride-minimap>
+                  </div>
+                `
+              : null
+          }
         </div>
 
         <!-- Physical tactile hardware buttons docked onto the outer lower bezel -->
         <div class="bezel-controls" aria-label="Hardware bike computer controls">
-          <div class="bezel-btn-row" role="group" aria-label="Primary ride switches">
+          <div
+            class="bezel-btn-row ${dualPane ? 'is-3col' : ''}"
+            role="group"
+            aria-label="Primary ride switches"
+          >
             <button
               type="button"
               class="bezel-btn tone-green"
@@ -2102,24 +2119,30 @@ export class GtbApp extends LitElement {
             >
               Autosteer
             </button>
-            <button
-              type="button"
-              class="bezel-btn tone-sky"
-              data-testid="btn-toggle-page"
-              aria-pressed=${String(page === 'map')}
-              aria-label="Toggle map page"
-              @click=${() => this.#toggleMapPage()}
-            >
-              Map
-            </button>
+            ${
+              !dualPane
+                ? html`
+                    <button
+                      type="button"
+                      class="bezel-btn tone-sky"
+                      data-testid="btn-toggle-page"
+                      aria-pressed=${String(effectivePage === 'map')}
+                      aria-label="Toggle map page"
+                      @click=${() => this.#toggleMapPage()}
+                    >
+                      Map
+                    </button>
+                  `
+                : null
+            }
             <button
               type="button"
               class="bezel-btn tone-amber"
-              data-testid="btn-toggle-pause"
-              aria-pressed=${String(page === 'pause')}
-              @click=${() => this.#togglePausePage()}
+              data-testid="btn-toggle-menu"
+              aria-pressed=${String(effectivePage === 'menu')}
+              @click=${() => this.#toggleMenuPage()}
             >
-              Pause
+              Menu
             </button>
           </div>
 
@@ -2209,12 +2232,12 @@ export class GtbApp extends LitElement {
               <div class="header-actions">
                 <button
                   type="button"
-                  class="keycap compact ${scan?.scanning ? 'primary' : ''}"
+                  class="keycap compact ${scan?.scanning ? 'is-selected' : ''}"
                   data-testid="btn-scan-ble"
                   ?disabled=${!nativeAvailable}
                   @click=${() => this.client.sendBleScan(scan?.scanning ? 'stop' : 'start', null)}
                 >
-                  ${scan?.scanning ? 'Stop Scan' : 'Scan Bridge BLE'}
+                  ${scan?.scanning ? 'Stop Scan' : 'Find Devices'}
                 </button>
                 <button
                   type="button"
@@ -2230,6 +2253,7 @@ export class GtbApp extends LitElement {
                 >
                   Live All
                 </button>
+                <span class="header-sep" aria-hidden="true"></span>
                 <button
                   type="button"
                   class="keycap compact"
@@ -2260,9 +2284,13 @@ export class GtbApp extends LitElement {
               <div class="sensor-identity">
                 <div class="sensor-title-line">
                   <h3>FTMS Smart Trainer</h3>
-                  <span class="status-token ${ftmsToken.cls}" data-testid="source-ftms">
-                    ${ftmsToken.label}
-                  </span>
+                  ${
+                    !mockFtms
+                      ? html`<span class="status-token ${ftmsToken.cls}" data-testid="source-ftms">
+                          ${ftmsToken.label}
+                        </span>`
+                      : null
+                  }
                 </div>
                 ${ftmsSubtitle ? html`<span class="sensor-meta" data-testid="meta-ftms">${ftmsSubtitle}</span>` : null}
               </div>
@@ -2311,7 +2339,7 @@ export class GtbApp extends LitElement {
                     <div class="mock-drawer" data-testid="drawer-mock-ftms">
                       <div class="control-row">
                         <div class="control-head">
-                          <label for="mock-watts">Mock Power</label>
+                          <label for="mock-watts">Power</label>
                           <span class="control-readout">${mockWatts.toFixed(0)} W</span>
                         </div>
                         <input
@@ -2390,9 +2418,13 @@ export class GtbApp extends LitElement {
               <div class="sensor-identity">
                 <div class="sensor-title-line">
                   <h3>Heart Rate Monitor</h3>
-                  <span class="status-token ${hrmToken.cls}" data-testid="source-hrm">
-                    ${hrmToken.label}
-                  </span>
+                  ${
+                    !mockHrm
+                      ? html`<span class="status-token ${hrmToken.cls}" data-testid="source-hrm">
+                          ${hrmToken.label}
+                        </span>`
+                      : null
+                  }
                 </div>
                 ${hrmSubtitle ? html`<span class="sensor-meta" data-testid="meta-hrm">${hrmSubtitle}</span>` : null}
               </div>
@@ -2441,7 +2473,7 @@ export class GtbApp extends LitElement {
                     <div class="mock-drawer" data-testid="drawer-mock-hrm">
                       <div class="control-row">
                         <div class="control-head">
-                          <label for="mock-hr">Mock Heart Rate</label>
+                          <label for="mock-hr">Heart Rate</label>
                           <span class="control-readout">${mockHr.toFixed(0)} BPM</span>
                         </div>
                         <input
@@ -2481,9 +2513,13 @@ export class GtbApp extends LitElement {
               <div class="sensor-identity">
                 <div class="sensor-title-line">
                   <h3>Elite Sterzo Smart</h3>
-                  <span class="status-token ${sterzoToken.cls}" data-testid="source-sterzo">
-                    ${sterzoToken.label}
-                  </span>
+                  ${
+                    !mockSterzo
+                      ? html`<span class="status-token ${sterzoToken.cls}" data-testid="source-sterzo">
+                          ${sterzoToken.label}
+                        </span>`
+                      : null
+                  }
                 </div>
                 ${sterzoSubtitle ? html`<span class="sensor-meta" data-testid="meta-sterzo">${sterzoSubtitle}</span>` : null}
               </div>
@@ -2536,7 +2572,7 @@ export class GtbApp extends LitElement {
                     <div class="mock-drawer" data-testid="drawer-mock-sterzo">
                       <div class="control-row">
                         <div class="control-head">
-                          <label for="mock-steer">Mock Steering Angle</label>
+                          <label for="mock-steer">Steering Angle</label>
                           <span class="control-readout">${signed(mockSteer)}°</span>
                         </div>
                         <input
@@ -2701,6 +2737,13 @@ export class GtbApp extends LitElement {
               <div class="sensor-identity">
                 <div class="sensor-title-line">
                   <h3>Road Grade</h3>
+                  ${
+                    mockGradeOverride
+                      ? html`<span class="status-token is-warn" data-testid="source-grade">
+                          OVERRIDE
+                        </span>`
+                      : null
+                  }
                 </div>
                 ${
                   mockGradeOverride
@@ -2788,6 +2831,22 @@ export class GtbApp extends LitElement {
     `;
   }
 
+  #renderHotkeyTable() {
+    return html`
+      <table class="hotkey-table">
+        <tbody>
+          <tr><td><kbd>F11</kbd></td><td>Spawn selected bicycle &amp; mount</td></tr>
+          <tr><td><kbd>F12</kbd></td><td>Toggle GTBikeVI speed override ON/OFF</td></tr>
+          <tr><td><kbd>[</kbd></td><td>Cycle model (Tri-Bike, Scorcher (MTB), Erode, Cruiser, BMX)</td></tr>
+          <tr><td><kbd>]</kbd></td><td>Toggle autosteer (waypoint or road wander)</td></tr>
+          <tr><td><kbd>\\</kbd></td><td>Cycle in-game HUD mode (Full / Compact / Minimal / Off)</td></tr>
+          <tr><td><kbd>F4</kbd></td><td>Open / close ViceMenu</td></tr>
+          <tr><td><kbd>Insert</kbd></td><td>Hot-reload ViceHook plugins</td></tr>
+        </tbody>
+      </table>
+    `;
+  }
+
   /**
    * @param {UiSnapshot | null} snap
    * @param {boolean} isImperial
@@ -2809,9 +2868,11 @@ export class GtbApp extends LitElement {
     );
     const slopeScale = this.#sliderVal('slope_scale', ctrl?.slope_scale ?? 0.5);
     const autosteerMode = ctrl?.autopilot_mode ?? 'native_ai';
+    const webClients = snap?.web_clients ?? 0;
 
     return html`
       <div class="subpage-stack">
+        <h1 class="view-heading">Settings</h1>
         <div class="settings-layout">
           ${this.#renderSensorsCard(snap)}
 
@@ -2832,7 +2893,7 @@ export class GtbApp extends LitElement {
                 type="number"
                 min=${isImperial ? '66' : '30'}
                 max=${isImperial ? '440' : '200'}
-                step="0.5"
+                step=${isImperial ? '0.1' : '0.5'}
                 .value=${this.#numberVal('rider_weight_kg', '#rider-weight', riderDisplayWeight)}
                 @focus=${() => {
                   this.#editingNumberField = 'rider_weight_kg';
@@ -2856,7 +2917,7 @@ export class GtbApp extends LitElement {
                 type="number"
                 min=${isImperial ? '7' : '3'}
                 max=${isImperial ? '88' : '40'}
-                step="0.5"
+                step=${isImperial ? '0.1' : '0.5'}
                 .value=${this.#numberVal('bike_weight_kg', '#bike-weight', bikeDisplayWeight)}
                 @focus=${() => {
                   this.#editingNumberField = 'bike_weight_kg';
@@ -3003,12 +3064,33 @@ export class GtbApp extends LitElement {
         </section>
           </div>
         </div>
+        <details class="panel settings-hotkeys-disclosure">
+          <summary>In-Game Hotkeys (PC)</summary>
+          ${this.#renderHotkeyTable()}
+        </details>
         ${
-          snap?.config_path
+          snap?.config_path || webClients > 1
             ? html`
-                <p class="settings-footer-note" data-testid="config-path">
-                  Config: <code>${snap.config_path}</code>
-                </p>
+                <div class="settings-footer-row">
+                  ${
+                    snap?.config_path
+                      ? html`
+                          <p class="settings-footer-note" data-testid="config-path">
+                            Config: <code>${snap.config_path}</code>
+                          </p>
+                        `
+                      : null
+                  }
+                  ${
+                    webClients > 1
+                      ? html`
+                          <span class="status-token is-nominal settings-footer-clients" data-testid="client-count">
+                            ${webClients} CLIENTS
+                          </span>
+                        `
+                      : null
+                  }
+                </div>
               `
             : null
         }
@@ -3027,7 +3109,6 @@ export class GtbApp extends LitElement {
     const isImperial = (ctrl?.units ?? 'metric') === 'imperial';
 
     const gameState = snap?.game_state ?? 'WAIT';
-    const webClients = snap?.web_clients ?? 0;
 
     const sensorHealth = this.#aggregateSensorHealth(
       snap,
@@ -3037,8 +3118,46 @@ export class GtbApp extends LitElement {
       mockGradeOverride,
     );
 
+    const gameStatusToken =
+      gameState === 'BIKE'
+        ? null
+        : gameState === 'FOOT'
+          ? { label: 'ON FOOT', cls: 'is-warn' }
+          : { label: 'GAME OFFLINE', cls: 'is-nominal' };
+
+    /** @type {Array<import('lit').TemplateResult>} */
+    const visibleStatusTokens = [];
+    if (!this.connected) {
+      visibleStatusTokens.push(html`
+        <span class="status-token is-err" data-testid="ws-status">RECONNECTING</span>
+      `);
+    }
+    if (gameStatusToken) {
+      visibleStatusTokens.push(html`
+        <span
+          class="status-token ${gameStatusToken.cls}"
+          data-testid="game-status"
+          title="In-game state"
+        >
+          ${gameStatusToken.label}
+        </span>
+      `);
+    }
+    if (snap?.recording) {
+      visibleStatusTokens.push(
+        html`<span class="status-token is-rec" data-testid="rec-status">REC</span>`,
+      );
+    }
+
+    const shellClass =
+      this.activeTab === 'routes'
+        ? 'shell is-routes-immersive'
+        : this.activeTab === 'ride'
+          ? 'shell is-ride-view'
+          : 'shell';
+
     return html`
-      <div class="shell ${this.activeTab === 'routes' ? 'is-routes-immersive' : ''}">
+      <div class=${shellClass}>
         <header class="topbar">
           <div class="topbar-row">
             <a
@@ -3050,38 +3169,17 @@ export class GtbApp extends LitElement {
             </a>
 
             <div class="topbar-status">
-              <span
-                class="status-token ${this.connected ? 'is-nominal sr-only-mobile' : 'is-err'}"
-                data-testid="ws-status"
-              >
-                ${this.connected ? 'CONNECTED' : 'RECONNECTING'}
-              </span>
-              <span
-                class="status-sep ${this.connected ? 'hide-mobile' : ''}"
-                aria-hidden="true"
-              ></span>
               ${
-                webClients > 1
-                  ? html`<span class="status-token is-nominal" data-testid="client-count">${webClients} CLIENTS</span>
-                      <span class="status-sep" aria-hidden="true"></span>`
+                this.connected
+                  ? html`<span class="sr-only" data-testid="ws-status">CONNECTED</span>`
                   : null
               }
-              <span
-                class="status-token ${gameState === 'FOOT' ? 'is-warn' : 'is-nominal'}"
-                data-testid="game-status"
-                title="In-game state"
-              >
-                ${gameState}
-              </span>
-              ${
-                snap?.recording
-                  ? html`<span class="status-sep" aria-hidden="true"></span>
-                      <span class="status-token is-rec">REC</span>`
-                  : null
-              }
+              ${visibleStatusTokens.map((tok, idx) =>
+                idx > 0 ? html`<span class="status-sep" aria-hidden="true"></span>${tok}` : tok,
+              )}
               <button
                 type="button"
-                class="keycap compact topbar-hotkeys"
+                class="keycap compact topbar-hotkeys hide-narrow"
                 @click=${this.#openHelp}
               >
                 Hotkeys
@@ -3166,17 +3264,7 @@ export class GtbApp extends LitElement {
 
         <dialog aria-labelledby="hotkeys-title">
           <h3 id="hotkeys-title">In-Game Hotkeys (VODKA + ViceHook)</h3>
-          <table class="hotkey-table">
-            <tbody>
-              <tr><td><kbd>F11</kbd></td><td>Spawn selected bicycle &amp; mount</td></tr>
-              <tr><td><kbd>F12</kbd></td><td>Toggle GTBikeVI speed override ON/OFF</td></tr>
-              <tr><td><kbd>[</kbd></td><td>Cycle model (Tri-Bike, Scorcher (MTB), Erode, Cruiser, BMX)</td></tr>
-              <tr><td><kbd>]</kbd></td><td>Toggle autosteer (waypoint or road wander)</td></tr>
-              <tr><td><kbd>\\</kbd></td><td>Cycle in-game HUD mode (Full / Compact / Minimal / Off)</td></tr>
-              <tr><td><kbd>F4</kbd></td><td>Open / close ViceMenu</td></tr>
-              <tr><td><kbd>Insert</kbd></td><td>Hot-reload ViceHook plugins</td></tr>
-            </tbody>
-          </table>
+          ${this.#renderHotkeyTable()}
           <div class="dialog-actions">
             <button type="button" class="keycap primary" @click=${this.#closeHelp}>Close</button>
           </div>

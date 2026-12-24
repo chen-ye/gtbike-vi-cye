@@ -10,6 +10,7 @@ import {
   gameToLngLat,
   gtaHeadingToBearing,
   pointsToLineFc,
+  prefersReducedMotion,
   ringsToSvgPath,
 } from './map-common.js';
 
@@ -388,7 +389,7 @@ export class GtbRideMinimap extends LitElement {
         center,
         bearing,
         zoom: MINIMAP_ZOOM,
-        duration: immediate ? 0 : 120,
+        duration: immediate || prefersReducedMotion() ? 0 : 120,
         easing: (t) => t,
       });
       return;
@@ -622,9 +623,11 @@ export class GtbRideMinimap extends LitElement {
           <span class="chart-tag chart-tag-tl">
             HEADING UP${activeRoute ? ` · ${activeRoute.name.toUpperCase()}` : ''}
           </span>
-          <span class="chart-tag chart-tag-tr">
-            ${hasRider ? `${Math.round(bearing)}°` : 'WAIT'}
-          </span>
+          ${
+            hasRider
+              ? html`<span class="chart-tag chart-tag-tr">${Math.round(bearing)}°</span>`
+              : null
+          }
         </div>
       </section>
     `;

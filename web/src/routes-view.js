@@ -2,6 +2,7 @@ import { LitElement, html, svg } from 'lit';
 import * as maplibregl from 'maplibre-gl';
 import {
   EMPTY_LINE_FC,
+  EMPTY_POINT_FC,
   INITIAL_CENTER,
   INITIAL_ZOOM,
   MAP_MAX_BOUNDS,
@@ -12,6 +13,7 @@ import {
   gtaHeadingToBearing,
   lngLatToGame,
   pointsToLineFc,
+  prefersReducedMotion,
   ringsToSvgPath,
 } from './map-common.js';
 import {
@@ -51,6 +53,7 @@ import {
   setDraftReverse,
   summarizeSurface,
   surfaceClassById,
+  surfaceClassByKey,
   undoControlPoint,
 } from './route-model.js';
 
@@ -81,6 +84,9 @@ const DELETE_CONFIRM_TIMEOUT_MS = 8000;
 const TRAIL_MAX_POINTS = 600;
 const TRAIL_MIN_STEP_M = 4;
 
+const ANCHOR_CLUSTER_THRESHOLD = 12;
+const COURSE_POINTS_COLLAPSE_THRESHOLD = 10;
+
 /** @type {GeoJSON.FeatureCollection<GeoJSON.MultiLineString>} */
 const EMPTY_MULTI_LINE_FC = { type: 'FeatureCollection', features: [] };
 
@@ -91,6 +97,8 @@ const EMPTY_MULTI_LINE_FC = { type: 'FeatureCollection', features: [] };
  *   color: string;
  *   opacityNight: number;
  *   opacityDay: number;
+ *   opacityNightZoomed?: number;
+ *   opacityDayZoomed?: number;
  *   widthMin: number;
  *   widthMax: number;
  *   dash: number[] | null;
@@ -98,64 +106,76 @@ const EMPTY_MULTI_LINE_FC = { type: 'FeatureCollection', features: [] };
  * }} RoadLayerSpec
  */
 
+/** @param {SurfaceClassKey} key @param {Omit<RoadLayerSpec, 'key' | 'label' | 'color'>} spec @returns {RoadLayerSpec} */
+function roadSpec(key, spec) {
+  const meta = surfaceClassByKey(key);
+  return {
+    key,
+    label: meta.label,
+    color: meta.color,
+    ...spec,
+  };
+}
+
 /** Draw order (bottom to top) so prominent road classes sit above base paved roads. @type {readonly RoadLayerSpec[]} */
 const ROAD_LAYER_SPECS = Object.freeze([
-  {
-    key: 'rail',
-    label: 'Rail',
-    color: '#71717a',
-    opacityNight: 0.5,
-    opacityDay: 0.5,
+  roadSpec('rail', {
+    opacityNight: 0.55,
+    opacityDay: 0.55,
     widthMin: 0.9,
     widthMax: 1.6,
     dash: [1, 2],
     svgDash: '4 7',
-  },
-  {
-    key: 'paved',
-    label: 'Paved',
-    color: '#60a5fa',
-    opacityNight: 0.45,
-    opacityDay: 0.65,
+  }),
+  roadSpec('paved', {
+    opacityNight: 0.35,
+    opacityDay: 0.5,
+    opacityNightZoomed: 0.65,
+    opacityDayZoomed: 0.8,
     widthMin: 1.0,
     widthMax: 2.2,
     dash: null,
     svgDash: null,
-  },
-  {
-    key: 'dirt',
-    label: 'Dirt',
-    color: '#d97706',
-    opacityNight: 0.85,
-    opacityDay: 0.85,
+  }),
+  roadSpec('dirt', {
+    opacityNight: 0.88,
+    opacityDay: 0.88,
     widthMin: 1.3,
     widthMax: 2.6,
     dash: [3, 2],
     svgDash: '10 6',
-  },
-  {
-    key: 'tunnel',
-    label: 'Tunnel',
-    color: '#a78bfa',
-    opacityNight: 0.85,
-    opacityDay: 0.85,
+  }),
+  roadSpec('tunnel', {
+    opacityNight: 0.88,
+    opacityDay: 0.88,
     widthMin: 1.5,
     widthMax: 2.8,
     dash: [2, 2],
     svgDash: '6 6',
-  },
-  {
-    key: 'highway',
-    label: 'Highway',
-    color: '#f59e0b',
-    opacityNight: 0.82,
-    opacityDay: 0.82,
+  }),
+  roadSpec('highway', {
+    opacityNight: 0.85,
+    opacityDay: 0.85,
     widthMin: 1.8,
     widthMax: 3.4,
     dash: null,
     svgDash: null,
-  },
+  }),
 ]);
+
+/**
+ * @param {RoadLayerSpec} spec
+ * @param {'night' | 'day'} theme
+ * @returns {import('maplibre-gl').DataDrivenPropertyValueSpecification<number>}
+ */
+function roadOpacityPaint(spec, theme) {
+  const low = theme === 'day' ? spec.opacityDay : spec.opacityNight;
+  const high = theme === 'day' ? spec.opacityDayZoomed : spec.opacityNightZoomed;
+  if (typeof high === 'number') {
+    return ['interpolate', ['linear'], ['zoom'], 10, low, 13, high];
+  }
+  return low;
+}
 
 /** Legend display order: Highway, Paved, Dirt, Tunnel, Rail. @type {readonly RoadLayerSpec[]} */
 const ROAD_LEGEND_ITEMS = Object.freeze(
@@ -223,6 +243,10 @@ function buildMapStyle(theme) {
         type: 'geojson',
         data: EMPTY_LINE_FC,
       },
+      'route-anchors-dots': {
+        type: 'geojson',
+        data: EMPTY_POINT_FC,
+      },
     },
     layers: [
       {
@@ -252,7 +276,7 @@ function buildMapStyle(theme) {
         }),
         paint: /** @type {import('maplibre-gl').LineLayerSpecification['paint']} */ ({
           'line-color': spec.color,
-          'line-opacity': theme === 'day' ? spec.opacityDay : spec.opacityNight,
+          'line-opacity': roadOpacityPaint(spec, theme),
           'line-width': ['interpolate', ['linear'], ['zoom'], 8, spec.widthMin, 15, spec.widthMax],
           ...(spec.dash ? { 'line-dasharray': spec.dash } : {}),
         }),
@@ -335,6 +359,31 @@ function buildMapStyle(theme) {
           'line-opacity': 0.92,
         },
       },
+      {
+        id: 'route-anchors-dots-layer',
+        type: 'circle',
+        source: 'route-anchors-dots',
+        paint: {
+          'circle-radius': [
+            'interpolate',
+            ['linear'],
+            ['zoom'],
+            8.5,
+            1.5,
+            10.5,
+            2.5,
+            12.5,
+            4,
+            14.5,
+            5.5,
+          ],
+          'circle-color': '#38bdf8',
+          'circle-opacity': ['interpolate', ['linear'], ['zoom'], 8.5, 0.35, 11, 0.85],
+          'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 9, 0.5, 13, 1.5],
+          'circle-stroke-color': '#0a0e14',
+          'circle-stroke-opacity': ['interpolate', ['linear'], ['zoom'], 8.5, 0.35, 11, 0.85],
+        },
+      },
     ],
   };
 }
@@ -367,9 +416,9 @@ function formatDistance(meters, isImperial) {
 function formatElevation(meters, isImperial) {
   const m = Number.isFinite(meters) ? Math.max(0, meters) : 0;
   if (isImperial) {
-    return `${Math.round(m * M_TO_FT)} ft`;
+    return `${Math.round(m * M_TO_FT).toLocaleString()} ft`;
   }
-  return `${Math.round(m)} m`;
+  return `${Math.round(m).toLocaleString()} m`;
 }
 
 /**
@@ -533,7 +582,10 @@ export class GtbRoutesView extends LitElement {
     builderCollapsed: { state: true },
     savedCollapsed: { state: true },
     mobileTab: { state: true },
+    mobileSheetCollapsed: { state: true },
+    showAllCoursePoints: { state: true },
     focusedAnchorIdx: { state: true },
+    hoveredAnchorIdx: { state: true },
     svgRubberBand: { state: true },
     svgLineHover: { state: true },
     showRoads: { state: true },
@@ -569,6 +621,10 @@ export class GtbRoutesView extends LitElement {
   #onMapLineMove = null;
   /** @type {(() => void) | null} */
   #onMapLineUp = null;
+  /** @type {((ev: import('maplibre-gl').MapTouchEvent) => void) | null} */
+  #onMapLineTouchMove = null;
+  /** @type {(() => void) | null} */
+  #onMapLineTouchEnd = null;
   #mapStyleReady = false;
   #mapTileLoaded = false;
   #prevConnected = false;
@@ -628,8 +684,12 @@ export class GtbRoutesView extends LitElement {
     this.savedCollapsed = false;
     /** @type {'builder' | 'saved'} */
     this.mobileTab = 'builder';
+    this.mobileSheetCollapsed = false;
+    this.showAllCoursePoints = false;
     /** @type {number | null} */
     this.focusedAnchorIdx = null;
+    /** @type {number | null} */
+    this.hoveredAnchorIdx = null;
     /** @type {RoutePoint[]} */
     this.svgRubberBand = [];
     /** @type {{ x: number; y: number } | null} */
@@ -769,7 +829,12 @@ export class GtbRoutesView extends LitElement {
       }
     }
     if (this.#map) {
-      if (changed.has('draft') || changed.has('derivedSnap') || changed.has('focusedAnchorIdx')) {
+      if (
+        changed.has('draft') ||
+        changed.has('derivedSnap') ||
+        changed.has('focusedAnchorIdx') ||
+        changed.has('hoveredAnchorIdx')
+      ) {
         const view = deriveRouteView(this.draft, this.derivedSnap);
         this.#syncMapRouteLayer(view);
         // Never destroy & recreate MapLibre markers while a drag/shape gesture is in flight —
@@ -1018,11 +1083,93 @@ export class GtbRoutesView extends LitElement {
         window.addEventListener('mouseup', this.#onMapLineUp, { once: true });
       });
 
+      map.on('mouseenter', 'route-anchors-dots-layer', (ev) => {
+        const idx = ev.features?.[0]?.properties?.index;
+        if (typeof idx === 'number' && Number.isFinite(idx)) {
+          map.getCanvas().style.cursor = 'grab';
+          this.hoveredAnchorIdx = idx;
+        }
+      });
+
+      map.on('mouseleave', 'route-anchors-dots-layer', () => {
+        if (this.#interaction.kind !== 'shaping-leg') {
+          map.getCanvas().style.cursor = '';
+        }
+        this.hoveredAnchorIdx = null;
+      });
+
+      map.on('click', 'route-anchors-dots-layer', (ev) => {
+        const idx = ev.features?.[0]?.properties?.index;
+        if (typeof idx === 'number' && Number.isFinite(idx)) {
+          ev.originalEvent?.stopPropagation();
+          this.focusedAnchorIdx = idx;
+          this.hoveredAnchorIdx = null;
+        }
+      });
+
+      map.on('touchstart', 'route-hit', (ev) => {
+        const orig = ev.originalEvent;
+        if (
+          orig.touches.length !== 1 ||
+          this.draft.controlPoints.length < 2 ||
+          (orig.target instanceof Element && orig.target.closest('.map-anchor-pin'))
+        ) {
+          return;
+        }
+        const [gx, gy] = lngLatToGame(ev.lngLat.lng, ev.lngLat.lat);
+        const leg = this.#findClosestLeg(gx, gy);
+        if (!leg) return;
+
+        const next = startLegShape(this.#interaction, {
+          insertIndex: leg.insertIndex,
+          prev: leg.prev,
+          next: leg.next,
+          x: leg.closestX,
+          y: leg.closestY,
+        });
+        if (next === this.#interaction) return;
+
+        ev.preventDefault();
+        this.#transition(next);
+        map.dragPan.disable();
+        this.#updateLineHoverMarker({ x: leg.closestX, y: leg.closestY }, true);
+        this.#syncRubberBand(this.#rubberBandPts(leg.prev, leg.closestX, leg.closestY, leg.next));
+
+        this.#onMapLineTouchMove = (moveEv) => {
+          if (this.#interaction.kind !== 'shaping-leg') return;
+          if (moveEv.originalEvent.touches.length !== 1) return;
+          const [mx, my] = lngLatToGame(moveEv.lngLat.lng, moveEv.lngLat.lat);
+          const moved = moveLegShape(this.#interaction, { x: mx, y: my });
+          this.#transition(moved);
+          if (moved.kind !== 'shaping-leg') return;
+          this.#updateLineHoverMarker({ x: mx, y: my }, true);
+          this.#syncRubberBand(this.#rubberBandPts(moved.prev, mx, my, moved.next));
+        };
+
+        this.#onMapLineTouchEnd = () => {
+          const { state: committed, effect } = commitInteraction(this.#interaction, Date.now());
+          this.#transition(committed);
+          if (effect.type === 'insert-anchor') {
+            this.#insertAnchor(effect.insertIndex, effect.x, effect.y);
+          }
+        };
+
+        map.on('touchmove', this.#onMapLineTouchMove);
+        window.addEventListener('touchend', this.#onMapLineTouchEnd, { once: true });
+        window.addEventListener('touchcancel', this.#onMapLineTouchEnd, { once: true });
+      });
+
       map.on('click', (ev) => {
         if (
           !canAppendOnClick(this.#interaction, Date.now()) ||
           (ev.originalEvent?.target instanceof Element &&
             ev.originalEvent.target.closest('.map-anchor-pin'))
+        ) {
+          return;
+        }
+        if (
+          map.getLayer('route-anchors-dots-layer') &&
+          map.queryRenderedFeatures(ev.point, { layers: ['route-anchors-dots-layer'] }).length > 0
         ) {
           return;
         }
@@ -1057,8 +1204,17 @@ export class GtbRoutesView extends LitElement {
       if (this.#onMapLineUp) {
         window.removeEventListener('mouseup', this.#onMapLineUp);
       }
+      if (this.#map && this.#onMapLineTouchMove) {
+        this.#map.off('touchmove', this.#onMapLineTouchMove);
+      }
+      if (this.#onMapLineTouchEnd) {
+        window.removeEventListener('touchend', this.#onMapLineTouchEnd);
+        window.removeEventListener('touchcancel', this.#onMapLineTouchEnd);
+      }
       this.#onMapLineMove = null;
       this.#onMapLineUp = null;
+      this.#onMapLineTouchMove = null;
+      this.#onMapLineTouchEnd = null;
       if (this.#map) {
         this.#map.dragPan.enable();
         this.#map.getCanvas().style.cursor = '';
@@ -1284,11 +1440,7 @@ export class GtbRoutesView extends LitElement {
       const layerId = `road-graph-${spec.key}`;
       if (!this.#map.getLayer(layerId)) continue;
       this.#map.setLayoutProperty(layerId, 'visibility', visible ? 'visible' : 'none');
-      this.#map.setPaintProperty(
-        layerId,
-        'line-opacity',
-        this.mapTheme === 'day' ? spec.opacityDay : spec.opacityNight,
-      );
+      this.#map.setPaintProperty(layerId, 'line-opacity', roadOpacityPaint(spec, this.mapTheme));
     }
   }
 
@@ -1359,11 +1511,30 @@ export class GtbRoutesView extends LitElement {
     if (!this.#map) return;
 
     const list = view.displayPoints;
+    const clustered = list.length > ANCHOR_CLUSTER_THRESHOLD;
+    /** @type {Array<GeoJSON.Feature<GeoJSON.Point>>} */
+    const dotFeatures = [];
+
     for (let i = 0; i < list.length; i += 1) {
       const a = list[i];
+      const isStart = i === 0;
+      const isEnd = i === list.length - 1 && list.length > 1;
+      const isPromoted = this.focusedAnchorIdx === i || this.hoveredAnchorIdx === i;
+
+      if (clustered && !isStart && !isEnd && !isPromoted) {
+        dotFeatures.push({
+          type: 'Feature',
+          properties: { index: i },
+          geometry: {
+            type: 'Point',
+            coordinates: gameToLngLat(a.x, a.y),
+          },
+        });
+        continue;
+      }
+
       const el = document.createElement('div');
-      const roleCls =
-        i === 0 ? ' is-start' : i === list.length - 1 && list.length > 1 ? ' is-end' : '';
+      const roleCls = isStart ? ' is-start' : isEnd ? ' is-end' : '';
       const focusCls = this.focusedAnchorIdx === i ? ' is-focused' : '';
       el.className = `map-anchor-pin is-draggable${roleCls}${focusCls}`;
       el.textContent = String(i + 1);
@@ -1425,6 +1596,15 @@ export class GtbRoutesView extends LitElement {
 
       this.#anchorMarkers.push(marker);
     }
+
+    const dotSrc = this.#mapStyleReady ? this.#map.getSource('route-anchors-dots') : null;
+    if (dotSrc && 'setData' in dotSrc && typeof dotSrc.setData === 'function') {
+      dotSrc.setData(
+        dotFeatures.length > 0
+          ? { type: 'FeatureCollection', features: dotFeatures }
+          : EMPTY_POINT_FC,
+      );
+    }
   }
 
   #hasLiveRiderPos() {
@@ -1478,7 +1658,7 @@ export class GtbRoutesView extends LitElement {
 
   #zoomIn() {
     if (this.#map) {
-      this.#map.zoomIn({ duration: 220 });
+      this.#map.zoomIn({ duration: prefersReducedMotion() ? 0 : 220 });
     } else {
       this.#svgZoom(0.75);
     }
@@ -1486,7 +1666,7 @@ export class GtbRoutesView extends LitElement {
 
   #zoomOut() {
     if (this.#map) {
-      this.#map.zoomOut({ duration: 220 });
+      this.#map.zoomOut({ duration: prefersReducedMotion() ? 0 : 220 });
     } else {
       this.#svgZoom(1.33);
     }
@@ -1494,7 +1674,11 @@ export class GtbRoutesView extends LitElement {
 
   #resetView() {
     if (this.#map) {
-      this.#map.easeTo({ center: INITIAL_CENTER, zoom: INITIAL_ZOOM, duration: 350 });
+      this.#map.easeTo({
+        center: INITIAL_CENTER,
+        zoom: INITIAL_ZOOM,
+        duration: prefersReducedMotion() ? 0 : 350,
+      });
     } else {
       this.#svgResetView();
     }
@@ -1508,7 +1692,7 @@ export class GtbRoutesView extends LitElement {
       this.#map.easeTo({
         center: gameToLngLat(posX, posY),
         zoom: Math.max(this.#map.getZoom(), 13),
-        duration: 450,
+        duration: prefersReducedMotion() ? 0 : 450,
       });
     } else {
       const span = 2200;
@@ -1537,12 +1721,13 @@ export class GtbRoutesView extends LitElement {
     if (!Number.isFinite(minX)) return;
 
     if (this.#map) {
+      const motionDur = prefersReducedMotion() ? 0 : 400;
       if (points.length === 1 || (maxX - minX < 20 && maxY - minY < 20)) {
-        this.#map.easeTo({ center: gameToLngLat(minX, minY), zoom: 13.5, duration: 400 });
+        this.#map.easeTo({ center: gameToLngLat(minX, minY), zoom: 13.5, duration: motionDur });
       } else {
         const sw = gameToLngLat(minX, minY);
         const ne = gameToLngLat(maxX, maxY);
-        const wide = this.clientWidth >= 960;
+        const wide = this.clientWidth >= 901;
         const padding = wide
           ? {
               top: 64,
@@ -1551,7 +1736,11 @@ export class GtbRoutesView extends LitElement {
               right: this.savedCollapsed ? 64 : 332,
             }
           : { top: 64, bottom: 132, left: 48, right: 48 };
-        this.#map.fitBounds([sw, ne], { padding, maxZoom: 14.5, duration: 450 });
+        this.#map.fitBounds([sw, ne], {
+          padding,
+          maxZoom: 14.5,
+          duration: prefersReducedMotion() ? 0 : 450,
+        });
       }
     } else {
       const pad = Math.max(350, Math.max(maxX - minX, maxY - minY) * 0.18);
@@ -1637,7 +1826,7 @@ export class GtbRoutesView extends LitElement {
       this.#map.flyTo({
         center: gameToLngLat(a.x, a.y),
         zoom: Math.max(this.#map.getZoom(), 13.2),
-        duration: 420,
+        duration: prefersReducedMotion() ? 0 : 420,
       });
     } else {
       const span = Math.min(this.svgView.w, 3600);
@@ -1670,6 +1859,8 @@ export class GtbRoutesView extends LitElement {
     this.snapping = false;
     this.feedback = null;
     this.focusedAnchorIdx = null;
+    this.hoveredAnchorIdx = null;
+    this.showAllCoursePoints = false;
     this.svgRubberBand = [];
     this.svgLineHover = null;
   }
@@ -1771,6 +1962,9 @@ export class GtbRoutesView extends LitElement {
       this.derivedSnap = null;
     }
     this.snapping = false;
+    this.showAllCoursePoints = false;
+    this.focusedAnchorIdx = null;
+    this.hoveredAnchorIdx = null;
     this.draft = nextDraft;
     const fitPts =
       route.geometry.length > 0
@@ -2400,11 +2594,33 @@ export class GtbRoutesView extends LitElement {
             const isStart = idx === 0;
             const isEnd = idx === view.displayPoints.length - 1 && view.displayPoints.length > 1;
             const isFocused = this.focusedAnchorIdx === idx;
-            const strokeCol = isStart ? '#22c55e' : isEnd ? '#f59e0b' : '#38bdf8';
+            const clustered = view.displayPoints.length > ANCHOR_CLUSTER_THRESHOLD;
             const cur = this.#interaction;
             const draggingThis = cur.kind === 'dragging-anchor' && cur.index === idx && cur.moved;
             const px = draggingThis && cur.kind === 'dragging-anchor' ? cur.x : a.x;
             const py = draggingThis && cur.kind === 'dragging-anchor' ? cur.y : a.y;
+
+            if (clustered && !isStart && !isEnd && !isFocused) {
+              return svg`
+                <circle
+                  class="svg-anchor-dot"
+                  cx=${px.toFixed(1)}
+                  cy=${(-py).toFixed(1)}
+                  r=${(pinR * 0.45).toFixed(1)}
+                  fill="#38bdf8"
+                  stroke="#0a0e14"
+                  stroke-width=${(scaleFactor * 1.4).toFixed(1)}
+                  @click=${(/** @type {MouseEvent} */ e) => {
+                    e.stopPropagation();
+                    this.focusedAnchorIdx = idx;
+                  }}
+                >
+                  <title>Point ${idx + 1} — click to select</title>
+                </circle>
+              `;
+            }
+
+            const strokeCol = isStart ? '#22c55e' : isEnd ? '#f59e0b' : '#38bdf8';
             return svg`
               <g
                 class="svg-anchor-handle"
@@ -2462,6 +2678,27 @@ export class GtbRoutesView extends LitElement {
     if (list.length === 0) return null;
     const metrics = view.legMetrics;
     const isImperial = this.isImperial;
+    const shouldCollapse = list.length > COURSE_POINTS_COLLAPSE_THRESHOLD;
+    const expanded = !shouldCollapse || this.showAllCoursePoints;
+
+    /** @type {Array<{ a: DisplayControlPoint; idx: number } | { toggle: true }>} */
+    const rows = [];
+    if (expanded) {
+      for (let i = 0; i < list.length; i += 1) {
+        rows.push({ a: list[i], idx: i });
+      }
+    } else {
+      rows.push({ a: list[0], idx: 0 });
+      if (
+        this.focusedAnchorIdx !== null &&
+        this.focusedAnchorIdx > 0 &&
+        this.focusedAnchorIdx < list.length - 1
+      ) {
+        rows.push({ a: list[this.focusedAnchorIdx], idx: this.focusedAnchorIdx });
+      }
+      rows.push({ toggle: true });
+      rows.push({ a: list[list.length - 1], idx: list.length - 1 });
+    }
 
     return html`
       <div class="course-points-section" data-testid="course-points-section">
@@ -2470,7 +2707,25 @@ export class GtbRoutesView extends LitElement {
           <span class="course-points-count">${list.length}</span>
         </div>
         <div class="course-points-list" data-testid="course-points-list">
-          ${list.map((a, idx) => {
+          ${rows.map((row) => {
+            if ('toggle' in row) {
+              return html`
+                <div class="course-point-row course-points-toggle-row">
+                  <button
+                    type="button"
+                    class="course-points-expand-btn"
+                    data-testid="btn-toggle-all-points"
+                    @click=${() => {
+                      this.showAllCoursePoints = true;
+                    }}
+                  >
+                    Show all ${list.length} points
+                  </button>
+                </div>
+              `;
+            }
+
+            const { a, idx } = row;
             const isStart = idx === 0;
             const isEnd = idx === list.length - 1 && list.length > 1;
             const isFocused = this.focusedAnchorIdx === idx;
@@ -2541,6 +2796,24 @@ export class GtbRoutesView extends LitElement {
               </div>
             `;
           })}
+          ${
+            shouldCollapse && expanded
+              ? html`
+                  <div class="course-point-row course-points-toggle-row">
+                    <button
+                      type="button"
+                      class="course-points-expand-btn"
+                      data-testid="btn-toggle-all-points"
+                      @click=${() => {
+                        this.showAllCoursePoints = false;
+                      }}
+                    >
+                      Show fewer
+                    </button>
+                  </div>
+                `
+              : null
+          }
         </div>
       </div>
     `;
@@ -2762,16 +3035,6 @@ export class GtbRoutesView extends LitElement {
           surfaceBreakdown.length > 0
             ? html`
                 <div class="route-surface-summary" data-testid="route-surface-summary">
-                  <div class="route-surface-bar" aria-hidden="true">
-                    ${surfaceBreakdown.map(
-                      (item) => html`
-                        <span
-                          class="route-surface-seg"
-                          style="flex-grow: ${item.meters}; background: ${item.color};"
-                        ></span>
-                      `,
-                    )}
-                  </div>
                   <div class="route-surface-pills">
                     ${surfaceBreakdown.map(
                       (item) => html`
@@ -2803,8 +3066,40 @@ export class GtbRoutesView extends LitElement {
     const view = deriveRouteView(this.draft, this.derivedSnap);
     const pointCount = this.draft.controlPoints.length;
 
+    const sortedRoutes = (() => {
+      if (!activeRoute) return this.savedRoutes;
+      const activeIdx = this.savedRoutes.findIndex((r) => r.id === activeRoute.id);
+      if (activeIdx === 0) return this.savedRoutes;
+      if (activeIdx > 0) {
+        return [
+          this.savedRoutes[activeIdx],
+          ...this.savedRoutes.slice(0, activeIdx),
+          ...this.savedRoutes.slice(activeIdx + 1),
+        ];
+      }
+      /** @type {RouteSummary} */
+      const synthetic = {
+        id: activeRoute.id,
+        name: activeRoute.name,
+        description: '',
+        loop_route: activeRoute.loop_route,
+        reverse: activeRoute.reverse,
+        waypoint_count: activeRoute.total_wps,
+        anchor_count: 0,
+        total_distance_m: activeRoute.total_distance_m,
+        elev_gain_m: 0,
+        profile_samples: activeRoute.profile_samples ?? [],
+        updated_at_unix_s: 0,
+      };
+      return [synthetic, ...this.savedRoutes];
+    })();
+
     return html`
-      <div class="routes-stage" data-mobile-panel=${this.mobileTab}>
+      <div
+        class="routes-stage"
+        data-mobile-panel=${this.mobileTab}
+        data-mobile-sheet-collapsed=${String(this.mobileSheetCollapsed)}
+      >
         <div class="routes-map-frame" data-testid="routes-map-frame">
           ${
             this.mapMode === 'maplibre'
@@ -2867,7 +3162,7 @@ export class GtbRoutesView extends LitElement {
             </button>
             <button
               type="button"
-              class="keycap compact"
+              class="keycap compact routes-center-btn"
               data-testid="btn-center-rider"
               ?disabled=${!hasRider}
               title=${hasRider ? 'Pan map to live rider position' : 'Waiting for GTA VI rider coordinates'}
@@ -2914,6 +3209,7 @@ export class GtbRoutesView extends LitElement {
                 data-testid="tab-mobile-builder"
                 @click=${() => {
                   this.mobileTab = 'builder';
+                  this.mobileSheetCollapsed = false;
                 }}
               >
                 Builder${pointCount > 0 ? ` (${pointCount})` : ''}
@@ -2927,11 +3223,25 @@ export class GtbRoutesView extends LitElement {
                 data-testid="tab-mobile-saved"
                 @click=${() => {
                   this.mobileTab = 'saved';
+                  this.mobileSheetCollapsed = false;
                 }}
               >
                 Saved (${this.savedRoutes.length})
               </button>
             </div>
+            <button
+              type="button"
+              class="routes-collapse-btn routes-sheet-collapse-btn"
+              data-testid="btn-toggle-mobile-sheet"
+              aria-expanded=${String(!this.mobileSheetCollapsed)}
+              aria-label=${this.mobileSheetCollapsed ? 'Expand route drawer' : 'Collapse route drawer'}
+              title=${this.mobileSheetCollapsed ? 'Expand route drawer' : 'Collapse route drawer'}
+              @click=${() => {
+                this.mobileSheetCollapsed = !this.mobileSheetCollapsed;
+              }}
+            >
+              ${renderChevronIcon(this.mobileSheetCollapsed)}
+            </button>
           </div>
 
           <section
@@ -2940,7 +3250,7 @@ export class GtbRoutesView extends LitElement {
           >
             <div class="routes-card-head">
               <div class="routes-card-title">
-                <h2>Route Builder</h2>
+                <h1>Route Builder</h1>
                 ${
                   this.snapping
                     ? html`<span class="status-token is-warn">SNAPPING</span>`
@@ -3110,7 +3420,7 @@ export class GtbRoutesView extends LitElement {
                             </div>
                             <button
                               type="button"
-                              class="keycap compact primary"
+                              class="keycap compact"
                               data-testid="btn-convert-active-ride"
                               ?disabled=${(snap?.trackpoints ?? 0) < 2}
                               @click=${() => this.#convertFromRecording()}
@@ -3182,19 +3492,6 @@ export class GtbRoutesView extends LitElement {
                 </h2>
               </div>
               <div class="routes-card-head-actions">
-                ${
-                  this.draft.editingRouteId
-                    ? html`
-                        <button
-                          type="button"
-                          class="keycap compact routes-new-btn"
-                          @click=${() => this.#clearBuilder()}
-                        >
-                          New
-                        </button>
-                      `
-                    : null
-                }
                 <button
                   type="button"
                   class="routes-collapse-btn"
@@ -3213,36 +3510,7 @@ export class GtbRoutesView extends LitElement {
 
             <div class="routes-card-body">
               ${
-                activeRoute
-                  ? html`
-                      <div class="active-route-strip" data-testid="routes-active-banner">
-                        <div class="active-route-info">
-                          <div class="active-route-title-line">
-                            <span class="status-token is-warn">ACTIVE</span>
-                            <strong class="active-route-name">${activeRoute.name}</strong>
-                          </div>
-                          <span class="active-route-meta">
-                            ${formatDistance(activeRoute.distance_done_m, isImperial)} done ·
-                            ${formatDistance(activeRoute.distance_remaining_m, isImperial)} left ·
-                            WP ${Math.min(activeRoute.total_wps, activeRoute.current_wp + 1)}/${activeRoute.total_wps}
-                            ${activeRoute.loop_route ? ' · LOOP' : ''}
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          class="keycap compact danger"
-                          data-testid="btn-routes-stop-active"
-                          @click=${() => this.#stopRoute()}
-                        >
-                          Stop
-                        </button>
-                      </div>
-                    `
-                  : null
-              }
-
-              ${
-                this.savedRoutes.length === 0
+                sortedRoutes.length === 0
                   ? html`
                       <p class="muted routes-empty-list" data-testid="saved-routes-empty">
                         No saved routes yet. Click the map to plot, import GPX, or convert a ride.
@@ -3250,7 +3518,7 @@ export class GtbRoutesView extends LitElement {
                     `
                   : html`
                       <div class="route-list" data-testid="saved-routes-list">
-                        ${this.savedRoutes.map((r) => {
+                        ${sortedRoutes.map((r) => {
                           const isActive = activeRoute?.id === r.id;
                           const isEditing = this.draft.editingRouteId === r.id;
                           const isArmed = this.deleteArmedId === r.id;
@@ -3271,10 +3539,22 @@ export class GtbRoutesView extends LitElement {
                                   <span class="route-card-meta">
                                     ${formatDistance(r.total_distance_m, isImperial)} ·
                                     +${formatElevation(r.elev_gain_m, isImperial)} ·
-                                    ${r.waypoint_count} WP
-                                    ${r.loop_route ? ' · LOOP' : ''}
-                                    ${r.reverse ? ' · REV' : ''}
+                                    ${r.waypoint_count} WP${r.loop_route ? ' · LOOP' : ''}${r.reverse ? ' · REV' : ''}
                                   </span>
+                                  ${
+                                    isActive && activeRoute
+                                      ? html`
+                                          <span
+                                            class="route-active-progress"
+                                            data-testid="routes-active-progress"
+                                          >
+                                            ${formatDistance(activeRoute.distance_done_m, isImperial)} done ·
+                                            ${formatDistance(activeRoute.distance_remaining_m, isImperial)} left ·
+                                            WP ${Math.min(activeRoute.total_wps, activeRoute.current_wp + 1)}/${activeRoute.total_wps}
+                                          </span>
+                                        `
+                                      : null
+                                  }
                                   ${
                                     routeSurface.length > 0
                                       ? html`
@@ -3338,7 +3618,7 @@ export class GtbRoutesView extends LitElement {
                                             : html`
                                                 <button
                                                   type="button"
-                                                  class="keycap compact primary"
+                                                  class="keycap compact"
                                                   data-testid="btn-route-start-${r.id}"
                                                   @click=${() => this.#startRoute(r)}
                                                 >

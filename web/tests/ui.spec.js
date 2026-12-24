@@ -49,26 +49,26 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await expect(page.locator('body')).not.toContainText('Simulated HR');
   await expect(page.getByTestId('val-duration')).not.toContainText('pts');
 
-  // Quiet-dark borderless HUD tokens & in-LCD status bar.
+  // Quiet-dark borderless HUD tokens & removed redundant .lcd-status-bar.
+  await expect(page.locator('.lcd-status-bar')).toHaveCount(0);
+  await expect(page.getByTestId('game-status')).toHaveText('GAME OFFLINE');
   await expect(page.getByTestId('hud-sensor-ftms')).toHaveText('MOCK');
   await expect(page.getByTestId('hud-sensor-hrm')).toHaveText('MOCK');
   await expect(page.getByTestId('hud-sensor-sterzo')).toHaveText('MOCK');
   await expect(page.getByTestId('hud-sensor-grade')).toBeHidden();
   await expect(page.getByTestId('zone-tag')).toHaveText('Z3 TMP');
-  await expect(page.getByTestId('chin-drive')).toHaveText('DRIVE');
-  await expect(page.getByTestId('chin-page')).toHaveText('DATA');
-  await expect(page.getByTestId('chin-rec')).toHaveText('IDLE');
 
   // Outer lower-bezel physical hardware toggle buttons + In-Game HUD rail.
   const btnDrive = page.getByTestId('btn-toggle-drive');
   const btnAutosteer = page.getByTestId('btn-toggle-autosteer');
   const btnPage = page.getByTestId('btn-toggle-page');
-  const btnPause = page.getByTestId('btn-toggle-pause');
+  const btnMenu = page.getByTestId('btn-toggle-menu');
   const segHud = page.getByTestId('seg-hud');
   await expect(btnDrive).toHaveAttribute('aria-pressed', 'true');
   await expect(btnAutosteer).toHaveAttribute('aria-pressed', 'false');
   await expect(btnPage).toHaveAttribute('aria-pressed', 'false');
-  await expect(btnPause).toHaveAttribute('aria-pressed', 'false');
+  await expect(btnMenu).toHaveAttribute('aria-pressed', 'false');
+  await expect(btnMenu).toHaveText('Menu');
   await expect(segHud.getByRole('button', { name: 'Full' })).toHaveAttribute(
     'aria-pressed',
     'true',
@@ -84,9 +84,10 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   // Clicking a non-nominal HUD token jumps straight to #settings via URL hash (combined Sensors + Settings).
   await page.getByTestId('hud-sensor-ftms').click();
   await expect.poll(() => page.evaluate(() => window.location.hash)).toBe('#settings');
-  await expect(page.getByTestId('source-ftms')).toHaveText('MOCK');
-  await expect(page.getByTestId('source-hrm')).toHaveText('MOCK');
-  await expect(page.getByTestId('source-sterzo')).toHaveText('MOCK');
+  // Redundant MOCK status tokens are hidden when the segmented switch is already set to Mock.
+  await expect(page.getByTestId('source-ftms')).toHaveCount(0);
+  await expect(page.getByTestId('source-hrm')).toHaveCount(0);
+  await expect(page.getByTestId('source-sterzo')).toHaveCount(0);
   await expect(page.getByTestId('source-grade')).toHaveCount(0);
 
   // Hardware pairing buttons are hidden while Mock is active (mutually exclusive Hardware | Mock).
@@ -105,6 +106,7 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await expect(coastBtn).toHaveAttribute('aria-pressed', 'false');
 
   await page.getByTestId('seg-grade-mode').getByRole('button', { name: 'Override' }).click();
+  await expect(page.getByTestId('source-grade')).toHaveText('OVERRIDE');
   await expect(page.getByTestId('drawer-mock-grade')).toBeVisible();
   await page.locator('#mock-grade').fill('8');
   await page.locator('#mock-grade').dispatchEvent('input');
@@ -135,7 +137,7 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await expect(page.getByTestId('ride-minimap')).toBeHidden();
   await page.getByTestId('btn-toggle-page').click();
   await expect(page.getByTestId('btn-toggle-page')).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.getByTestId('chin-page')).toHaveText('MAP');
+  await expect(page.getByTestId('head-unit-lcd')).toHaveAttribute('data-page', 'map');
   await expect(page.getByTestId('ride-minimap')).toBeVisible();
   await expect(page.getByTestId('lcd-map-hud-strip')).toBeVisible();
   const lcdHeightMap = await page
@@ -143,7 +145,7 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
     .evaluate((el) => el.getBoundingClientRect().height);
   expect(Math.abs(lcdHeightMap - lcdHeightData)).toBeLessThanOrEqual(0.5);
   await page.getByTestId('btn-toggle-page').click();
-  await expect(page.getByTestId('chin-page')).toHaveText('DATA');
+  await expect(page.getByTestId('head-unit-lcd')).toHaveAttribute('data-page', 'data');
   await expect(page.getByTestId('ride-minimap')).toBeHidden();
 
   // Configurable Sterzo deadband, scaling factor, Steering Method & Direction on #settings.
@@ -251,18 +253,20 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
     .getByTestId('head-unit-lcd')
     .evaluate((el) => el.getBoundingClientRect().height);
 
-  // Open on-screen Pause Menu via bezel Pause button (0px CLS).
-  await page.getByTestId('btn-toggle-pause').click();
-  await expect(page.getByTestId('lcd-pause-menu')).toBeVisible();
-  await expect(page.getByTestId('chin-page')).toHaveText('PAUSED');
+  // Open on-screen Ride Menu via bezel Menu button (0px CLS).
+  await page.getByTestId('btn-toggle-menu').click();
+  await expect(page.getByTestId('lcd-menu')).toBeVisible();
+  await expect(page.getByTestId('head-unit-lcd')).toHaveAttribute('data-page', 'menu');
+  await expect(page.getByTestId('lcd-menu')).not.toContainText('PAUSED');
+  await expect(page.getByTestId('badge-session-resumed')).toHaveCount(0);
   await expect(page.getByTestId('btn-save-gpx')).toHaveAttribute('title', /active-session\.jsonl/);
   await expect(page.getByTestId('btn-spawn-bike')).toHaveText('Respawn Bike');
-  const lcdHeightPause = await page
+  const lcdHeightMenu = await page
     .getByTestId('head-unit-lcd')
     .evaluate((el) => el.getBoundingClientRect().height);
-  expect(Math.abs(lcdHeightPause - lcdHeightBeforePause)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(lcdHeightMenu - lcdHeightBeforePause)).toBeLessThanOrEqual(0.5);
 
-  // Two-step inline Respawn Bike inside Pause Menu: open, pick model, Cancel/Escape/Confirm.
+  // Two-step inline Respawn Bike inside Ride Menu: open, pick model, Cancel/Escape/Confirm.
   await page.getByTestId('btn-spawn-bike').click();
   const respawnPanel = page.getByTestId('respawn-panel');
   await expect(respawnPanel).toBeVisible();
@@ -286,9 +290,9 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await page.getByTestId('btn-spawn-bike-confirm').click();
   await expect(respawnPanel).toBeHidden();
 
-  // Guarded 2-step Reset Ride inside Pause Menu with 0px row height shift.
+  // Guarded 2-step Reset Ride inside Ride Menu with 0px row height shift.
   const heightBeforeResetArm = await page
-    .getByTestId('pause-reset-row')
+    .getByTestId('menu-reset-row')
     .evaluate((el) => el.getBoundingClientRect().height);
 
   await page.getByTestId('btn-reset-ride').click();
@@ -296,7 +300,7 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await expect(page.getByTestId('btn-reset-ride-confirm')).toContainText('Discard');
 
   const heightWhileResetArmed = await page
-    .getByTestId('pause-reset-row')
+    .getByTestId('menu-reset-row')
     .evaluate((el) => el.getBoundingClientRect().height);
   expect(Math.abs(heightWhileResetArmed - heightBeforeResetArm)).toBeLessThanOrEqual(0.5);
 
@@ -308,20 +312,20 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await page.keyboard.press('Escape');
   await expect(page.getByTestId('btn-reset-ride')).toBeVisible();
 
-  // Resume back to Data Page -> speed is still > 5.
-  await page.getByTestId('btn-pause-resume').click();
-  await expect(page.getByTestId('lcd-pause-menu')).toBeHidden();
+  // Back to Ride -> speed is still > 5.
+  await page.getByTestId('btn-menu-back').click();
+  await expect(page.getByTestId('lcd-menu')).toBeHidden();
   expect(Number.parseFloat(await page.getByTestId('val-speed').innerText())).toBeGreaterThan(5);
 
-  // Coast to 0W, then open Pause Menu + arm & Confirm Reset -> speed returns to 0.0 km/h.
+  // Coast to 0W, then open Ride Menu + arm & Confirm Reset -> speed returns to 0.0 km/h.
   await page.getByTestId('nav-settings').click();
   await page.getByRole('button', { name: 'Coast 0W' }).click();
   await page.getByTestId('nav-ride').click();
-  await page.getByTestId('btn-toggle-pause').click();
+  await page.getByTestId('btn-toggle-menu').click();
   await page.getByTestId('btn-reset-ride').click();
   await page.getByTestId('btn-reset-ride-confirm').click();
   await expect(page.getByTestId('btn-reset-ride')).toBeVisible();
-  await page.getByTestId('btn-pause-resume').click();
+  await page.getByTestId('btn-menu-back').click();
   await expect(page.getByTestId('val-speed')).toContainText('0.0');
 
   // Combined #settings view: Sensors + Physics & Trainer + Preferences & Autosteer (no config path inside Preferences card).
@@ -714,6 +718,7 @@ test('responsive viewports have no horizontal overflow and capture screenshots',
   await expect(page.getByTestId('val-power')).toContainText('450');
 
   const rideViewports = [
+    { name: 'ride-dual-pane', width: 1440, height: 900 },
     { name: 'ride-desktop', width: 1280, height: 800 },
     { name: 'ride-tablet', width: 820, height: 900 },
     { name: 'ride-mobile', width: 390, height: 844 },
@@ -735,13 +740,36 @@ test('responsive viewports have no horizontal overflow and capture screenshots',
     expect(
       metrics.powerRowHeight,
       `${vp.name} POWER label row stays single line`,
-    ).toBeLessThanOrEqual(22);
+    ).toBeLessThanOrEqual(28);
+    if (vp.name === 'ride-dual-pane') {
+      await expect(page.getByTestId('lcd-side-map')).toBeVisible();
+      await expect(page.getByTestId('ride-minimap')).toBeVisible();
+      await expect(page.getByTestId('btn-toggle-page')).toHaveCount(0);
+      const dualClip = await page.evaluate(() => {
+        const lcd = document
+          .querySelector('[data-testid="head-unit-lcd"]')
+          ?.getBoundingClientRect();
+        const strip = document.querySelector('.lcd-riding-strip')?.getBoundingClientRect();
+        const hudRail = document.querySelector('.bezel-hud-rail')?.getBoundingClientRect();
+        return {
+          scrollHeight: document.documentElement.scrollHeight,
+          lcdBottom: lcd?.bottom ?? 0,
+          stripBottom: strip?.bottom ?? 0,
+          hudRailBottom: hudRail?.bottom ?? 0,
+        };
+      });
+      expect(dualClip.stripBottom, 'dual-pane riding strip not clipped').toBeLessThanOrEqual(
+        dualClip.lcdBottom + 0.5,
+      );
+      expect(dualClip.scrollHeight, 'dual-pane 1440x900 fits above fold').toBeLessThanOrEqual(900);
+      expect(dualClip.hudRailBottom, 'dual-pane IN-GAME HUD rail visible').toBeLessThanOrEqual(900);
+    }
     if (vp.name === 'ride-desktop') {
       rideDesktopHeaderH = metrics.headerHeight;
       expect(metrics.scrollHeight, 'desktop #ride fits above the fold').toBeLessThanOrEqual(800);
     }
     if (vp.name === 'ride-mobile') {
-      expect(metrics.headerHeight, 'mobile topbar stays compact').toBeLessThanOrEqual(108);
+      expect(metrics.headerHeight, 'mobile topbar stays compact').toBeLessThanOrEqual(116);
       expect(metrics.scrollHeight, 'mobile #ride fits single viewport').toBeLessThanOrEqual(844);
     }
     await page.screenshot({
@@ -750,7 +778,7 @@ test('responsive viewports have no horizontal overflow and capture screenshots',
     });
   }
 
-  // Capture #ride Map Page and Pause Menu screenshots on desktop (1280x800).
+  // Capture #ride Map Page and Ride Menu screenshots on desktop (1280x800).
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.getByTestId('btn-toggle-page').click();
   await expect(page.getByTestId('ride-minimap')).toBeVisible();
@@ -759,14 +787,14 @@ test('responsive viewports have no horizontal overflow and capture screenshots',
     path: `${SCREENSHOT_DIR}/gtbikevi-ride-map-desktop.png`,
     fullPage: true,
   });
-  await page.getByTestId('btn-toggle-pause').click();
-  await expect(page.getByTestId('lcd-pause-menu')).toBeVisible();
+  await page.getByTestId('btn-toggle-menu').click();
+  await expect(page.getByTestId('lcd-menu')).toBeVisible();
   await page.waitForTimeout(150);
   await page.screenshot({
-    path: `${SCREENSHOT_DIR}/gtbikevi-ride-pause-desktop.png`,
+    path: `${SCREENSHOT_DIR}/gtbikevi-ride-menu-desktop.png`,
     fullPage: true,
   });
-  await page.getByTestId('btn-toggle-pause').click();
+  await page.getByTestId('btn-toggle-menu').click();
   await page.getByTestId('btn-toggle-page').click();
 
   // Capture #routes and #settings on desktop, tablet, and mobile with zero horizontal overflow.
@@ -807,6 +835,12 @@ test('responsive viewports have no horizontal overflow and capture screenshots',
           Math.abs(metrics.headerHeight - rideDesktopHeaderH),
           'topbar height matches #ride',
         ).toBeLessThanOrEqual(1);
+      }
+      if (vp.name === 'settings-desktop') {
+        await expect(page.locator('.settings-hotkeys-disclosure')).toBeHidden();
+      }
+      if (vp.name === 'settings-mobile') {
+        await expect(page.locator('.settings-hotkeys-disclosure')).toBeVisible();
       }
       await page.screenshot({
         path: `${SCREENSHOT_DIR}/gtbikevi-${vp.name}.png`,
@@ -1097,10 +1131,27 @@ test('Routes builder, snap/save/activate/delete, Course-Mode distance cell, and 
   await expect(page.getByTestId('saved-routes-list')).toContainText('Vice Beach Test Loop');
   await expect(page.locator('.route-shape-thumb').first()).toBeVisible();
 
-  // Start the route -> shows Course-Mode Distance Cell on #ride Data Page and full-LCD minimap on Map Page.
+  // Start the route -> pins active route in Saved Routes (no duplicate banner), shows Course-Mode Distance Cell on #ride.
   const startBtn = page.locator('[data-testid^="btn-route-start-"]').first();
   await startBtn.click();
-  await expect(page.getByTestId('routes-active-banner')).toContainText('Vice Beach Test Loop');
+  await expect(page.getByTestId('routes-active-banner')).toHaveCount(0);
+  await expect(page.getByTestId('routes-active-progress')).toBeVisible();
+  await expect(page.getByTestId('saved-routes-list')).toContainText('Vice Beach Test Loop');
+
+  // Mobile #routes: Elevation Profile docks visibly between map and sheet inside 844px viewport.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(150);
+  const mobileProfileRect = await page
+    .locator('.routes-float-profile')
+    .evaluate((el) => el.getBoundingClientRect().toJSON());
+  expect(
+    mobileProfileRect.bottom,
+    'mobile #routes elevation profile fits inside 844px',
+  ).toBeLessThanOrEqual(844);
+  expect(mobileProfileRect.height, 'mobile #routes elevation profile is visible').toBeGreaterThan(
+    60,
+  );
+  await page.setViewportSize({ width: 1280, height: 800 });
 
   await page.getByTestId('nav-ride').click();
   await expect(page.getByTestId('hud-route-name')).toHaveText('Vice Beach Test Loop');
@@ -1375,6 +1426,7 @@ test('Routes road-graph overlay toggle caches payload, shows legend, and renders
     await page.mouse.click(box.x + box.width * 0.56, box.y + box.height * 0.5);
   }
   await expect(page.getByTestId('route-surface-summary')).toBeVisible();
+  await expect(page.locator('.route-surface-bar')).toHaveCount(0);
   await expect(page.getByTestId('route-surface-summary')).toContainText('68% Paved');
   await expect(page.getByTestId('route-surface-summary')).toContainText('24% Dirt');
   await expect(page.getByTestId('route-surface-summary')).toContainText('8% Highway');

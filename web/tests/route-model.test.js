@@ -341,7 +341,7 @@ test('summarizeSurface sorts descending, omits zeros, and sums to 100% with larg
     mixed.map((item) => ({ key: item.key, label: item.label, pct: item.pct, color: item.color })),
     [
       { key: 'paved', label: 'Paved', pct: 68, color: '#60a5fa' },
-      { key: 'dirt', label: 'Dirt', pct: 24, color: '#d97706' },
+      { key: 'dirt', label: 'Dirt', pct: 24, color: '#a3e635' },
       { key: 'highway', label: 'Highway', pct: 8, color: '#f59e0b' },
     ],
   );

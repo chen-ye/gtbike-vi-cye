@@ -107,27 +107,32 @@ export const SURFACE_CLASSES = Object.freeze([
     classId: 2,
     metersKey: 'dirt_m',
     label: 'Dirt',
-    color: '#d97706',
+    color: '#a3e635',
   }),
   Object.freeze({
     key: 'tunnel',
     classId: 3,
     metersKey: 'tunnel_m',
     label: 'Tunnel',
-    color: '#a78bfa',
+    color: '#c084fc',
   }),
   Object.freeze({
     key: 'rail',
     classId: 5,
     metersKey: 'rail_m',
     label: 'Rail',
-    color: '#71717a',
+    color: '#94a3b8',
   }),
 ]);
 
 /** @param {number} classId @returns {SurfaceClassMeta} */
 export function surfaceClassById(classId) {
   return SURFACE_CLASSES.find((c) => c.classId === classId) ?? SURFACE_CLASSES[0];
+}
+
+/** @param {SurfaceClassKey} key @returns {SurfaceClassMeta} */
+export function surfaceClassByKey(key) {
+  return SURFACE_CLASSES.find((c) => c.key === key) ?? SURFACE_CLASSES[0];
 }
 
 /**

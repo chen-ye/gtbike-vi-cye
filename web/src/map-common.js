@@ -88,6 +88,14 @@ export function canUseWebGL() {
   }
 }
 
+export function prefersReducedMotion() {
+  try {
+    return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Convert a GeoJSON ring array `[[x, y], ...]` to an SVG path string in world coordinates (Y inverted).
  * @param {Array<Array<[number, number]>>} rings
