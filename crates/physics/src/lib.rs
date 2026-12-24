@@ -8,12 +8,12 @@ pub use gpx::{
     RecorderSnapshot, TrackPoint,
 };
 pub use routes::{
-    build_profile_samples, compute_path_stats, decimate_to_waypoints, simplify_rdp, RoadGraph,
-    RoadOverlayByClass, RoadOverlayLines, RouteAnchor, RouteDefinition, RoutePoint, RouteWaypoint,
-    SnapCandidate, SnappedRoute, SurfaceBreakdown, SurfaceSpan, DEFAULT_PROFILE_SAMPLES,
-    FLAG_ELEVATED, FLAG_NO_GPS, FLAG_OFF_MAIN, FLAG_RAIL, FLAG_SERVICE_OR_ALLEY, FLAG_TUNNEL,
-    ROAD_CLASS_DIRT, ROAD_CLASS_HIGHWAY, ROAD_CLASS_PAVED, ROAD_CLASS_RAIL, ROAD_CLASS_TUNNEL,
-    ROAD_CLASS_WATER, ROAD_OVERLAY_CLASS_NAMES,
+    build_profile_samples, compute_path_stats, decimate_to_waypoints, sample_upcoming_elevation,
+    simplify_rdp, EdgeSnapCandidate, RoadGraph, RoadOverlayByClass, RoadOverlayLines, RouteAnchor,
+    RouteDefinition, RoutePoint, RouteWaypoint, SnapCandidate, SnappedRoute, SurfaceBreakdown,
+    SurfaceSpan, DEFAULT_PROFILE_SAMPLES, FLAG_ELEVATED, FLAG_NO_GPS, FLAG_OFF_MAIN, FLAG_RAIL,
+    FLAG_SERVICE_OR_ALLEY, FLAG_TUNNEL, ROAD_CLASS_DIRT, ROAD_CLASS_HIGHWAY, ROAD_CLASS_PAVED,
+    ROAD_CLASS_RAIL, ROAD_CLASS_TUNNEL, ROAD_CLASS_WATER, ROAD_OVERLAY_CLASS_NAMES,
 };
 pub use sterzo::{sterzo_challenge_reply, SterzoCalibration};
 pub use trainer::{solve_cubic, TrainerConfig, VirtualTrainer};
@@ -487,6 +487,94 @@ mod tests {
         let legacy: RouteDefinition = serde_json::from_value(legacy_val).unwrap();
         assert!(legacy.surface.is_empty());
         assert!(legacy.surface_spans.is_empty());
+    }
+
+    #[test]
+    fn sample_upcoming_elevation_handles_ramp_climb_loop_truncation_and_edges() {
+        // Empty, single-point, zero-length, and non-positive window/step return empty Vec.
+        assert!(sample_upcoming_elevation(&[], 0.0, 2000.0, 50.0, false).is_empty());
+        assert!(sample_upcoming_elevation(&[[0.0, 0.0, 10.0]], 0.0, 2000.0, 50.0, false).is_empty());
+        assert!(sample_upcoming_elevation(
+            &[[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]],
+            0.0,
+            2000.0,
+            50.0,
+            false
+        )
+        .is_empty());
+        let flat = [[0.0f32, 0.0, 10.0], [200.0, 0.0, 10.0]];
+        assert!(sample_upcoming_elevation(&flat, 0.0, 0.0, 50.0, false).is_empty());
+        assert!(sample_upcoming_elevation(&flat, 0.0, 200.0, 0.0, false).is_empty());
+        assert!(sample_upcoming_elevation(&flat, 0.0, 200.0, -10.0, false).is_empty());
+
+        // Flat ramp (0 -> 200 m horizontal, Z: 0 -> 20 m; 3D dist = sqrt(200^2 + 20^2) ≈ 200.9975 m).
+        let ramp = [[0.0f32, 0.0, 0.0], [200.0, 0.0, 20.0]];
+        let ramp_samples = sample_upcoming_elevation(&ramp, 0.0, 2000.0, 50.0, false);
+        assert_eq!(ramp_samples.len(), 5); // 0, 50, 100, 150, 200
+        assert!((ramp_samples[0] - 0.0).abs() < 1e-4);
+        assert!((ramp_samples[2] - 9.9504).abs() < 1e-2);
+        assert!((ramp_samples[4] - 19.9007).abs() < 1e-2);
+
+        // Multi-segment climb with flat -> steep -> descent, full 2 km window -> 41 samples.
+        let climb = [
+            [0.0f32, 0.0, 0.0],
+            [1000.0, 0.0, 0.0],
+            [2000.0, 0.0, 100.0],
+            [3000.0, 0.0, 50.0],
+        ];
+        let full_win = sample_upcoming_elevation(&climb, 500.0, 2000.0, 50.0, false);
+        assert_eq!(full_win.len(), 41);
+        assert!((full_win[0] - 0.0).abs() < 1e-3); // at 500 m (flat)
+        assert!((full_win[10] - 0.0).abs() < 1e-3); // at 1000 m (crest start)
+        assert!((full_win[20] - 49.75).abs() < 0.2); // ~1500 m (halfway up climb)
+        assert!((full_win[30] - 99.50).abs() < 0.5); // ~2000 m (near peak)
+        assert!(full_win[40] < full_win[31], "should descend past peak: {:?}", &full_win[30..]);
+
+        // Near-finish truncation: 120 m remaining (> 1 m past last 50 m step) appends final elevation.
+        let line = [[0.0f32, 0.0, 0.0], [500.0, 0.0, 50.0]];
+        let total = compute_path_stats(&[
+            RoutePoint { x: 0.0, y: 0.0, z: 0.0 },
+            RoutePoint { x: 500.0, y: 0.0, z: 50.0 },
+        ])
+        .0 as f64;
+        let near_end = sample_upcoming_elevation(&line, total - 120.0, 2000.0, 50.0, false);
+        assert_eq!(near_end.len(), 4); // done, done+50, done+100, total_dist
+        assert!((near_end[3] - 50.0).abs() < 1e-3);
+
+        // Last step within 1.0 m of total_dist does NOT append a duplicate finish sample.
+        let close_step = sample_upcoming_elevation(&line, total - 100.5, 2000.0, 50.0, false);
+        assert_eq!(close_step.len(), 3); // done, done+50, done+100
+
+        // At or past finish returns empty Vec for non-loop routes.
+        assert!(sample_upcoming_elevation(&line, total, 2000.0, 50.0, false).is_empty());
+        assert!(sample_upcoming_elevation(&line, total + 10.0, 2000.0, 50.0, false).is_empty());
+
+        // Loop wraparound: 300 m route rising from Z=0 to Z=30, starting at 250 m wraps seamlessly.
+        let loop_geom = [[0.0f32, 0.0, 0.0], [300.0, 0.0, 30.0]];
+        let loop_total = compute_path_stats(&[
+            RoutePoint { x: 0.0, y: 0.0, z: 0.0 },
+            RoutePoint { x: 300.0, y: 0.0, z: 30.0 },
+        ])
+        .0 as f64;
+        let wrapped = sample_upcoming_elevation(&loop_geom, loop_total - 50.0, 200.0, 50.0, true);
+        assert_eq!(wrapped.len(), 5); // -50, 0, +50, +100, +150
+        assert!(wrapped[0] > 24.0 && wrapped[0] < 26.0, "got {}", wrapped[0]);
+        assert!((wrapped[1] - 0.0).abs() < 0.2, "wrap seam should hit start Z=0, got {}", wrapped[1]);
+        assert!(wrapped[2] > 4.0 && wrapped[2] < 6.0, "got {}", wrapped[2]);
+        assert!(wrapped[3] > 9.0 && wrapped[3] < 11.0, "got {}", wrapped[3]);
+        assert!(wrapped[4] > 14.0 && wrapped[4] < 16.0, "got {}", wrapped[4]);
+
+        // Multi-lap loop distance wraps modulo total_dist.
+        let lap2 = sample_upcoming_elevation(
+            &loop_geom,
+            loop_total * 2.0 + (loop_total - 50.0),
+            200.0,
+            50.0,
+            true,
+        );
+        for (a, b) in wrapped.iter().zip(lap2.iter()) {
+            assert!((a - b).abs() < 1e-3, "lap wrap mismatch {a} vs {b}");
+        }
     }
 
     #[test]
@@ -1355,5 +1443,279 @@ mod tests {
                 snapped.waypoints
             );
         }
+    }
+
+    #[test]
+    fn mid_edge_single_curved_edge_and_slice_polyline() {
+        // Single 1,000 m curved edge: 0 (0, 0, 0) <-> 1 (1000, 0, 10)
+        // with curved intermediate vertices at x = 350 and x = 500 rising linearly in Z.
+        let nodes = vec![
+            (0.0, 0.0, 0.0, vec![1 << 1]),
+            (1000.0, 0.0, 10.0, vec![0 << 1]),
+        ];
+        let shapes = vec![(
+            0,
+            1,
+            vec![[350.0, 60.0, 3.5], [500.0, 80.0, 5.0]],
+        )];
+        let g = RoadGraph::from_raw_nodes(nodes, shapes)
+            .unwrap()
+            .with_node_classes(vec![ROAD_CLASS_HIGHWAY, ROAD_CLASS_HIGHWAY]);
+
+        // Verify slice_edge_polyline preserves intermediate vertices and supports reverse slicing.
+        let fwd = g.slice_edge_polyline(0, 1, 200.0, 600.0);
+        assert!(fwd.len() >= 4, "expected curved intermediate vertices: {fwd:?}");
+        assert!(
+            fwd.iter().any(|p| (p[0] - 350.0).abs() < 1e-2 && (p[1] - 60.0).abs() < 1e-2),
+            "missing first curve vertex in forward slice: {fwd:?}"
+        );
+        assert!(
+            fwd.iter().any(|p| (p[0] - 500.0).abs() < 1e-2 && (p[1] - 80.0).abs() < 1e-2),
+            "missing second curve vertex in forward slice: {fwd:?}"
+        );
+        let rev = g.slice_edge_polyline(0, 1, 600.0, 200.0);
+        assert_eq!(rev.len(), fwd.len());
+        for (a, b) in fwd.iter().zip(rev.iter().rev()) {
+            assert!((a[0] - b[0]).abs() < 1e-4 && (a[1] - b[1]).abs() < 1e-4 && (a[2] - b[2]).abs() < 1e-4);
+        }
+
+        // Click at exact 200 m and 600 m arc points along the curved edge!
+        let p200 = g.slice_edge_polyline(0, 1, 200.0, 200.0)[0];
+        let p600 = g.slice_edge_polyline(0, 1, 600.0, 600.0)[0];
+
+        // Single-anchor snap returns exact mid-edge proj_pos with interpolated Z.
+        let single = g
+            .snap_route(
+                &[RouteAnchor { x: p200[0], y: p200[1], z: None, name: Some("Single".into()) }],
+                false,
+            )
+            .unwrap();
+        assert!(single.snapped_to_graph);
+        assert!((single.anchors[0].x - p200[0]).abs() < 0.1);
+        assert!((single.anchors[0].y - p200[1]).abs() < 0.1);
+        assert!((single.anchors[0].z.unwrap() - p200[2]).abs() < 0.05);
+        assert_eq!(single.leg_geom_offsets, vec![0]);
+
+        // Two mid-edge clicks at 200 m and 600 m snap within < 0.5 m (NOT jumping to 0 m or 1,000 m),
+        // preserve curved interior vertices, report ~400 m distance + exact highway surface breakdown,
+        // and set exact leg_geom_offsets.
+        let snapped = g
+            .snap_route(
+                &[
+                    RouteAnchor { x: p200[0], y: p200[1], z: None, name: Some("Start".into()) },
+                    RouteAnchor { x: p600[0], y: p600[1], z: None, name: Some("End".into()) },
+                ],
+                false,
+            )
+            .unwrap();
+        assert!(snapped.snapped_to_graph);
+        assert!(snapped.unsnapped_legs.is_empty());
+        let d0 = ((snapped.anchors[0].x - p200[0]).powi(2) + (snapped.anchors[0].y - p200[1]).powi(2)).sqrt();
+        let d1 = ((snapped.anchors[1].x - p600[0]).powi(2) + (snapped.anchors[1].y - p600[1]).powi(2)).sqrt();
+        assert!(d0 < 0.5, "start anchor drifted {d0:.3} m from click: {:?}", snapped.anchors[0]);
+        assert!(d1 < 0.5, "end anchor drifted {d1:.3} m from click: {:?}", snapped.anchors[1]);
+        assert!(
+            (snapped.total_distance_m - 400.0).abs() < 1.0,
+            "expected ~400 m direct mid-edge distance, got {:.2} m",
+            snapped.total_distance_m
+        );
+        assert!(
+            (snapped.surface.highway_m - snapped.total_distance_m as f64).abs() < 0.5,
+            "surface highway_m={:.2} vs total={:.2}",
+            snapped.surface.highway_m,
+            snapped.total_distance_m
+        );
+        assert!(
+            snapped.geometry.iter().any(|p| (p.x - 350.0).abs() < 1e-2 && (p.y - 60.0).abs() < 1e-2),
+            "curved vertex (350,60) lost: {:?}",
+            snapped.geometry
+        );
+        assert!(
+            snapped.geometry.iter().any(|p| (p.x - 500.0).abs() < 1e-2 && (p.y - 80.0).abs() < 1e-2),
+            "curved vertex (500,80) lost: {:?}",
+            snapped.geometry
+        );
+        assert_eq!(snapped.leg_geom_offsets.len(), 2);
+        assert_eq!(snapped.leg_geom_offsets[0], 0);
+        assert_eq!(snapped.leg_geom_offsets[1], snapped.geometry.len() - 1);
+        for (k, &off) in snapped.leg_geom_offsets.iter().enumerate() {
+            let a = &snapped.anchors[k];
+            let p = snapped.geometry[off];
+            assert!((p.x - a.x).abs() < 1e-2 && (p.y - a.y).abs() < 1e-2);
+        }
+
+        // Loop route on the same mid-edge pair returns cleanly along the exact 400 m slice (~800 m).
+        let looped = g
+            .snap_route(
+                &[
+                    RouteAnchor { x: p200[0], y: p200[1], z: None, name: None },
+                    RouteAnchor { x: p600[0], y: p600[1], z: None, name: None },
+                ],
+                true,
+            )
+            .unwrap();
+        assert!(looped.snapped_to_graph);
+        assert!(
+            (looped.total_distance_m - 800.0).abs() < 1.5,
+            "expected ~800 m loop on single edge, got {:.2} m",
+            looped.total_distance_m
+        );
+        let first = looped.geometry.first().unwrap();
+        let last = looped.geometry.last().unwrap();
+        assert!((first.x - last.x).abs() < 1e-2 && (first.y - last.y).abs() < 1e-2);
+    }
+
+    #[test]
+    fn mid_edge_two_adjacent_edges_midpoint_to_midpoint() {
+        // Edge 1: 0 (0, 0, 0) <-> 1 (400, 0, 4)   [paved, 400 m]
+        // Edge 2: 1 (400, 0, 4) <-> 2 (800, 0, 12) [dirt, 400 m]
+        let nodes = vec![
+            (0.0, 0.0, 0.0, vec![1 << 1]),
+            (400.0, 0.0, 4.0, vec![0 << 1, 2 << 1]),
+            (800.0, 0.0, 12.0, vec![1 << 1]),
+        ];
+        let g = RoadGraph::from_raw_nodes(nodes, vec![])
+            .unwrap()
+            .with_node_classes(vec![ROAD_CLASS_PAVED, ROAD_CLASS_PAVED, ROAD_CLASS_DIRT]);
+
+        let snapped = g
+            .snap_route(
+                &[
+                    RouteAnchor { x: 200.0, y: 0.0, z: None, name: Some("Mid1".into()) },
+                    RouteAnchor { x: 600.0, y: 0.0, z: None, name: Some("Mid2".into()) },
+                ],
+                false,
+            )
+            .unwrap();
+        assert!(snapped.snapped_to_graph);
+        assert!((snapped.anchors[0].x - 200.0).abs() < 0.1);
+        assert!((snapped.anchors[0].z.unwrap() - 2.0).abs() < 0.05);
+        assert!((snapped.anchors[1].x - 600.0).abs() < 0.1);
+        assert!((snapped.anchors[1].z.unwrap() - 8.0).abs() < 0.05);
+        assert!(
+            (snapped.total_distance_m - 400.0).abs() < 0.5,
+            "expected ~400 m (200 m + 200 m), got {:.2} m: {:?}",
+            snapped.total_distance_m,
+            snapped.geometry
+        );
+        // Exact partial surface attribution: ~200 m paved + ~200 m dirt.
+        assert!((snapped.surface.paved_m - 200.0).abs() < 0.5, "paved={:.2}", snapped.surface.paved_m);
+        assert!((snapped.surface.dirt_m - 200.0).abs() < 0.5, "dirt={:.2}", snapped.surface.dirt_m);
+        assert_eq!(snapped.surface_spans.len(), 2);
+        assert_eq!(snapped.leg_geom_offsets, vec![0, 2]);
+    }
+
+    #[test]
+    fn mid_edge_oneway_reverse_prefers_legal_turnaround_loop() {
+        // One-way road 0 (0, 0) -> 1 (1000, 0) (1000 m eastbound).
+        // Turnaround loop: 1 (1000, 0) -> 2 (1000, 200) -> 3 (0, 200) -> 0 (0, 0) (1400 m).
+        // Click A at x = 600 m, B at x = 200 m (400 m behind A).
+        // Direct wrong-way slice: 400 * 4.5 = 1800 m.
+        // Legal turnaround loop: (1000 - 600) + 1400 + 200 = 2000 m? Let's make loop shorter (1000 m -> 50 m tall!):
+        //   loop = 50 + 1000 + 50 = 1100 m; total legal = 400 + 1100 + 200 = 1700 m < 1800 m!
+        let nodes = vec![
+            (0.0, 0.0, 0.0, vec![1 << 1]),
+            (1000.0, 0.0, 0.0, vec![2 << 1]),
+            (1000.0, 50.0, 0.0, vec![3 << 1]),
+            (0.0, 50.0, 0.0, vec![0 << 1]),
+        ];
+        let g = RoadGraph::from_raw_nodes(nodes, vec![]).unwrap();
+        let snapped = g
+            .snap_route(
+                &[
+                    RouteAnchor { x: 600.0, y: 0.0, z: None, name: Some("A".into()) },
+                    RouteAnchor { x: 200.0, y: 0.0, z: None, name: Some("B".into()) },
+                ],
+                false,
+            )
+            .unwrap();
+        assert!(snapped.snapped_to_graph);
+        assert!(
+            snapped.geometry.iter().any(|p| p.y > 40.0),
+            "expected legal turnaround loop around y=50 instead of wrong-way slice: {:?}",
+            snapped.geometry
+        );
+        assert!(
+            (snapped.total_distance_m - 1700.0).abs() < 1.0,
+            "expected ~1700 m legal turnaround, got {:.2} m",
+            snapped.total_distance_m
+        );
+    }
+
+    #[test]
+    fn real_leonida_mid_edge_long_road_snap() {
+        let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+            return;
+        };
+        let graph_path = std::path::PathBuf::from(home)
+            .join(".config")
+            .join("gtbikevi")
+            .join("leonida-map");
+        if !graph_path.join("road-graph.json").exists() {
+            eprintln!(
+                "skipping real_leonida_mid_edge_long_road_snap: {} not found",
+                graph_path.display()
+            );
+            return;
+        }
+        let g = RoadGraph::load_from_dir(&graph_path).expect("leonida road graph must load");
+
+        // Find a real main-component non-rail Leonida edge longer than 300 m.
+        let mut found_pair: Option<(usize, usize, f64)> = None;
+        'outer: for u in 0..g.node_count() {
+            if !g.is_main_component_node(u) || g.is_rail_node(u) {
+                continue;
+            }
+            let Some(pu) = g.node_pos(u) else { continue };
+            // Probe via candidates near midpoint of neighbors indirectly by searching snap_edge_candidates
+            // or checking nearby nodes; reuse public slice_edge_polyline after finding a long edge.
+            for off_x in [-200.0f32, 200.0, 0.0] {
+                let cands = g.snap_edge_candidates(pu[0] + off_x, pu[1], 100.0, 4);
+                for c in cands {
+                    let len = c.dist_from_u + c.dist_to_v;
+                    if len > 350.0 {
+                        found_pair = Some((c.u, c.v, len));
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let (u, v, edge_len) = found_pair.expect("expected at least one >350 m Leonida road edge");
+        let mid_a = edge_len * 0.5 - 75.0;
+        let mid_b = edge_len * 0.5 + 75.0;
+        let pa = g.slice_edge_polyline(u, v, mid_a, mid_a)[0];
+        let pb = g.slice_edge_polyline(u, v, mid_b, mid_b)[0];
+
+        let t0 = std::time::Instant::now();
+        let snapped = g
+            .snap_route(
+                &[
+                    RouteAnchor { x: pa[0], y: pa[1], z: None, name: Some("MidA".into()) },
+                    RouteAnchor { x: pb[0], y: pb[1], z: None, name: Some("MidB".into()) },
+                ],
+                false,
+            )
+            .expect("mid-edge Leonida snap must succeed");
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        let err_a = ((snapped.anchors[0].x - pa[0]).powi(2) + (snapped.anchors[0].y - pa[1]).powi(2)).sqrt();
+        let err_b = ((snapped.anchors[1].x - pb[0]).powi(2) + (snapped.anchors[1].y - pb[1]).powi(2)).sqrt();
+        eprintln!(
+            "leonida mid-edge snap on ({u}, {v}, len={edge_len:.1}m) took {ms:.2} ms: err_a={err_a:.2}m, err_b={err_b:.2}m, dist={:.1}m, geom={}",
+            snapped.total_distance_m,
+            snapped.geometry.len()
+        );
+        assert!(snapped.snapped_to_graph);
+        assert!(snapped.unsnapped_legs.is_empty());
+        assert!(err_a < 5.0, "anchor A snapped {err_a:.2} m away from click on {edge_len:.1} m edge");
+        assert!(err_b < 5.0, "anchor B snapped {err_b:.2} m away from click on {edge_len:.1} m edge");
+        assert!(
+            snapped.total_distance_m >= 120.0 && snapped.total_distance_m <= 200.0,
+            "expected ~150 m along edge, got {:.1} m",
+            snapped.total_distance_m
+        );
+        assert_eq!(snapped.leg_geom_offsets.len(), 2);
+        assert_eq!(snapped.leg_geom_offsets[0], 0);
+        assert_eq!(snapped.leg_geom_offsets[1], snapped.geometry.len() - 1);
     }
 }

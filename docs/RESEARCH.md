@@ -178,13 +178,13 @@ All direct game memory reads use SEH-safe `sys::memRead` gated behind exact `1.0
 
 ---
 
-## 4. UDP v5 Wire Protocol (`crates/protocol`)
+## 4. UDP v6 Wire Protocol (`crates/protocol`)
 
 Typed `serde` + `postcard` binary envelopes exchanged over localhost UDP, prefixed with a 6-byte header (`[MAGIC: u32 LE][PROTOCOL_VERSION: u16 LE][postcard payload]`):
 
-- `MAGIC = 0x4754_4236` (`"GTB6"`), `PROTOCOL_VERSION = 5`
+- `MAGIC = 0x4754_4236` (`"GTB6"`), `PROTOCOL_VERSION = 6`
 - Default ports: Bridge → Plugin `127.0.0.1:47610`, Plugin → Bridge `127.0.0.1:47611`
-- Decoder rejects bad magic, non-v5 versions, truncated frames, invalid variants/bools, and trailing bytes.
+- Decoder rejects bad magic, non-v6 versions, truncated frames, invalid variants/bools, and trailing bytes.
 - **Stale-link fail-safes:**
   - If `GTBikeVI.asi` receives no `BridgeToPlugin::Command` for `> 1000 ms`, it releases speed/steering override and displays offline status on the HUD; `BridgeToPlugin::Route` expires after `> 3000 ms`.
   - If `gtbikevi-bridge` receives no `PluginToBridge::Telemetry` for `> 1000 ms`, it sends `0%` grade to any connected FTMS smart trainer (and forces `0%` whenever FTMS is mocked).
@@ -192,7 +192,7 @@ Typed `serde` + `postcard` binary envelopes exchanged over localhost UDP, prefix
 ### 4.1 `BridgeToPlugin` (Bridge → Plugin, port `47610`)
 
 - **`BridgeToPlugin::Command(CommandPacket)` (~30 Hz):** `seq`, `flags` (`cmd_flags`), `target_speed_mps`, `power_w`, `cadence_rpm`, `heart_rate_bpm`, `steer_norm`, `steer_angle_deg`, `brake`, `distance_m`, `elapsed_s`, `action_seq`, `action_code`, `action_arg`, `rider_weight_kg`, `ftp_w`.
-- **`BridgeToPlugin::Route(RouteTarget)` (~5 Hz + immediate on route change):** `active`, `is_final`, `loop_route`, `wp_index`, `wp_total`, `target_x`/`y`/`z`, `distance_done_m`, `distance_remaining_m`, `distance_to_next_m`, `total_distance_m`, `profile_samples: Vec<u8>` (24 normalized elevation points `0..=255` for the Distance cell progress sparkline).
+- **`BridgeToPlugin::Route(RouteTarget)` (~5 Hz + immediate on route change):** `active`, `is_final`, `loop_route`, `wp_index`, `wp_total`, `target_x`/`y`/`z`, `distance_done_m`, `distance_remaining_m`, `distance_to_next_m`, `total_distance_m`, `profile_samples: Vec<u8>` (24 normalized elevation points `0..=255` for the Distance cell progress sparkline), `upcoming_step_m: u16` (step distance in meters between consecutive samples in `upcoming_elev_dm`, `0` when unavailable), `upcoming_elev_dm: Vec<i16>` (upcoming route elevation samples in decimeters, `(z_m * 10.0).round() as i16`, used for the 2 km Band 3 upcoming terrain plot).
 - **`BridgeToPlugin::SpawnAt(SpawnAtTarget)` (on demand):** `bike_idx: u8`, `pos: [f32; 3]` — spawns the selected bicycle and seats the player at the specified Leonida world coordinates (used by `Menu -> Respawn Bike -> At Last Ride Pos`).
 - **`cmd_flags`:** `ACTIVE (1<<0)`, `AUTOPILOT (1<<1)`, `TRAINER_OK (1<<2)`, `STERZO_OK (1<<3)`, `RECORDING (1<<4)`, `MOCK_MODE (1<<5)`, `NATIVE_STEER (1<<6)`, `AUTO_NATIVE_AI (1<<7)`, `IMPERIAL_UNITS (1<<8)`.
 - **`plugin_action`:** `NONE (0)`, `SPAWN_BIKE (1)`, `CYCLE_BIKE (2)`, `TOGGLE_OVERRIDE (3)`, `TOGGLE_AUTOPILOT (4)`, `TOGGLE_HUD (5)`, `SELECT_BIKE (6)`, `SET_HUD_MODE (7)`.

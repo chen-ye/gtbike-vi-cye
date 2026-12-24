@@ -20,7 +20,7 @@ use vicehook::sys;
 use crate::charts::{
     classify_zone, effective_ftp, grade_color_rgba, render_elevation_grade_chart,
     render_power_hr_chart, zone_palette, HistorySample, RideHistory, CHART_H, CHART_PIXELS,
-    CHART_W,
+    CHART_W, UPCOMING_WINDOW_M,
 };
 
 const REF_ASPECT: f32 = 16.0 / 9.0;
@@ -75,7 +75,7 @@ const STEER_MODE_FONT_SIZE: f32 = 0.0082;
 const STEER_MODE_DOT_H: f32 = 0.0046;
 const STEER_MODE_GAP_HU: f32 = 0.0022;
 
-// Course-mode DIST cell typography & padding (shared with unit tests).
+// Route Mode DIST cell typography & padding (shared with unit tests).
 const DIST_CELL_RIGHT_PAD_HU: f32 = 0.009;
 const DIST_WP_FONT_SIZE: f32 = 0.0082;
 const DIST_VAL_FONT_SIZE: f32 = 0.0185;
@@ -420,12 +420,23 @@ impl HudRenderer {
             && self.elev_tex[1] >= 0
     }
 
-    fn upload_charts_if_dirty(&mut self, ftp_w: f32) {
+    fn upload_charts_if_dirty(&mut self, ftp_w: f32, route: Option<&RouteTarget>) {
         if !self.charts_dirty {
             return;
         }
         render_power_hr_chart(&self.history, ftp_w, &mut self.pwr_buf);
-        render_elevation_grade_chart(&self.history, &mut self.elev_buf);
+        if let Some(rt) =
+            route.filter(|r| r.active && r.upcoming_step_m > 0 && r.upcoming_elev_dm.len() >= 2)
+        {
+            self.history.render_elevation_with_upcoming(
+                &mut self.elev_buf,
+                &rt.upcoming_elev_dm,
+                rt.upcoming_step_m,
+                UPCOMING_WINDOW_M,
+            );
+        } else {
+            render_elevation_grade_chart(&self.history, &mut self.elev_buf);
+        }
 
         let w = CHART_W as i32;
         let h = CHART_H as i32;
@@ -732,7 +743,7 @@ impl HudRenderer {
             );
 
             if self.ensure_chart_textures(frame.now) {
-                self.upload_charts_if_dirty(ftp);
+                self.upload_charts_if_dirty(ftp, frame.route);
                 let pwr_id = self.pwr_tex[self.pwr_active];
                 let elev_id = self.elev_tex[self.elev_active];
                 if pwr_id >= 0 {
@@ -2039,7 +2050,7 @@ mod tests {
     }
 
     #[test]
-    fn course_mode_dist_cell_fits_left_column_on_16_9_and_21_9() {
+    fn route_mode_dist_cell_fits_left_column_on_16_9_and_21_9() {
         let routes = [
             RouteTarget {
                 active: true,

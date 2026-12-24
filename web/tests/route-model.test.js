@@ -9,9 +9,13 @@ import {
   deriveRouteView,
   derivedSnapFromSavedRoute,
   deserializeDraft,
+  downsampleTrail,
   draftFromSavedRoute,
   draftSnapKey,
-  effectiveCoursePoints,
+  effectiveRoutePoints,
+  enterEditMode,
+  exitEditMode,
+  initialViewMode,
   insertControlPoint,
   moveControlPoint,
   orientSurfaceSpans,
@@ -344,7 +348,7 @@ test('summarizeSurface sorts descending, omits zeros, and sums to 100% with larg
     [
       { key: 'paved', label: 'Paved', pct: 68, color: '#8da4be' },
       { key: 'dirt', label: 'Dirt', pct: 24, color: '#c48b6c' },
-      { key: 'highway', label: 'Highway', pct: 8, color: '#d9a05b' },
+      { key: 'highway', label: 'Highway', pct: 8, color: '#e0635a' },
     ],
   );
   assert.equal(
@@ -590,7 +594,7 @@ test('deriveRouteView retains prior snapped geometry while snapping is in flight
   assert.deepEqual(pendingRev.geometry[2], snap.data.geometry[0]);
 });
 
-test('effectiveCoursePoints flips Start/Finish order and matches ridden leg distances when reversed', () => {
+test('effectiveRoutePoints flips Start/Finish order and matches ridden leg distances when reversed', () => {
   let draft = appendControlPoint(EMPTY_DRAFT, 0, 0, 'p1');
   draft = appendControlPoint(draft, 300, 0, 'p2');
   draft = appendControlPoint(draft, 1000, 0, 'p3');
@@ -611,7 +615,7 @@ test('effectiveCoursePoints flips Start/Finish order and matches ridden leg dist
   });
 
   const fwdView = deriveRouteView(draft, snap);
-  const fwdPoints = effectiveCoursePoints(fwdView, false);
+  const fwdPoints = effectiveRoutePoints(fwdView, false);
   assert.deepEqual(
     fwdPoints.map((r) => ({
       canonical: r.canonicalIndex,
@@ -628,10 +632,7 @@ test('effectiveCoursePoints flips Start/Finish order and matches ridden leg dist
     ],
   );
 
-  const revPoints = effectiveCoursePoints(
-    deriveRouteView(setDraftReverse(draft, true), snap),
-    true,
-  );
+  const revPoints = effectiveRoutePoints(deriveRouteView(setDraftReverse(draft, true), snap), true);
   assert.deepEqual(
     revPoints.map((r) => ({
       canonical: r.canonicalIndex,
@@ -647,4 +648,33 @@ test('effectiveCoursePoints flips Start/Finish order and matches ridden leg dist
       { canonical: 0, display: 2, start: false, end: true, legM: 300, elevM: 10 },
     ],
   );
+});
+
+test('RouteViewMode transitions default to view for empty drafts and edit when draft exists', () => {
+  assert.equal(initialViewMode(EMPTY_DRAFT), 'view');
+  assert.equal(initialViewMode(appendControlPoint(EMPTY_DRAFT, 10, 20, 'cp-1')), 'edit');
+  assert.equal(initialViewMode({ ...EMPTY_DRAFT, editingRouteId: 'saved-1' }), 'edit');
+  assert.equal(enterEditMode(), 'edit');
+  assert.equal(exitEditMode(), 'view');
+});
+
+test('downsampleTrail uniformly resamples and always preserves start and end points', () => {
+  assert.deepEqual(downsampleTrail([]), []);
+  assert.deepEqual(downsampleTrail([1, 2, 3], 0), []);
+  assert.deepEqual(downsampleTrail([1, 2, 3], 5), [1, 2, 3]);
+  assert.deepEqual(downsampleTrail([10, 20, 30, 40], 1), [10]);
+  assert.deepEqual(downsampleTrail([10, 20, 30, 40], 2), [10, 40]);
+
+  const pts = Array.from({ length: 1200 }, (_, i) => ({ x: i, y: i * 2, z: 0 }));
+  const res = downsampleTrail(pts, 600);
+  assert.equal(res.length, 600);
+  assert.deepEqual(res[0], pts[0]);
+  assert.deepEqual(res[res.length - 1], pts[pts.length - 1]);
+  // Verify roughly uniform spacing across the full trail.
+  for (let i = 1; i < res.length; i += 1) {
+    const gap = res[i].x - res[i - 1].x;
+    assert.ok(gap >= 1 && gap <= 3, `expected uniform gap, got ${gap} at ${i}`);
+  }
+  // Does not mutate input array.
+  assert.equal(pts.length, 1200);
 });

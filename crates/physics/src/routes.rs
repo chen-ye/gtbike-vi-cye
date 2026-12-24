@@ -213,6 +213,49 @@ pub struct SnapCandidate {
     pub bias_m: f32,
 }
 
+/// Full mid-edge polyline projection candidate for true edge splitting and Viterbi DP.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EdgeSnapCandidate {
+    /// Index into `valid_edges`; `None` only for the zero-edge synthetic vertex fallback.
+    pub edge_id: Option<usize>,
+    /// Canonical endpoints of the undirected edge (`u < v` for graph edges; `u == v` for fallback).
+    pub u: usize,
+    pub v: usize,
+    /// Exact 3D projected point on the curved or straight polyline (linearly interpolated Z).
+    pub proj_pos: [f32; 3],
+    /// Polyline 3D arc length (meters) from `u` to `proj_pos`.
+    pub dist_from_u: f64,
+    /// Polyline 3D arc length (meters) from `proj_pos` to `v`.
+    pub dist_to_v: f64,
+    /// 2D distance from click coordinates to `proj_pos` (meters).
+    pub snap_dist_m: f64,
+    /// Bias penalty (e.g. `+15.0 m` for service/alley edges near a street).
+    pub bias_m: f64,
+}
+
+#[inline]
+fn dist_3d_f64(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let dx = (b[0] - a[0]) as f64;
+    let dy = (b[1] - a[1]) as f64;
+    let dz = (b[2] - a[2]) as f64;
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+#[inline]
+fn polyline_len_3d(pts: &[[f32; 3]]) -> f64 {
+    pts.windows(2).map(|w| dist_3d_f64(w[0], w[1])).sum()
+}
+
+#[inline]
+fn lerp_pos_3d(a: [f32; 3], b: [f32; 3], t: f64) -> [f32; 3] {
+    let tf = t as f32;
+    [
+        a[0] + (b[0] - a[0]) * tf,
+        a[1] + (b[1] - a[1]) * tf,
+        a[2] + (b[2] - a[2]) * tf,
+    ]
+}
+
 #[inline]
 fn dist_3d(a: RoutePoint, b: RoutePoint) -> f32 {
     let dx = b.x - a.x;
@@ -343,6 +386,118 @@ pub fn build_profile_samples(geometry: &[RoutePoint], count: usize) -> Vec<u8> {
         .into_iter()
         .map(|z| (((z - min_z) / span) * 255.0).round().clamp(0.0, 255.0) as u8)
         .collect()
+}
+
+/// Sample linearly interpolated elevation (meters) along a 3D polyline starting at
+/// `distance_done_m` and stepping by `step_m` up to `window_m` ahead.
+///
+/// When `loop_route` is `true`, sample distances wrap modulo the total polyline length.
+/// When `loop_route` is `false`, sampling stops cleanly at `total_dist` (appending the exact
+/// final elevation when the last regular step fell more than `1.0 m` short of the finish).
+pub fn sample_upcoming_elevation(
+    geometry: &[[f32; 3]],
+    distance_done_m: f64,
+    window_m: f64,
+    step_m: f64,
+    loop_route: bool,
+) -> Vec<f32> {
+    if geometry.len() < 2
+        || !window_m.is_finite()
+        || !step_m.is_finite()
+        || window_m <= 0.0
+        || step_m <= 0.0
+    {
+        return Vec::new();
+    }
+
+    let mut cum_dist = Vec::with_capacity(geometry.len());
+    cum_dist.push(0.0f64);
+    let mut total_dist = 0.0f64;
+    for pair in geometry.windows(2) {
+        let a = pair[0];
+        let b = pair[1];
+        let dx = (b[0] - a[0]) as f64;
+        let dy = (b[1] - a[1]) as f64;
+        let dz = (b[2] - a[2]) as f64;
+        let step = (dx * dx + dy * dy + dz * dz).sqrt();
+        if step.is_finite() && step > 0.0 {
+            total_dist += step;
+        }
+        cum_dist.push(total_dist);
+    }
+
+    if !total_dist.is_finite() || total_dist <= 1e-3 {
+        return Vec::new();
+    }
+
+    let sample_z_at = |d: f64| -> f32 {
+        if d <= 0.0 {
+            return geometry[0][2];
+        }
+        if d >= total_dist {
+            return geometry[geometry.len() - 1][2];
+        }
+        let hi = cum_dist.partition_point(|&x| x < d);
+        if hi == 0 {
+            return geometry[0][2];
+        }
+        let d0 = cum_dist[hi - 1];
+        let d1 = cum_dist[hi];
+        let z0 = geometry[hi - 1][2];
+        let z1 = geometry[hi][2];
+        let span = d1 - d0;
+        if span <= 1e-9 {
+            return z0;
+        }
+        let t = ((d - d0) / span).clamp(0.0, 1.0) as f32;
+        z0 + (z1 - z0) * t
+    };
+
+    let done = if distance_done_m.is_finite() {
+        distance_done_m
+    } else {
+        0.0
+    };
+
+    if loop_route {
+        let base = done.rem_euclid(total_dist);
+        let max_steps = ((window_m / step_m) + 1e-9).floor() as usize;
+        let mut out = Vec::with_capacity(max_steps + 1);
+        for i in 0..=max_steps {
+            let off = (i as f64) * step_m;
+            if off > window_m + 1e-6 {
+                break;
+            }
+            let d = (base + off).rem_euclid(total_dist);
+            out.push(sample_z_at(d));
+        }
+        return out;
+    }
+
+    let start_d = done.max(0.0);
+    if start_d >= total_dist - 1e-3 {
+        return Vec::new();
+    }
+
+    let max_d = (start_d + window_m).min(total_dist);
+    let max_steps = (((max_d - start_d) / step_m) + 1e-9).floor() as usize;
+    let mut out = Vec::with_capacity(max_steps + 2);
+    let mut last_d = start_d;
+    for i in 0..=max_steps {
+        let d = start_d + (i as f64) * step_m;
+        if d > max_d + 1e-6 {
+            break;
+        }
+        let clamped_d = d.min(total_dist);
+        out.push(sample_z_at(clamped_d));
+        last_d = clamped_d;
+    }
+
+    if (max_d - total_dist).abs() <= 1e-3 && total_dist - last_d > 1.0 {
+        out.push(sample_z_at(total_dist));
+    }
+
+    out
 }
 
 /// Decimate a dense road-snapped polyline into navigable waypoints spaced between
@@ -1376,6 +1531,342 @@ impl RoadGraph {
         list.into_iter().map(|s| s.cand).collect()
     }
 
+    /// Build the ordered 3D polyline points `[u, via..., v]` for undirected edge `(u, v)`.
+    fn edge_polyline_points(&self, u: usize, v: usize) -> Vec<[f32; 3]> {
+        let Some(nu) = self.nodes.get(u) else {
+            return Vec::new();
+        };
+        let Some(nv) = self.nodes.get(v) else {
+            return Vec::new();
+        };
+        let mut pts = Vec::new();
+        pts.push([nu.x, nu.y, nu.z]);
+        if u == v {
+            return pts;
+        }
+        let u32_u = u as u32;
+        let u32_v = v as u32;
+        if let Some(via) = self.shapes.get(&edge_key(u32_u, u32_v)) {
+            pts.extend_from_slice(via);
+        } else if let Some(via) = self.shapes.get(&edge_key(u32_v, u32_u)) {
+            pts.extend(via.iter().rev().copied());
+        }
+        pts.push([nv.x, nv.y, nv.z]);
+        pts
+    }
+
+    /// Extract the exact oriented 3D sub-polyline along undirected edge `(u, v)` between arc
+    /// lengths `start_arc_m` and `end_arc_m` (both measured from `u` along the `u -> v` polyline).
+    ///
+    /// Supports both forward (`start_arc_m <= end_arc_m`) and backward (`start_arc_m > end_arc_m`)
+    /// slicing, preserves all curved intermediate vertices strictly between the endpoints, and
+    /// linearly interpolates 3D coordinates (including Z) at the start and end cuts.
+    pub fn slice_edge_polyline(
+        &self,
+        u: usize,
+        v: usize,
+        start_arc_m: f64,
+        end_arc_m: f64,
+    ) -> Vec<[f32; 3]> {
+        let pts = self.edge_polyline_points(u, v);
+        if pts.len() <= 1 {
+            return pts;
+        }
+
+        let mut cum = Vec::with_capacity(pts.len());
+        cum.push(0.0f64);
+        let mut total = 0.0f64;
+        for w in pts.windows(2) {
+            total += dist_3d_f64(w[0], w[1]);
+            cum.push(total);
+        }
+        if !total.is_finite() || total <= 1e-9 {
+            return vec![pts[0]];
+        }
+
+        let interp_at = |arc: f64| -> [f32; 3] {
+            if arc <= 0.0 {
+                return pts[0];
+            }
+            if arc >= total {
+                return *pts.last().unwrap();
+            }
+            let hi = cum.partition_point(|&c| c < arc);
+            if hi == 0 {
+                return pts[0];
+            }
+            let idx = (hi - 1).min(pts.len() - 2);
+            let d0 = cum[idx];
+            let d1 = cum[idx + 1];
+            let span = d1 - d0;
+            if span <= 1e-12 {
+                return pts[idx];
+            }
+            let t = ((arc - d0) / span).clamp(0.0, 1.0);
+            lerp_pos_3d(pts[idx], pts[idx + 1], t)
+        };
+
+        let s = if start_arc_m.is_finite() {
+            start_arc_m.clamp(0.0, total)
+        } else {
+            0.0
+        };
+        let e = if end_arc_m.is_finite() {
+            end_arc_m.clamp(0.0, total)
+        } else {
+            0.0
+        };
+        let rev = s > e;
+        let lo = s.min(e);
+        let hi = s.max(e);
+
+        let mut out = Vec::with_capacity(pts.len());
+        out.push(interp_at(lo));
+        if hi - lo > 1e-6 {
+            for i in 1..(pts.len() - 1) {
+                if cum[i] > lo + 1e-6 && cum[i] < hi - 1e-6 {
+                    out.push(pts[i]);
+                }
+            }
+            let end_pt = interp_at(hi);
+            if let Some(&last) = out.last() {
+                if dist_3d_f64(last, end_pt) > 1e-4 {
+                    out.push(end_pt);
+                }
+            }
+        }
+        if rev {
+            out.reverse();
+        }
+        out
+    }
+
+    /// Return up to `max_k` diverse mid-edge polyline projection candidates (main component,
+    /// non-rail) within `min(best_d_edge + 40 m, max_dist_m)`.
+    ///
+    /// Each projected point on undirected edge `(u, v)` is emitted as ONE candidate carrying
+    /// exact interpolated 3D position and arc lengths `(dist_from_u, dist_to_v)`. Service/alley
+    /// edges receive a `+15 m` bias when a non-alley edge lies within `best_d_edge + 12 m`,
+    /// intersection clicks sharing the exact same 3D `proj_pos` are deduplicated, and opposite
+    /// parallel one-way carriageways within the cutoff window survive truncation.
+    pub fn snap_edge_candidates(
+        &self,
+        x: f32,
+        y: f32,
+        max_dist_m: f32,
+        max_k: usize,
+    ) -> Vec<EdgeSnapCandidate> {
+        if self.valid_edges.is_empty()
+            || max_dist_m <= 0.0
+            || max_k == 0
+            || !x.is_finite()
+            || !y.is_finite()
+        {
+            return Vec::new();
+        }
+
+        let (cx, cy) = grid_cell(x, y);
+        let max_rings = (max_dist_m / CELL_SIZE_M).ceil() as i32;
+        let max_dist_f64 = max_dist_m as f64;
+
+        let mut seen_edges: HashSet<u32> = HashSet::new();
+        let mut projected: Vec<(u32, EdgeProjection)> = Vec::new();
+        let mut best_d_edge = f64::INFINITY;
+
+        for ring in 0..=max_rings {
+            if best_d_edge.is_finite() && ring >= 2 {
+                let min_possible = (ring - 1) as f64 * CELL_SIZE_M as f64;
+                let window_limit = (best_d_edge + SNAP_CANDIDATE_WINDOW_M as f64).min(max_dist_f64);
+                if min_possible > window_limit {
+                    break;
+                }
+            }
+
+            for dy in -ring..=ring {
+                for dx in -ring..=ring {
+                    if dx.abs().max(dy.abs()) != ring {
+                        continue;
+                    }
+                    if let Some(bucket) = self.edge_grid.get(&(cx + dx, cy + dy)) {
+                        for &edge_idx in bucket {
+                            if !seen_edges.insert(edge_idx) {
+                                continue;
+                            }
+                            let edge = self.valid_edges[edge_idx as usize];
+                            let proj = self.edge_project_point(edge, x, y);
+                            if proj.d_2d <= max_dist_f64 {
+                                if proj.d_2d < best_d_edge {
+                                    best_d_edge = proj.d_2d;
+                                }
+                                projected.push((edge_idx, proj));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if projected.is_empty() || !best_d_edge.is_finite() {
+            return Vec::new();
+        }
+
+        let cutoff = (best_d_edge + SNAP_CANDIDATE_WINDOW_M as f64).min(max_dist_f64);
+        let has_nearby_non_alley = projected.iter().any(|&(edge_idx, proj)| {
+            !self.valid_edges[edge_idx as usize].is_service_or_alley
+                && proj.d_2d <= best_d_edge + SERVICE_ALLEY_NEARBY_NON_ALLEY_M as f64
+        });
+
+        #[derive(Clone, Copy)]
+        struct ScoredEdgeCandidate {
+            cand: EdgeSnapCandidate,
+            oneway_dir_vec: Option<(f32, f32)>,
+        }
+
+        let mut list: Vec<ScoredEdgeCandidate> = Vec::new();
+        for (edge_idx, proj) in projected {
+            if proj.d_2d > cutoff {
+                continue;
+            }
+            let edge = self.valid_edges[edge_idx as usize];
+            let bias_m = if edge.is_service_or_alley && has_nearby_non_alley {
+                SERVICE_ALLEY_BIAS_M as f64
+            } else {
+                0.0
+            };
+            let oneway_dir_vec = if edge.oneway_dir > 0 {
+                let nu = self.nodes[edge.u as usize];
+                let nv = self.nodes[edge.v as usize];
+                unit_dir_2d(nu.x, nu.y, nv.x, nv.y)
+            } else if edge.oneway_dir < 0 {
+                let nu = self.nodes[edge.u as usize];
+                let nv = self.nodes[edge.v as usize];
+                unit_dir_2d(nv.x, nv.y, nu.x, nu.y)
+            } else {
+                None
+            };
+            list.push(ScoredEdgeCandidate {
+                cand: EdgeSnapCandidate {
+                    edge_id: Some(edge_idx as usize),
+                    u: edge.u as usize,
+                    v: edge.v as usize,
+                    proj_pos: proj.proj_pos,
+                    dist_from_u: proj.dist_from_u,
+                    dist_to_v: proj.dist_to_v,
+                    snap_dist_m: proj.d_2d,
+                    bias_m,
+                },
+                oneway_dir_vec,
+            });
+        }
+
+        list.sort_by(|a, b| {
+            let sa = a.cand.snap_dist_m + a.cand.bias_m;
+            let sb = b.cand.snap_dist_m + b.cand.bias_m;
+            sa.total_cmp(&sb)
+                .then_with(|| a.cand.snap_dist_m.total_cmp(&b.cand.snap_dist_m))
+                .then_with(|| a.cand.edge_id.cmp(&b.cand.edge_id))
+        });
+
+        // Deduplicate candidates that land on the exact same 3D vertex (e.g. multiple streets
+        // meeting at an intersection), since leaving that vertex costs 0 m in any direction.
+        let mut deduped: Vec<ScoredEdgeCandidate> = Vec::with_capacity(list.len());
+        for item in list {
+            let same_pos = deduped
+                .iter()
+                .any(|ex| dist_3d_f64(ex.cand.proj_pos, item.cand.proj_pos) < 0.05);
+            if !same_pos {
+                deduped.push(item);
+            }
+        }
+
+        // Ensure an opposite-carriageway parallel one-way twin within 40 m survives truncation.
+        if deduped.len() > max_k && max_k >= 2 {
+            if let Some((d0x, d0y)) = deduped[0].oneway_dir_vec {
+                let has_opposite_in_top = deduped[..max_k].iter().any(|c| {
+                    c.oneway_dir_vec
+                        .is_some_and(|(dx, dy)| dx * d0x + dy * d0y < UTURN_DOT_THRESHOLD)
+                });
+                if !has_opposite_in_top {
+                    if let Some(opp_pos) = deduped[max_k..].iter().position(|c| {
+                        c.cand.snap_dist_m <= cutoff
+                            && c.oneway_dir_vec
+                                .is_some_and(|(dx, dy)| dx * d0x + dy * d0y < UTURN_DOT_THRESHOLD)
+                    }) {
+                        deduped.swap(max_k - 1, max_k + opp_pos);
+                    }
+                }
+            }
+        }
+
+        deduped.truncate(max_k);
+        deduped.into_iter().map(|s| s.cand).collect()
+    }
+
+    fn edge_project_point(&self, edge: UndirectedEdge, px: f32, py: f32) -> EdgeProjection {
+        let nu = self.nodes[edge.u as usize];
+        let nv = self.nodes[edge.v as usize];
+        let pu = [nu.x, nu.y, nu.z];
+        let pv = [nv.x, nv.y, nv.z];
+
+        let via_opt = self
+            .shapes
+            .get(&edge_key(edge.u, edge.v))
+            .map(|s| (s, false))
+            .or_else(|| self.shapes.get(&edge_key(edge.v, edge.u)).map(|s| (s, true)));
+
+        let Some((via, rev)) = via_opt else {
+            let (d, seg_t) = point_to_segment_dist_t_2d(px, py, nu.x, nu.y, nv.x, nv.y);
+            let seg_len = dist_3d_f64(pu, pv);
+            let tf = seg_t as f64;
+            let dist_from_u = tf * seg_len;
+            return EdgeProjection {
+                d_2d: d as f64,
+                proj_pos: lerp_pos_3d(pu, pv, tf),
+                dist_from_u,
+                dist_to_v: (seg_len - dist_from_u).max(0.0),
+            };
+        };
+
+        let mut best_d = f64::INFINITY;
+        let mut best_pos = pu;
+        let mut best_cum = 0.0f64;
+        let mut cum = 0.0f64;
+        let mut prev = pu;
+
+        let mut visit = |a: [f32; 3], b: [f32; 3]| {
+            let seg_len = dist_3d_f64(a, b);
+            let (d, seg_t) = point_to_segment_dist_t_2d(px, py, a[0], a[1], b[0], b[1]);
+            let d64 = d as f64;
+            if d64 < best_d {
+                let tf = seg_t as f64;
+                best_d = d64;
+                best_pos = lerp_pos_3d(a, b, tf);
+                best_cum = cum + tf * seg_len;
+            }
+            cum += seg_len;
+        };
+
+        if rev {
+            for &vp in via.iter().rev() {
+                visit(prev, vp);
+                prev = vp;
+            }
+        } else {
+            for &vp in via {
+                visit(prev, vp);
+                prev = vp;
+            }
+        }
+        visit(prev, pv);
+
+        EdgeProjection {
+            d_2d: best_d,
+            proj_pos: best_pos,
+            dist_from_u: best_cum.clamp(0.0, cum),
+            dist_to_v: (cum - best_cum).max(0.0),
+        }
+    }
+
     fn edge_point_to_polyline_dist(&self, edge: UndirectedEdge, px: f32, py: f32) -> (f32, f32) {
         let nu = self.nodes[edge.u as usize];
         let nv = self.nodes[edge.v as usize];
@@ -1465,9 +1956,9 @@ impl RoadGraph {
         step_cost
     }
 
-    /// Snap anchors onto the road graph using multi-candidate edge-projected Viterbi DP,
-    /// run final path assembly with scoped backtrack/U-turn penalties, expand curved edge
-    /// shapes, and compute waypoints + elevation profile + honest unsnapped status.
+    /// Snap anchors onto the road graph using true mid-edge polyline splitting with multi-candidate
+    /// Viterbi DP, exact sub-edge cost comparison (direct slice vs routing around endpoints),
+    /// curved shape expansion, scoped backtrack/U-turn penalties, and exact surface breakdowns.
     pub fn snap_route(
         &self,
         anchors: &[RouteAnchor],
@@ -1483,39 +1974,44 @@ impl RoadGraph {
             VITERBI_K_LONG
         };
 
-        let cand_sets: Vec<Vec<SnapCandidate>> = anchors
+        let cand_sets: Vec<Vec<EdgeSnapCandidate>> = anchors
             .iter()
             .map(|a| {
                 if self.edges.is_empty() {
                     self.nearest_vertex_within(a.x, a.y, SNAP_MAX_DIST_M)
                         .map(|node| {
                             let n = self.nodes[node];
-                            vec![SnapCandidate {
-                                node,
-                                snap_dist_m: dist_2d_coords(a.x, a.y, n.x, n.y),
+                            vec![EdgeSnapCandidate {
+                                edge_id: None,
+                                u: node,
+                                v: node,
+                                proj_pos: [n.x, n.y, n.z],
+                                dist_from_u: 0.0,
+                                dist_to_v: 0.0,
+                                snap_dist_m: dist_2d_coords(a.x, a.y, n.x, n.y) as f64,
                                 bias_m: 0.0,
                             }]
                         })
                         .unwrap_or_default()
                 } else {
-                    self.snap_candidates(a.x, a.y, SNAP_MAX_DIST_M, k_limit)
+                    self.snap_edge_candidates(a.x, a.y, SNAP_MAX_DIST_M, k_limit)
                 }
             })
             .collect();
 
         let mut scratch = AStarScratch::new(self.nodes.len());
-        let chosen_nodes = self.select_viterbi_chain(anchors, &cand_sets, loop_route, &mut scratch);
+        let chosen_cands =
+            self.select_viterbi_edge_chain(anchors, &cand_sets, loop_route, &mut scratch);
 
         let snapped_anchors: Vec<RouteAnchor> = anchors
             .iter()
-            .zip(chosen_nodes.iter())
-            .map(|(a, &node_opt)| {
-                if let Some(idx) = node_opt {
-                    let n = self.nodes[idx];
+            .zip(chosen_cands.iter())
+            .map(|(a, cand_opt)| {
+                if let Some(c) = cand_opt {
                     RouteAnchor {
-                        x: n.x,
-                        y: n.y,
-                        z: Some(n.z),
+                        x: c.proj_pos[0],
+                        y: c.proj_pos[1],
+                        z: Some(c.proj_pos[2]),
                         name: a.name.clone(),
                     }
                 } else {
@@ -1552,41 +2048,61 @@ impl RoadGraph {
             for (leg_idx, (i, j)) in legs.into_iter().enumerate() {
                 let is_closing = loop_route && j == 0;
                 let mut routed = false;
-                if let (Some(u), Some(v)) = (chosen_nodes[i], chosen_nodes[j]) {
-                    if u == v {
-                        let n = self.nodes[u];
+                if let (Some(cand_a), Some(cand_b)) = (chosen_cands[i], chosen_cands[j]) {
+                    let prev_opt = (!prev_leg_edges.is_empty()).then_some(&prev_leg_edges);
+                    let earlier_opt = if is_closing && !earlier_leg_edges.is_empty() {
+                        Some(&earlier_leg_edges)
+                    } else {
+                        None
+                    };
+
+                    if let Some(leg_route) = self.route_edge_pair(
+                        &mut scratch,
+                        &cand_a,
+                        &cand_b,
+                        prev_opt,
+                        earlier_opt,
+                        prev_arrival_dir,
+                    ) {
                         if i == 0 && geometry.is_empty() {
                             leg_geom_offsets[0] = 0;
                         }
-                        push_dedup(&mut geometry, RoutePoint { x: n.x, y: n.y, z: n.z });
-                        if j != 0 {
-                            leg_geom_offsets[j] = geometry.len().saturating_sub(1);
-                        }
-                        routed = true;
-                    } else {
-                        let prev_opt = (!prev_leg_edges.is_empty()).then_some(&prev_leg_edges);
-                        let earlier_opt = if is_closing && !earlier_leg_edges.is_empty() {
-                            Some(&earlier_leg_edges)
-                        } else {
-                            None
-                        };
-                        if let Some(path) = self.astar_reconstruct(
-                            &mut scratch,
-                            u,
-                            v,
-                            prev_opt,
-                            earlier_opt,
-                            prev_arrival_dir,
-                        ) {
-                            let mut current_leg_edges: HashSet<u64> = HashSet::new();
-                            if path.len() >= 2 {
-                                for pair in path.windows(2) {
-                                    let eu = pair[0] as u32;
-                                    let ev = pair[1] as u32;
-                                    current_leg_edges.insert(undirected_edge_key(eu, ev));
-                                    let seg_len =
-                                        edge_length_m(&self.nodes, &self.shapes, eu, ev) as f64;
-                                    let class = self.edge_class(eu, ev);
+                        let mut current_leg_edges: HashSet<u64> = HashSet::new();
+                        let mut new_arrival_dir = prev_arrival_dir;
+
+                        match leg_route {
+                            LegRoute::Direct {
+                                edge_u,
+                                edge_v,
+                                start_arc_m,
+                                end_arc_m,
+                            } => {
+                                let slice = if edge_u == edge_v {
+                                    vec![cand_a.proj_pos]
+                                } else {
+                                    self.slice_edge_polyline(
+                                        edge_u as usize,
+                                        edge_v as usize,
+                                        start_arc_m,
+                                        end_arc_m,
+                                    )
+                                };
+                                for &pt in &slice {
+                                    push_dedup(
+                                        &mut geometry,
+                                        RoutePoint {
+                                            x: pt[0],
+                                            y: pt[1],
+                                            z: pt[2],
+                                        },
+                                    );
+                                }
+                                if (end_arc_m - start_arc_m).abs() > ENDPOINT_EPS_M
+                                    && edge_u != edge_v
+                                {
+                                    current_leg_edges.insert(undirected_edge_key(edge_u, edge_v));
+                                    let seg_len = polyline_len_3d(&slice);
+                                    let class = self.edge_class(edge_u, edge_v);
                                     push_surface_span(
                                         &mut surface,
                                         &mut surface_spans,
@@ -1594,23 +2110,196 @@ impl RoadGraph {
                                         class,
                                         seg_len,
                                     );
+                                    let (_, arr_dir) = slice_endpoints_dir(&slice);
+                                    if arr_dir.is_some() {
+                                        new_arrival_dir = arr_dir;
+                                    }
                                 }
-                                let prev = path[path.len() - 2] as u32;
-                                let last = path[path.len() - 1] as u32;
-                                prev_arrival_dir = self.edge_arrival_dir(prev, last);
                             }
-                            earlier_leg_edges.extend(prev_leg_edges.drain());
-                            prev_leg_edges = current_leg_edges;
+                            LegRoute::ViaGraph {
+                                mut exit,
+                                mid_path,
+                                mut enter,
+                            } => {
+                                let mut mid_start = 0usize;
+                                let mut mid_end = mid_path.len();
 
-                            if i == 0 && geometry.is_empty() {
-                                leg_geom_offsets[0] = 0;
+                                // Trim redundant immediate bounce-back onto e_a or e_b when
+                                // exit_node / enter_node are adjacent along the source/target edge.
+                                if exit.dist_m > ENDPOINT_EPS_M && cand_a.edge_id.is_some() {
+                                    let other_a = if exit.node == cand_a.u {
+                                        cand_a.v
+                                    } else {
+                                        cand_a.u
+                                    };
+                                    if mid_end - mid_start >= 2 && mid_path[mid_start + 1] == other_a
+                                    {
+                                        exit = EndpointOption {
+                                            node: other_a,
+                                            arc_m: if other_a == cand_a.u {
+                                                0.0
+                                            } else {
+                                                cand_a.dist_from_u + cand_a.dist_to_v
+                                            },
+                                            dist_m: if other_a == cand_a.u {
+                                                cand_a.dist_from_u
+                                            } else {
+                                                cand_a.dist_to_v
+                                            },
+                                        };
+                                        mid_start += 1;
+                                    }
+                                }
+                                if enter.dist_m > ENDPOINT_EPS_M && cand_b.edge_id.is_some() {
+                                    let other_b = if enter.node == cand_b.u {
+                                        cand_b.v
+                                    } else {
+                                        cand_b.u
+                                    };
+                                    if mid_end - mid_start >= 2 && mid_path[mid_end - 2] == other_b
+                                    {
+                                        enter = EndpointOption {
+                                            node: other_b,
+                                            arc_m: if other_b == cand_b.u {
+                                                0.0
+                                            } else {
+                                                cand_b.dist_from_u + cand_b.dist_to_v
+                                            },
+                                            dist_m: if other_b == cand_b.u {
+                                                cand_b.dist_from_u
+                                            } else {
+                                                cand_b.dist_to_v
+                                            },
+                                        };
+                                        mid_end -= 1;
+                                    }
+                                }
+
+                                // 1. Exit sub-slice: A.proj_pos -> exit.node
+                                if exit.dist_m > ENDPOINT_EPS_M && cand_a.edge_id.is_some() {
+                                    let exit_slice = self.slice_edge_polyline(
+                                        cand_a.u,
+                                        cand_a.v,
+                                        cand_a.dist_from_u,
+                                        exit.arc_m,
+                                    );
+                                    for &pt in &exit_slice {
+                                        push_dedup(
+                                            &mut geometry,
+                                            RoutePoint {
+                                                x: pt[0],
+                                                y: pt[1],
+                                                z: pt[2],
+                                            },
+                                        );
+                                    }
+                                    let au = cand_a.u as u32;
+                                    let av = cand_a.v as u32;
+                                    current_leg_edges.insert(undirected_edge_key(au, av));
+                                    let seg_len = polyline_len_3d(&exit_slice);
+                                    let class = self.edge_class(au, av);
+                                    push_surface_span(
+                                        &mut surface,
+                                        &mut surface_spans,
+                                        &mut surface_cursor_m,
+                                        class,
+                                        seg_len,
+                                    );
+                                    let (_, arr_dir) = slice_endpoints_dir(&exit_slice);
+                                    if arr_dir.is_some() {
+                                        new_arrival_dir = arr_dir;
+                                    }
+                                } else {
+                                    push_dedup(
+                                        &mut geometry,
+                                        RoutePoint {
+                                            x: cand_a.proj_pos[0],
+                                            y: cand_a.proj_pos[1],
+                                            z: cand_a.proj_pos[2],
+                                        },
+                                    );
+                                }
+
+                                // 2. Intermediate A* edges
+                                let trimmed_mid = &mid_path[mid_start..mid_end];
+                                if trimmed_mid.len() >= 2 {
+                                    for pair in trimmed_mid.windows(2) {
+                                        let eu = pair[0] as u32;
+                                        let ev = pair[1] as u32;
+                                        current_leg_edges.insert(undirected_edge_key(eu, ev));
+                                        let seg_len =
+                                            edge_length_m(&self.nodes, &self.shapes, eu, ev) as f64;
+                                        let class = self.edge_class(eu, ev);
+                                        push_surface_span(
+                                            &mut surface,
+                                            &mut surface_spans,
+                                            &mut surface_cursor_m,
+                                            class,
+                                            seg_len,
+                                        );
+                                    }
+                                    let prev = trimmed_mid[trimmed_mid.len() - 2] as u32;
+                                    let last = trimmed_mid[trimmed_mid.len() - 1] as u32;
+                                    if let Some(arr) = self.edge_arrival_dir(prev, last) {
+                                        new_arrival_dir = Some(arr);
+                                    }
+                                    self.expand_path(trimmed_mid, &mut geometry);
+                                }
+
+                                // 3. Entry sub-slice: enter.node -> B.proj_pos
+                                if enter.dist_m > ENDPOINT_EPS_M && cand_b.edge_id.is_some() {
+                                    let enter_slice = self.slice_edge_polyline(
+                                        cand_b.u,
+                                        cand_b.v,
+                                        enter.arc_m,
+                                        cand_b.dist_from_u,
+                                    );
+                                    for &pt in &enter_slice {
+                                        push_dedup(
+                                            &mut geometry,
+                                            RoutePoint {
+                                                x: pt[0],
+                                                y: pt[1],
+                                                z: pt[2],
+                                            },
+                                        );
+                                    }
+                                    let bu = cand_b.u as u32;
+                                    let bv = cand_b.v as u32;
+                                    current_leg_edges.insert(undirected_edge_key(bu, bv));
+                                    let seg_len = polyline_len_3d(&enter_slice);
+                                    let class = self.edge_class(bu, bv);
+                                    push_surface_span(
+                                        &mut surface,
+                                        &mut surface_spans,
+                                        &mut surface_cursor_m,
+                                        class,
+                                        seg_len,
+                                    );
+                                    let (_, arr_dir) = slice_endpoints_dir(&enter_slice);
+                                    if arr_dir.is_some() {
+                                        new_arrival_dir = arr_dir;
+                                    }
+                                } else {
+                                    push_dedup(
+                                        &mut geometry,
+                                        RoutePoint {
+                                            x: cand_b.proj_pos[0],
+                                            y: cand_b.proj_pos[1],
+                                            z: cand_b.proj_pos[2],
+                                        },
+                                    );
+                                }
                             }
-                            self.expand_path(&path, &mut geometry);
-                            if j != 0 {
-                                leg_geom_offsets[j] = geometry.len().saturating_sub(1);
-                            }
-                            routed = true;
                         }
+
+                        earlier_leg_edges.extend(prev_leg_edges.drain());
+                        prev_leg_edges = current_leg_edges;
+                        prev_arrival_dir = new_arrival_dir;
+                        if j != 0 {
+                            leg_geom_offsets[j] = geometry.len().saturating_sub(1);
+                        }
+                        routed = true;
                     }
                 }
                 if !routed {
@@ -1662,7 +2351,7 @@ impl RoadGraph {
         }
 
         let snapped_to_graph =
-            unsnapped_legs.is_empty() && chosen_nodes.iter().all(|n| n.is_some());
+            unsnapped_legs.is_empty() && chosen_cands.iter().all(|c| c.is_some());
         let waypoints = decimate_to_waypoints_with_anchors(
             &geometry,
             &leg_geom_offsets,
@@ -1688,72 +2377,409 @@ impl RoadGraph {
         })
     }
 
-    fn select_viterbi_chain(
+    fn directed_edge_cost_per_m(
+        &self,
+        from: u32,
+        to: u32,
+        edge_len_m: f64,
+        prev_leg_edges: Option<&HashSet<u64>>,
+        earlier_leg_edges: Option<&HashSet<u64>>,
+    ) -> f32 {
+        let e_start = self.edge_offsets[from as usize] as usize;
+        let e_end = self.edge_offsets[from as usize + 1] as usize;
+        let mut base_cost = f32::INFINITY;
+        for &e in &self.edges[e_start..e_end] {
+            if e.to == to {
+                base_cost = e.cost;
+                break;
+            }
+        }
+        if !base_cost.is_finite() {
+            return f32::INFINITY;
+        }
+        let mut mult = if edge_len_m > 1e-6 {
+            base_cost / (edge_len_m as f32)
+        } else {
+            1.0
+        };
+        if self.is_rail_node(from as usize) || self.is_rail_node(to as usize) {
+            mult *= RAIL_EDGE_PENALTY;
+        }
+        if self.is_penalized_service_alley(from, to) {
+            mult *= SERVICE_ALLEY_PENALTY;
+        }
+        let ukey = undirected_edge_key(from, to);
+        if prev_leg_edges.is_some_and(|s| s.contains(&ukey)) {
+            mult *= BACKTRACK_EDGE_PENALTY;
+        } else if earlier_leg_edges.is_some_and(|s| s.contains(&ukey)) {
+            mult *= EARLIER_LEG_BACKTRACK_PENALTY;
+        }
+        mult
+    }
+
+    fn direct_edge_cost(
+        &self,
+        a: &EdgeSnapCandidate,
+        b: &EdgeSnapCandidate,
+        prev_leg_edges: Option<&HashSet<u64>>,
+        earlier_leg_edges: Option<&HashSet<u64>>,
+        prev_arrival_dir: Option<(f32, f32)>,
+    ) -> Option<f32> {
+        if a.edge_id != b.edge_id {
+            return None;
+        }
+        if a.edge_id.is_none() {
+            return (a.u == b.u).then_some(0.0);
+        }
+        let delta = b.dist_from_u - a.dist_from_u;
+        let len = delta.abs();
+        if len <= ENDPOINT_EPS_M {
+            return Some(0.0);
+        }
+        let edge_len = a.dist_from_u + a.dist_to_v;
+        let (from, to) = if delta > 0.0 {
+            (a.u as u32, a.v as u32)
+        } else {
+            (a.v as u32, a.u as u32)
+        };
+        let mult = self.directed_edge_cost_per_m(from, to, edge_len, prev_leg_edges, earlier_leg_edges);
+        if !mult.is_finite() {
+            return None;
+        }
+        let mut cost = (len as f32) * mult;
+        if let Some((dx, dy)) = prev_arrival_dir {
+            let slice = self.slice_edge_polyline(a.u, a.v, a.dist_from_u, b.dist_from_u);
+            if let (Some((ox, oy)), _) = slice_endpoints_dir(&slice) {
+                if dx * ox + dy * oy < UTURN_DOT_THRESHOLD {
+                    cost += UTURN_PENALTY_M;
+                }
+            }
+        }
+        Some(cost)
+    }
+
+    fn route_edge_pair(
+        &self,
+        scratch: &mut AStarScratch,
+        a: &EdgeSnapCandidate,
+        b: &EdgeSnapCandidate,
+        prev_leg_edges: Option<&HashSet<u64>>,
+        earlier_leg_edges: Option<&HashSet<u64>>,
+        prev_arrival_dir: Option<(f32, f32)>,
+    ) -> Option<LegRoute> {
+        if a.edge_id.is_none() && b.edge_id.is_none() {
+            return (a.u == b.u).then_some(LegRoute::Direct {
+                edge_u: a.u as u32,
+                edge_v: a.u as u32,
+                start_arc_m: 0.0,
+                end_arc_m: 0.0,
+            });
+        }
+
+        let mut best_cost = f32::INFINITY;
+        let mut best_route: Option<LegRoute> = None;
+
+        // Case 1: Same undirected edge direct sub-slice.
+        if let Some(direct_cost) =
+            self.direct_edge_cost(a, b, prev_leg_edges, earlier_leg_edges, prev_arrival_dir)
+        {
+            best_cost = direct_cost;
+            best_route = Some(LegRoute::Direct {
+                edge_u: a.u as u32,
+                edge_v: a.v as u32,
+                start_arc_m: a.dist_from_u,
+                end_arc_m: b.dist_from_u,
+            });
+            if direct_cost == 0.0 {
+                return best_route;
+            }
+        }
+
+        // Case 2: Exit A via u_a or v_a, run A* to u_b or v_b, enter B.
+        let (exits, exit_len) = active_endpoint_options(a);
+        let (enters, enter_len) = active_endpoint_options(b);
+        let a_edge_len = a.dist_from_u + a.dist_to_v;
+        let b_edge_len = b.dist_from_u + b.dist_to_v;
+
+        for &exit in &exits[..exit_len] {
+            let (exit_cost, inner_arr_dir) = if exit.dist_m <= ENDPOINT_EPS_M || a.edge_id.is_none()
+            {
+                (0.0f32, prev_arrival_dir)
+            } else {
+                let from = if exit.node == a.u {
+                    a.v as u32
+                } else {
+                    a.u as u32
+                };
+                let to = exit.node as u32;
+                let mult = self.directed_edge_cost_per_m(
+                    from,
+                    to,
+                    a_edge_len,
+                    prev_leg_edges,
+                    earlier_leg_edges,
+                );
+                if !mult.is_finite() {
+                    continue;
+                }
+                let mut c = (exit.dist_m as f32) * mult;
+                let exit_slice = self.slice_edge_polyline(a.u, a.v, a.dist_from_u, exit.arc_m);
+                let (dep_dir, arr_dir) = slice_endpoints_dir(&exit_slice);
+                if let (Some((dx, dy)), Some((ox, oy))) = (prev_arrival_dir, dep_dir) {
+                    if dx * ox + dy * oy < UTURN_DOT_THRESHOLD {
+                        c += UTURN_PENALTY_M;
+                    }
+                }
+                (c, arr_dir)
+            };
+
+            if exit_cost >= best_cost {
+                continue;
+            }
+
+            for &enter in &enters[..enter_len] {
+                // Skip trivial out-and-back onto the exact same edge (already covered by Direct).
+                if a.edge_id.is_some()
+                    && a.edge_id == b.edge_id
+                    && exit.node == enter.node
+                    && exit.dist_m > ENDPOINT_EPS_M
+                    && enter.dist_m > ENDPOINT_EPS_M
+                {
+                    continue;
+                }
+
+                let enter_cost = if enter.dist_m <= ENDPOINT_EPS_M || b.edge_id.is_none() {
+                    0.0f32
+                } else {
+                    let from = enter.node as u32;
+                    let to = if enter.node == b.u {
+                        b.v as u32
+                    } else {
+                        b.u as u32
+                    };
+                    let mult = self.directed_edge_cost_per_m(
+                        from,
+                        to,
+                        b_edge_len,
+                        prev_leg_edges,
+                        earlier_leg_edges,
+                    );
+                    if !mult.is_finite() {
+                        continue;
+                    }
+                    let mut c = (enter.dist_m as f32) * mult;
+                    if exit.node == enter.node {
+                        let enter_slice =
+                            self.slice_edge_polyline(b.u, b.v, enter.arc_m, b.dist_from_u);
+                        let (dep_dir, _) = slice_endpoints_dir(&enter_slice);
+                        if let (Some((dx, dy)), Some((ox, oy))) = (inner_arr_dir, dep_dir) {
+                            if dx * ox + dy * oy < UTURN_DOT_THRESHOLD {
+                                c += UTURN_PENALTY_M;
+                            }
+                        }
+                    }
+                    c
+                };
+
+                if exit_cost + enter_cost >= best_cost {
+                    continue;
+                }
+
+                let Some((mid_path, mid_cost)) = self.astar_reconstruct_cost(
+                    scratch,
+                    exit.node,
+                    enter.node,
+                    prev_leg_edges,
+                    earlier_leg_edges,
+                    inner_arr_dir,
+                ) else {
+                    continue;
+                };
+
+                let total = exit_cost + mid_cost + enter_cost;
+                if total < best_cost {
+                    best_cost = total;
+                    best_route = Some(LegRoute::ViaGraph {
+                        exit,
+                        mid_path,
+                        enter,
+                    });
+                }
+            }
+        }
+
+        best_route
+    }
+
+    fn compute_edge_leg_cost_matrix(
+        &self,
+        src_cands: &[EdgeSnapCandidate],
+        dst_cands: &[EdgeSnapCandidate],
+        scratch: &mut AStarScratch,
+    ) -> Option<Vec<Vec<Option<f32>>>> {
+        if src_cands.is_empty() || dst_cands.is_empty() {
+            return None;
+        }
+
+        // Deduplicate unique exit nodes across all source edge candidates and unique enter nodes
+        // across all destination edge candidates so each endpoint runs multi-target A* at most once.
+        let mut exit_nodes: Vec<usize> = Vec::with_capacity(src_cands.len() * 2);
+        let mut exit_map: HashMap<usize, usize> = HashMap::new();
+        for c in src_cands {
+            let (opts, len) = active_endpoint_options(c);
+            for &opt in &opts[..len] {
+                exit_map.entry(opt.node).or_insert_with(|| {
+                    let idx = exit_nodes.len();
+                    exit_nodes.push(opt.node);
+                    idx
+                });
+            }
+        }
+
+        let mut enter_nodes: Vec<usize> = Vec::with_capacity(dst_cands.len() * 2);
+        let mut enter_map: HashMap<usize, usize> = HashMap::new();
+        for c in dst_cands {
+            let (opts, len) = active_endpoint_options(c);
+            for &opt in &opts[..len] {
+                enter_map.entry(opt.node).or_insert_with(|| {
+                    let idx = enter_nodes.len();
+                    enter_nodes.push(opt.node);
+                    idx
+                });
+            }
+        }
+
+        let mut node_costs: Vec<Vec<Option<f32>>> = Vec::with_capacity(exit_nodes.len());
+        for &src_node in &exit_nodes {
+            node_costs.push(self.astar_multi_target(scratch, src_node, &enter_nodes, None, None, None));
+        }
+
+        let mut mat: Vec<Vec<Option<f32>>> = Vec::with_capacity(src_cands.len());
+        let mut any_reachable = false;
+
+        for a in src_cands {
+            let (a_opts, a_len) = active_endpoint_options(a);
+            let a_edge_len = a.dist_from_u + a.dist_to_v;
+            let mut a_exit_costs = [f32::INFINITY; 2];
+            for idx in 0..a_len {
+                let opt = a_opts[idx];
+                if opt.dist_m <= ENDPOINT_EPS_M || a.edge_id.is_none() {
+                    a_exit_costs[idx] = 0.0;
+                } else {
+                    let from = if opt.node == a.u {
+                        a.v as u32
+                    } else {
+                        a.u as u32
+                    };
+                    let mult = self.directed_edge_cost_per_m(from, opt.node as u32, a_edge_len, None, None);
+                    a_exit_costs[idx] = (opt.dist_m as f32) * mult;
+                }
+            }
+
+            let mut row = Vec::with_capacity(dst_cands.len());
+            for b in dst_cands {
+                let mut best: Option<f32> = self.direct_edge_cost(a, b, None, None, None);
+                let (b_opts, b_len) = active_endpoint_options(b);
+                let b_edge_len = b.dist_from_u + b.dist_to_v;
+
+                for ai in 0..a_len {
+                    let ec = a_exit_costs[ai];
+                    if !ec.is_finite() {
+                        continue;
+                    }
+                    let a_opt = a_opts[ai];
+                    let row_idx = exit_map[&a_opt.node];
+
+                    for bi in 0..b_len {
+                        let b_opt = b_opts[bi];
+                        if a.edge_id.is_some()
+                            && a.edge_id == b.edge_id
+                            && a_opt.node == b_opt.node
+                            && a_opt.dist_m > ENDPOINT_EPS_M
+                            && b_opt.dist_m > ENDPOINT_EPS_M
+                        {
+                            continue;
+                        }
+                        let col_idx = enter_map[&b_opt.node];
+                        let Some(mc) = node_costs[row_idx][col_idx] else {
+                            continue;
+                        };
+                        let nc = if b_opt.dist_m <= ENDPOINT_EPS_M || b.edge_id.is_none() {
+                            0.0f32
+                        } else {
+                            let to = if b_opt.node == b.u {
+                                b.v as u32
+                            } else {
+                                b.u as u32
+                            };
+                            let mult = self.directed_edge_cost_per_m(
+                                b_opt.node as u32,
+                                to,
+                                b_edge_len,
+                                None,
+                                None,
+                            );
+                            if !mult.is_finite() {
+                                continue;
+                            }
+                            (b_opt.dist_m as f32) * mult
+                        };
+                        let total = ec + mc + nc;
+                        if best.is_none_or(|cur| total < cur) {
+                            best = Some(total);
+                        }
+                    }
+                }
+
+                if best.is_some() {
+                    any_reachable = true;
+                }
+                row.push(best);
+            }
+            mat.push(row);
+        }
+
+        any_reachable.then_some(mat)
+    }
+
+    fn select_viterbi_edge_chain(
         &self,
         anchors: &[RouteAnchor],
-        cand_sets: &[Vec<SnapCandidate>],
+        cand_sets: &[Vec<EdgeSnapCandidate>],
         loop_route: bool,
         scratch: &mut AStarScratch,
-    ) -> Vec<Option<usize>> {
+    ) -> Vec<Option<EdgeSnapCandidate>> {
         let m = anchors.len();
-        let mut chosen: Vec<Option<usize>> = vec![None; m];
+        let mut chosen: Vec<Option<EdgeSnapCandidate>> = vec![None; m];
         if m == 0 {
             return chosen;
         }
         if m == 1 {
-            chosen[0] = cand_sets[0].first().map(|c| c.node);
+            chosen[0] = cand_sets[0].first().copied();
             return chosen;
         }
 
-        // Combined anchor-to-candidate penalty: perpendicular distance & alley bias weighted 2.0x,
-        // plus along/node distance weighted 1.5x so endpoint clicks never jump to the far end of a
-        // long edge while mid-edge clicks continue forward cleanly without backtracking.
-        let snap_penalty = |anchor: &RouteAnchor, c: SnapCandidate| -> f32 {
-            let n = self.nodes[c.node];
-            let d_node = dist_2d_coords(anchor.x, anchor.y, n.x, n.y);
-            2.0 * (c.snap_dist_m + c.bias_m) + 1.5 * d_node
+        // Exact mid-edge snap penalty: along-edge travel distance is already accounted for in
+        // the edge-to-edge transition costs, so only perpendicular distance + alley bias remain.
+        let snap_penalty = |c: &EdgeSnapCandidate| -> f32 {
+            (2.0 * (c.snap_dist_m + c.bias_m)) as f32
         };
 
-        // Compute multi-target A* cost matrices for each consecutive leg with non-empty candidates.
         let mut leg_costs: Vec<Option<Vec<Vec<Option<f32>>>>> = Vec::with_capacity(m - 1);
         for k in 0..(m - 1) {
-            if cand_sets[k].is_empty() || cand_sets[k + 1].is_empty() {
-                leg_costs.push(None);
-                continue;
-            }
-            let targets: Vec<usize> = cand_sets[k + 1].iter().map(|c| c.node).collect();
-            let mut mat = Vec::with_capacity(cand_sets[k].len());
-            let mut any_reachable = false;
-            for src in &cand_sets[k] {
-                let row = self.astar_multi_target(scratch, src.node, &targets, None, None, None);
-                if row.iter().any(|v| v.is_some()) {
-                    any_reachable = true;
-                }
-                mat.push(row);
-            }
-            leg_costs.push(any_reachable.then_some(mat));
+            leg_costs.push(self.compute_edge_leg_cost_matrix(
+                &cand_sets[k],
+                &cand_sets[k + 1],
+                scratch,
+            ));
         }
 
-        let close_costs: Option<Vec<Vec<Option<f32>>>> =
-            if loop_route && !cand_sets[m - 1].is_empty() && !cand_sets[0].is_empty() {
-                let targets: Vec<usize> = cand_sets[0].iter().map(|c| c.node).collect();
-                let mut mat = Vec::with_capacity(cand_sets[m - 1].len());
-                let mut any_reachable = false;
-                for src in &cand_sets[m - 1] {
-                    let row =
-                        self.astar_multi_target(scratch, src.node, &targets, None, None, None);
-                    if row.iter().any(|v| v.is_some()) {
-                        any_reachable = true;
-                    }
-                    mat.push(row);
-                }
-                any_reachable.then_some(mat)
-            } else {
-                None
-            };
+        let close_costs: Option<Vec<Vec<Option<f32>>>> = if loop_route {
+            self.compute_edge_leg_cost_matrix(&cand_sets[m - 1], &cand_sets[0], scratch)
+        } else {
+            None
+        };
 
-        // Partition anchors into contiguous runs connected by reachable legs.
-        let mut run_start = 0usize;
         let full_loop_dp = loop_route
             && close_costs.is_some()
             && (0..(m - 1)).all(|k| leg_costs[k].is_some());
@@ -1773,7 +2799,7 @@ impl RoadGraph {
                     .iter()
                     .map(|cs| vec![usize::MAX; cs.len()])
                     .collect();
-                dp[0][start_idx] = snap_penalty(&anchors[0], cand_sets[0][start_idx]);
+                dp[0][start_idx] = snap_penalty(&cand_sets[0][start_idx]);
 
                 for k in 0..(m - 1) {
                     let mat = leg_costs[k].as_ref().unwrap();
@@ -1786,8 +2812,7 @@ impl RoadGraph {
                             let Some(rc) = mat[i][j] else {
                                 continue;
                             };
-                            let cand_cost =
-                                prev + rc + snap_penalty(&anchors[k + 1], cand_sets[k + 1][j]);
+                            let cand_cost = prev + rc + snap_penalty(&cand_sets[k + 1][j]);
                             if cand_cost < dp[k + 1][j] {
                                 dp[k + 1][j] = cand_cost;
                                 back[k + 1][j] = i;
@@ -1822,12 +2847,14 @@ impl RoadGraph {
 
             if let Some(chain) = best_chain {
                 for (k, &idx) in chain.iter().enumerate() {
-                    chosen[k] = Some(cand_sets[k][idx].node);
+                    chosen[k] = Some(cand_sets[k][idx]);
                 }
                 return chosen;
             }
         }
 
+        // Partition anchors into contiguous runs connected by reachable legs.
+        let mut run_start = 0usize;
         while run_start < m {
             if cand_sets[run_start].is_empty() {
                 run_start += 1;
@@ -1839,7 +2866,7 @@ impl RoadGraph {
             }
 
             if run_start == run_end {
-                chosen[run_start] = Some(cand_sets[run_start][0].node);
+                chosen[run_start] = cand_sets[run_start].first().copied();
             } else {
                 let len = run_end - run_start + 1;
                 let mut dp: Vec<Vec<f32>> = (0..len)
@@ -1849,8 +2876,8 @@ impl RoadGraph {
                     .map(|off| vec![usize::MAX; cand_sets[run_start + off].len()])
                     .collect();
 
-                for (i, &c) in cand_sets[run_start].iter().enumerate() {
-                    dp[0][i] = snap_penalty(&anchors[run_start], c);
+                for (i, c) in cand_sets[run_start].iter().enumerate() {
+                    dp[0][i] = snap_penalty(c);
                 }
 
                 for off in 0..(len - 1) {
@@ -1865,8 +2892,7 @@ impl RoadGraph {
                             let Some(rc) = mat[i][j] else {
                                 continue;
                             };
-                            let cand_cost =
-                                prev + rc + snap_penalty(&anchors[k + 1], cand_sets[k + 1][j]);
+                            let cand_cost = prev + rc + snap_penalty(&cand_sets[k + 1][j]);
                             if cand_cost < dp[off + 1][j] {
                                 dp[off + 1][j] = cand_cost;
                                 back[off + 1][j] = i;
@@ -1884,14 +2910,14 @@ impl RoadGraph {
                 {
                     for off in (0..len).rev() {
                         let k = run_start + off;
-                        chosen[k] = Some(cand_sets[k][cur].node);
+                        chosen[k] = Some(cand_sets[k][cur]);
                         if off > 0 {
                             cur = back[off][cur];
                         }
                     }
                 } else {
                     for k in run_start..=run_end {
-                        chosen[k] = cand_sets[k].first().map(|c| c.node);
+                        chosen[k] = cand_sets[k].first().copied();
                     }
                 }
             }
@@ -2044,12 +3070,32 @@ impl RoadGraph {
         earlier_leg_edges: Option<&HashSet<u64>>,
         prev_arrival_dir: Option<(f32, f32)>,
     ) -> Option<Vec<usize>> {
+        self.astar_reconstruct_cost(
+            scratch,
+            start,
+            goal,
+            prev_leg_edges,
+            earlier_leg_edges,
+            prev_arrival_dir,
+        )
+        .map(|(path, _)| path)
+    }
+
+    fn astar_reconstruct_cost(
+        &self,
+        scratch: &mut AStarScratch,
+        start: usize,
+        goal: usize,
+        prev_leg_edges: Option<&HashSet<u64>>,
+        earlier_leg_edges: Option<&HashSet<u64>>,
+        prev_arrival_dir: Option<(f32, f32)>,
+    ) -> Option<(Vec<usize>, f32)> {
         let n = self.nodes.len();
         if start >= n || goal >= n {
             return None;
         }
         if start == goal {
-            return Some(vec![start]);
+            return Some((vec![start], 0.0));
         }
 
         let goal_node = self.nodes[goal];
@@ -2082,7 +3128,7 @@ impl RoadGraph {
                     step = prev;
                 }
                 path.reverse();
-                return Some(path);
+                return Some((path, cur.g));
             }
 
             if cur.g > scratch.get_g(u) {
@@ -2325,6 +3371,96 @@ impl RoadGraph {
             );
         }
     }
+}
+
+const ENDPOINT_EPS_M: f64 = 1e-4;
+
+#[derive(Debug, Clone, Copy)]
+struct EdgeProjection {
+    d_2d: f64,
+    proj_pos: [f32; 3],
+    dist_from_u: f64,
+    dist_to_v: f64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct EndpointOption {
+    node: usize,
+    arc_m: f64,
+    dist_m: f64,
+}
+
+enum LegRoute {
+    Direct {
+        edge_u: u32,
+        edge_v: u32,
+        start_arc_m: f64,
+        end_arc_m: f64,
+    },
+    ViaGraph {
+        exit: EndpointOption,
+        mid_path: Vec<usize>,
+        enter: EndpointOption,
+    },
+}
+
+fn active_endpoint_options(c: &EdgeSnapCandidate) -> ([EndpointOption; 2], usize) {
+    let dummy = EndpointOption {
+        node: c.u,
+        arc_m: 0.0,
+        dist_m: 0.0,
+    };
+    if c.edge_id.is_none() || c.u == c.v || c.dist_from_u <= ENDPOINT_EPS_M {
+        return ([dummy, dummy], 1);
+    }
+    let total = c.dist_from_u + c.dist_to_v;
+    if c.dist_to_v <= ENDPOINT_EPS_M {
+        let opt_v = EndpointOption {
+            node: c.v,
+            arc_m: total,
+            dist_m: 0.0,
+        };
+        return ([opt_v, opt_v], 1);
+    }
+    (
+        [
+            EndpointOption {
+                node: c.u,
+                arc_m: 0.0,
+                dist_m: c.dist_from_u,
+            },
+            EndpointOption {
+                node: c.v,
+                arc_m: total,
+                dist_m: c.dist_to_v,
+            },
+        ],
+        2,
+    )
+}
+
+fn slice_endpoints_dir(slice: &[[f32; 3]]) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
+    if slice.len() < 2 {
+        return (None, None);
+    }
+    let start = slice[0];
+    let dep = slice[1..]
+        .iter()
+        .find_map(|p| {
+            (dist_2d_coords(start[0], start[1], p[0], p[1]) > 1e-3)
+                .then(|| unit_dir_2d(start[0], start[1], p[0], p[1]))
+                .flatten()
+        });
+    let end = slice[slice.len() - 1];
+    let arr = slice[..slice.len() - 1]
+        .iter()
+        .rev()
+        .find_map(|p| {
+            (dist_2d_coords(p[0], p[1], end[0], end[1]) > 1e-3)
+                .then(|| unit_dir_2d(p[0], p[1], end[0], end[1]))
+                .flatten()
+        });
+    (dep, arr)
 }
 
 #[derive(Debug, Clone, Copy)]

@@ -194,6 +194,8 @@
  * @property {boolean} reverse
  * @property {boolean} finished
  * @property {number[]} profile_samples
+ * @property {number} [upcoming_step_m]
+ * @property {number[]} [upcoming_elev_m]
  */
 
 /**

@@ -8,9 +8,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gtbikevi_physics::{
-    build_profile_samples, compute_path_stats, decimate_to_waypoints, RoadGraph, RouteAnchor,
-    RouteDefinition, RoutePoint, RouteWaypoint, SurfaceBreakdown, SurfaceSpan,
-    DEFAULT_PROFILE_SAMPLES,
+    build_profile_samples, compute_path_stats, decimate_to_waypoints, sample_upcoming_elevation,
+    RoadGraph, RouteAnchor, RouteDefinition, RoutePoint, RouteWaypoint, SurfaceBreakdown,
+    SurfaceSpan, DEFAULT_PROFILE_SAMPLES,
 };
 use gtbikevi_protocol::RouteTarget;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,8 @@ const MIN_LOOKAHEAD_RADIUS_M: f32 = 30.0;
 const LOOKAHEAD_TIME_S: f32 = 3.0;
 const FINAL_FINISH_RADIUS_M: f32 = 12.0;
 const DEFAULT_SHAPE_PREVIEW_POINTS: usize = 40;
+pub const UPCOMING_WINDOW_M: f64 = 2000.0;
+pub const UPCOMING_STEP_M: f64 = 50.0;
 
 #[inline]
 fn now_unix_s() -> u64 {
@@ -119,6 +121,8 @@ pub struct ActiveRouteSummary {
     pub reverse: bool,
     pub finished: bool,
     pub profile_samples: Vec<u8>,
+    pub upcoming_step_m: u16,
+    pub upcoming_elev_m: Vec<f32>,
 }
 
 /// Response returned by `POST /api/routes/snap`.
@@ -222,6 +226,38 @@ impl ActiveRouteRunner {
             self.route.profile_samples.iter().rev().copied().collect()
         } else {
             self.route.profile_samples.clone()
+        }
+    }
+
+    pub fn effective_upcoming_elevation(&self) -> (u16, Vec<f32>) {
+        if self.finished || self.route.geometry.len() < 2 {
+            return (0, Vec::new());
+        }
+        let geom: Vec<[f32; 3]> = if self.reverse {
+            self.route
+                .geometry
+                .iter()
+                .rev()
+                .map(|p| [p.x, p.y, p.z])
+                .collect()
+        } else {
+            self.route
+                .geometry
+                .iter()
+                .map(|p| [p.x, p.y, p.z])
+                .collect()
+        };
+        let samples = sample_upcoming_elevation(
+            &geom,
+            self.distance_done_m as f64,
+            UPCOMING_WINDOW_M,
+            UPCOMING_STEP_M,
+            self.loop_route,
+        );
+        if samples.len() >= 2 {
+            (UPCOMING_STEP_M as u16, samples)
+        } else {
+            (0, Vec::new())
         }
     }
 
@@ -334,6 +370,17 @@ impl ActiveRouteRunner {
         }
         let idx = self.current_index.min(wps.len() - 1);
         let wp = wps[idx];
+        let (upcoming_step_m, upcoming_elev_m) = self.effective_upcoming_elevation();
+        let upcoming_elev_dm = upcoming_elev_m
+            .into_iter()
+            .map(|z_m| {
+                if z_m.is_finite() {
+                    (z_m * 10.0).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16
+                } else {
+                    0
+                }
+            })
+            .collect();
         RouteTarget {
             active: !self.finished,
             is_final: idx + 1 >= wps.len() && !self.loop_route,
@@ -348,10 +395,13 @@ impl ActiveRouteRunner {
             distance_to_next_m: self.distance_to_next_m,
             total_distance_m: self.route.total_distance_m,
             profile_samples: self.effective_profile_samples(),
+            upcoming_step_m,
+            upcoming_elev_dm,
         }
     }
 
     pub fn to_ui_summary(&self) -> ActiveRouteSummary {
+        let (upcoming_step_m, upcoming_elev_m) = self.effective_upcoming_elevation();
         ActiveRouteSummary {
             id: self.route.id.clone(),
             name: self.route.name.clone(),
@@ -365,6 +415,8 @@ impl ActiveRouteRunner {
             reverse: self.reverse,
             finished: self.finished,
             profile_samples: self.effective_profile_samples(),
+            upcoming_step_m,
+            upcoming_elev_m,
         }
     }
 
@@ -1291,5 +1343,62 @@ mod tests {
             },
         ];
         assert_eq!(RouteSummary::from(&route).shape_preview, vec![[128, 255], [128, 0]]);
+    }
+
+    #[test]
+    fn upcoming_elevation_forward_reversed_and_looping() {
+        let mut route = sample_route(false, false);
+        route.geometry = vec![
+            RoutePoint { x: 0.0, y: 0.0, z: 0.0 },
+            RoutePoint { x: 150.0, y: 0.0, z: 15.0 },
+            RoutePoint { x: 300.0, y: 0.0, z: 30.0 },
+        ];
+        route.total_distance_m = compute_path_stats(&route.geometry).0;
+
+        // Forward non-loop: starts at z=0, climbs toward z=30.
+        let fwd = ActiveRouteRunner::new(route.clone(), Some(false), Some(false));
+        let fwd_ui = fwd.to_ui_summary();
+        let fwd_pkt = fwd.to_protocol_target();
+        assert_eq!(fwd_ui.upcoming_step_m, 50);
+        assert_eq!(fwd_pkt.upcoming_step_m, 50);
+        assert_eq!(fwd_ui.upcoming_elev_m.len(), fwd_pkt.upcoming_elev_dm.len());
+        assert!(fwd_ui.upcoming_elev_m.len() >= 6);
+        assert!((fwd_ui.upcoming_elev_m[0] - 0.0).abs() < 1e-3);
+        assert!((*fwd_ui.upcoming_elev_m.last().unwrap() - 30.0).abs() < 1e-3);
+        assert_eq!(fwd_pkt.upcoming_elev_dm[0], 0);
+        assert_eq!(*fwd_pkt.upcoming_elev_dm.last().unwrap(), 300);
+
+        // Reversed non-loop: starts at z=30, descends toward z=0.
+        let rev = ActiveRouteRunner::new(route.clone(), Some(false), Some(true));
+        let rev_ui = rev.to_ui_summary();
+        let rev_pkt = rev.to_protocol_target();
+        assert_eq!(rev_ui.upcoming_step_m, 50);
+        assert_eq!(rev_pkt.upcoming_step_m, 50);
+        assert!((rev_ui.upcoming_elev_m[0] - 30.0).abs() < 1e-3);
+        assert!((*rev_ui.upcoming_elev_m.last().unwrap() - 0.0).abs() < 1e-3);
+        assert_eq!(rev_pkt.upcoming_elev_dm[0], 300);
+        assert_eq!(*rev_pkt.upcoming_elev_dm.last().unwrap(), 0);
+
+        // Looping route fills full 2 km window (41 samples at 50 m step) and wraps across start.
+        let mut lp = ActiveRouteRunner::new(route.clone(), Some(true), Some(false));
+        lp.distance_done_m = lp.route.total_distance_m - 50.0;
+        let lp_ui = lp.to_ui_summary();
+        let lp_pkt = lp.to_protocol_target();
+        assert_eq!(lp_ui.upcoming_step_m, 50);
+        assert_eq!(lp_ui.upcoming_elev_m.len(), 41);
+        assert_eq!(lp_pkt.upcoming_elev_dm.len(), 41);
+        assert!(lp_ui.upcoming_elev_m[0] > 24.0 && lp_ui.upcoming_elev_m[0] < 26.0);
+        assert!(lp_ui.upcoming_elev_m[1] < 0.5, "loop wrap should hit start near Z=0, got {}", lp_ui.upcoming_elev_m[1]);
+        assert!(lp_ui.upcoming_elev_m[2] > 4.0 && lp_ui.upcoming_elev_m[2] < 6.0);
+
+        // Finished route clears upcoming elevation cleanly.
+        let mut fin = ActiveRouteRunner::new(route, Some(false), Some(false));
+        fin.finished = true;
+        let fin_ui = fin.to_ui_summary();
+        let fin_pkt = fin.to_protocol_target();
+        assert_eq!(fin_ui.upcoming_step_m, 0);
+        assert!(fin_ui.upcoming_elev_m.is_empty());
+        assert_eq!(fin_pkt.upcoming_step_m, 0);
+        assert!(fin_pkt.upcoming_elev_dm.is_empty());
     }
 }

@@ -186,9 +186,9 @@ gtbikevi-bridge.exe map sync [--dir <path>] [--force]
 
 ### Repository layout
 
-- **`crates/protocol`.** Shared versioned UDP v5 `serde` and `postcard` envelopes (`BridgeToPlugin::{Command, Route, SpawnAt}`, `PluginToBridge::Telemetry`, 6-byte `GTB6` header, HUD mode, and 8-tier surface flags).
+- **`crates/protocol`.** Shared versioned UDP v6 `serde` and `postcard` envelopes (`BridgeToPlugin::{Command, Route, SpawnAt}`, `PluginToBridge::Telemetry`, 6-byte `GTB6` header, HUD mode, and 8-tier surface flags).
 - **`crates/physics`.** `VirtualTrainer` cubic solver, `SterzoCalibration`, `GpxRecorder` (GPX 1.1 import/export and `wgs84_to_world`), and `RoadGraph` (59,186-node A\* router with `road-meta.json` surface classification).
-- **`crates/bridge`.** Standalone Windows Rust daemon (`gtbikevi-bridge.exe`): native BLE, Web Bluetooth relay, UDP v5 loop, automatic Leonida map cache sync (`map sync`), route storage and active runner, JSONL ride journal, Task Scheduler and Tailscale service CLI, and Axum HTTP/WS server.
+- **`crates/bridge`.** Standalone Windows Rust daemon (`gtbikevi-bridge.exe`): native BLE, Web Bluetooth relay, UDP v6 loop, automatic Leonida map cache sync (`map sync`), route storage and active runner, JSONL ride journal, Task Scheduler and Tailscale service CLI, and Axum HTTP/WS server.
 - **`crates/plugin`.** ViceHook Rust plugin (`GTBikeVI.asi`): bicycle spawning (including respawn at last ride position), `native_ai` speed controller, `road_follower` fallback, live headwind and `phMaterialMgr` surface $C_{rr}$ reads, in-game bike-computer overlay, and opt-in diagnostic probes.
 - **`web/`.** Zero-bundler ESM and Lit companion web UI with MapLibre GL JS and PMTiles, checked with Biome, `tsc --noEmit` (`checkJs`), unit tests, and Playwright E2E specs.
 - **`scripts/`.** `deploy-vodka.ps1` (build and deploy plugin), `build-road-meta.py` (read-only road metadata builder and validator), and `capture-readme-screenshots.mjs` (save desktop and mobile README JPEGs).
@@ -214,4 +214,4 @@ bun run test:e2e
 - [docs/PHYSICS.md](docs/PHYSICS.md): Cardano cubic power-to-speed solver, live wind vector, 8-tier surface $C_{rr}$, FTMS trainer safety, braking, and the 4-layer `native_ai` controller.
 - [AGENTS.md](AGENTS.md): Contributor and agent index, build and test commands, and engineering invariants.
 - [docs/STATUS.md](docs/STATUS.md): Verification matrix, test coverage, known limitations, and backlog.
-- [docs/RESEARCH.md](docs/RESEARCH.md): GTA VI + ViceHook technical reference covering RAGE 9 ABI notes, bicycle keys, driving styles, live wind and `phMaterialMgr` surface $C_{rr}$, the UDP v5 wire protocol, and the `road_nodes.rpf` schema.
+- [docs/RESEARCH.md](docs/RESEARCH.md): GTA VI + ViceHook technical reference covering RAGE 9 ABI notes, bicycle keys, driving styles, live wind and `phMaterialMgr` surface $C_{rr}$, the UDP v6 wire protocol, and the `road_nodes.rpf` schema.

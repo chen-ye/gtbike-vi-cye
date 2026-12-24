@@ -68,6 +68,10 @@
  */
 
 /**
+ * @typedef {'view' | 'edit'} RouteViewMode
+ */
+
+/**
  * @typedef {{
  *   point: DisplayControlPoint;
  *   canonicalIndex: number;
@@ -76,7 +80,7 @@
  *   isEnd: boolean;
  *   legM: number;
  *   elevM: number | null;
- * }} EffectiveCoursePoint
+ * }} EffectiveRoutePoint
  */
 
 /**
@@ -115,7 +119,7 @@ export const SURFACE_CLASSES = Object.freeze([
     classId: 1,
     metersKey: 'highway_m',
     label: 'Highway',
-    color: '#d9a05b',
+    color: '#e0635a',
   }),
   Object.freeze({
     key: 'dirt',
@@ -563,19 +567,69 @@ export function anchorGeomIndices(points, geom, loopRoute) {
 }
 
 /**
- * Derive course points in effective ridden order (Start -> Finish), keeping canonical
+ * Determine initial `#routes` interaction mode from the restored draft.
+ * @param {RouteDraft} draft
+ * @returns {RouteViewMode}
+ */
+export function initialViewMode(draft) {
+  return draft.controlPoints.length > 0 || draft.editingRouteId !== null ? 'edit' : 'view';
+}
+
+/**
+ * Transition into route editing mode.
+ * @returns {RouteViewMode}
+ */
+export function enterEditMode() {
+  return 'edit';
+}
+
+/**
+ * Transition back to calm route viewing mode.
+ * @returns {RouteViewMode}
+ */
+export function exitEditMode() {
+  return 'view';
+}
+
+/**
+ * Uniformly downsample a trail to at most `maxPoints` while always preserving
+ * the first (`points[0]`) and last (`points[points.length - 1]`) samples.
+ * @template T
+ * @param {readonly T[]} points
+ * @param {number} [maxPoints]
+ * @returns {T[]}
+ */
+export function downsampleTrail(points, maxPoints = 600) {
+  if (!Array.isArray(points) || points.length === 0 || maxPoints <= 0) return [];
+  const cap = Math.floor(maxPoints);
+  if (cap <= 0) return [];
+  if (points.length <= cap) return points.slice();
+  if (cap === 1) return [points[0]];
+  if (cap === 2) return [points[0], points[points.length - 1]];
+  const lastIdx = points.length - 1;
+  /** @type {T[]} */
+  const out = [];
+  for (let i = 0; i < cap; i += 1) {
+    const idx = Math.round((i / (cap - 1)) * lastIdx);
+    out.push(points[idx]);
+  }
+  return out;
+}
+
+/**
+ * Derive route points in effective ridden order (Start -> Finish), keeping canonical
  * `controlPoints` indices attached for mutations and matching leg distances when reversed.
  * @param {RouteView} view
  * @param {boolean} reverse
- * @returns {EffectiveCoursePoint[]}
+ * @returns {EffectiveRoutePoint[]}
  */
-export function effectiveCoursePoints(view, reverse) {
+export function effectiveRoutePoints(view, reverse) {
   const list = view.displayPoints;
   const n = list.length;
   if (n === 0) return [];
   const rev = Boolean(reverse) && n > 1;
   const metrics = view.legMetrics;
-  /** @type {EffectiveCoursePoint[]} */
+  /** @type {EffectiveRoutePoint[]} */
   const out = [];
   for (let dispIdx = 0; dispIdx < n; dispIdx += 1) {
     const canonicalIndex = rev ? n - 1 - dispIdx : dispIdx;

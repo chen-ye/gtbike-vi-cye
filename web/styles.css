@@ -153,7 +153,7 @@ html {
 
 body {
   margin: 0;
-  min-height: 100vh;
+  min-height: 100dvh;
   font-family: var(--font-sans);
   font-size: var(--text-base);
   line-height: 1.45;
@@ -940,13 +940,13 @@ gtb-app {
   border-left: 1px solid var(--lcd-divider);
 }
 
-/* Course-Mode Distance Cell (background sparkline + distance done/left + WP progress) */
-.lcd-cell.is-course {
+/* Route-Mode Distance Cell (background sparkline + distance done/left + WP progress) */
+.lcd-cell.is-route {
   position: relative;
   overflow: hidden;
 }
 
-.course-sparkline {
+.route-sparkline {
   position: absolute;
   inset: 0;
   width: 100%;
@@ -955,12 +955,12 @@ gtb-app {
   z-index: 0;
 }
 
-.course-fg {
+.route-fg {
   position: relative;
   z-index: 1;
 }
 
-.course-name-link {
+.route-name-link {
   font-family: var(--font-display);
   font-stretch: condensed;
   font-size: var(--text-2xs);
@@ -976,7 +976,7 @@ gtb-app {
   line-height: 1;
 }
 
-.course-name-link:hover {
+.route-name-link:hover {
   text-decoration: underline;
   text-underline-offset: 2px;
 }
@@ -1008,14 +1008,14 @@ gtb-app {
   color: #fecaca;
 }
 
-.lcd-val-course {
+.lcd-val-route {
   display: flex;
   align-items: baseline;
   gap: 8px;
   min-width: 0;
 }
 
-.course-rem {
+.route-rem {
   font-family: var(--font-display);
   font-stretch: condensed;
   font-variant-numeric: tabular-nums;
@@ -1028,7 +1028,7 @@ gtb-app {
   min-width: 0;
 }
 
-.course-sub-row {
+.route-sub-row {
   display: flex;
   align-items: baseline;
   justify-content: space-between;
@@ -1036,12 +1036,12 @@ gtb-app {
   min-width: 0;
 }
 
-.course-wp {
+.route-wp {
   min-width: 0;
   flex: 1 1 auto;
 }
 
-.course-time {
+.route-time {
   flex: 0 0 auto;
 }
 
@@ -1907,6 +1907,40 @@ gtb-routes-view {
   display: none;
 }
 
+/* Top-Left Floating View-Mode Action Bar */
+.routes-view-bar {
+  position: absolute;
+  top: 14px;
+  left: 14px;
+  z-index: 11;
+  padding: 6px 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.routes-view-bar-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.routes-view-sheet-collapse {
+  display: none;
+}
+
+.routes-done-btn {
+  min-height: 26px;
+  padding: 0 9px;
+}
+
+.routes-mobile-done-btn {
+  flex: 0 0 auto;
+  min-height: 30px;
+  padding: 0 10px;
+}
+
 /* Top-Left Floating Route Builder Card */
 .routes-float-builder {
   position: absolute;
@@ -1987,8 +2021,8 @@ gtb-routes-view {
   padding-top: 2px;
 }
 
-/* Course Points List inside Route Builder */
-.course-points-section {
+/* Route Points List inside Route Builder */
+.route-points-section {
   display: grid;
   gap: 5px;
   padding-top: 6px;
@@ -1996,21 +2030,21 @@ gtb-routes-view {
   min-width: 0;
 }
 
-.course-points-head {
+.route-points-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
 }
 
-.course-points-count {
+.route-points-count {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: var(--text-2xs);
   color: var(--muted);
 }
 
-.course-points-list {
+.route-points-list {
   display: grid;
   gap: 0;
   max-height: 184px;
@@ -2020,7 +2054,7 @@ gtb-routes-view {
   border: 1px solid var(--lcd-border);
 }
 
-.course-point-row {
+.route-point-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -2030,19 +2064,19 @@ gtb-routes-view {
   transition: background var(--dur-fast) var(--ease-out);
 }
 
-.course-point-row + .course-point-row {
+.route-point-row + .route-point-row {
   border-top: 1px solid rgba(255, 255, 255, 0.055);
 }
 
-.course-point-row:hover {
+.route-point-row:hover {
   background: rgba(255, 255, 255, 0.035);
 }
 
-.course-point-row.is-focused {
+.route-point-row.is-focused {
   background: rgba(56, 189, 248, 0.11);
 }
 
-.course-point-focus {
+.route-point-focus {
   flex: 1 1 auto;
   min-width: 0;
   display: flex;
@@ -2058,7 +2092,7 @@ gtb-routes-view {
   cursor: pointer;
 }
 
-.course-point-badge {
+.route-point-badge {
   flex: 0 0 19px;
   width: 19px;
   height: 19px;
@@ -2075,15 +2109,15 @@ gtb-routes-view {
   justify-content: center;
 }
 
-.course-point-badge.is-start {
+.route-point-badge.is-start {
   border-color: var(--green);
 }
 
-.course-point-badge.is-end {
+.route-point-badge.is-end {
   border-color: var(--amber);
 }
 
-.course-point-label {
+.route-point-label {
   font-size: var(--text-xs);
   font-weight: 600;
   color: var(--text);
@@ -2093,7 +2127,7 @@ gtb-routes-view {
   min-width: 0;
 }
 
-.course-point-meta {
+.route-point-meta {
   margin-left: auto;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
@@ -2103,14 +2137,14 @@ gtb-routes-view {
   flex-shrink: 0;
 }
 
-.course-point-actions {
+.route-point-actions {
   display: inline-flex;
   align-items: center;
   gap: 2px;
   flex-shrink: 0;
 }
 
-.course-pt-btn {
+.route-pt-btn {
   width: 24px;
   height: 24px;
   padding: 0;
@@ -2129,12 +2163,12 @@ gtb-routes-view {
     border-color var(--dur-fast) var(--ease-out);
 }
 
-.course-points-toggle-row {
+.route-points-toggle-row {
   justify-content: center;
   padding: 2px 4px;
 }
 
-.course-points-expand-btn {
+.route-points-expand-btn {
   width: 100%;
   min-height: 28px;
   border: 0;
@@ -2148,7 +2182,7 @@ gtb-routes-view {
   transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
 
-.course-points-expand-btn:hover {
+.route-points-expand-btn:hover {
   background: rgba(56, 189, 248, 0.1);
   color: var(--text);
 }
@@ -2157,19 +2191,19 @@ gtb-routes-view {
   cursor: pointer;
 }
 
-.course-pt-btn:hover:not(:disabled) {
+.route-pt-btn:hover:not(:disabled) {
   background: rgba(255, 255, 255, 0.08);
   border-color: rgba(255, 255, 255, 0.12);
   color: var(--text);
 }
 
-.course-pt-btn.is-del:hover:not(:disabled) {
+.route-pt-btn.is-del:hover:not(:disabled) {
   background: var(--red-soft);
   border-color: var(--red-border);
   color: var(--red-text);
 }
 
-.course-pt-btn:disabled {
+.route-pt-btn:disabled {
   opacity: 0.28;
   cursor: not-allowed;
 }
@@ -2502,6 +2536,23 @@ gtb-routes-view {
   font-weight: 600;
   color: var(--amber-text);
   line-height: 1.25;
+}
+
+.route-active-progress-track {
+  width: 100%;
+  height: 3px;
+  border-radius: 2px;
+  background: rgba(245, 158, 11, 0.18);
+  overflow: hidden;
+  margin-top: 2px;
+}
+
+.route-active-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--amber);
+  border-radius: 2px;
+  transition: width var(--dur-fast) var(--ease-out);
 }
 
 .route-card-head {
@@ -3360,6 +3411,11 @@ dialog h3 {
 }
 
 @media (max-width: 960px) and (min-width: 901px) {
+  .routes-view-bar {
+    top: 12px;
+    left: 12px;
+  }
+
   .routes-float-builder {
     width: 280px;
     top: 12px;
@@ -3476,6 +3532,28 @@ dialog h3 {
     overflow: hidden;
   }
 
+  .routes-view-bar {
+    position: static;
+    top: auto;
+    left: auto;
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    border: none;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    box-shadow: none;
+    background: transparent;
+    flex: 0 0 auto;
+  }
+
+  .routes-view-sheet-collapse {
+    display: inline-flex;
+  }
+
   .routes-sheet-tabs {
     display: flex;
     align-items: center;
@@ -3532,6 +3610,10 @@ dialog h3 {
     display: none;
   }
 
+  .routes-stage[data-view-mode="view"][data-mobile-sheet-collapsed="false"] .routes-float-saved {
+    display: flex;
+  }
+
   .routes-stage[data-mobile-panel="saved"] .routes-float-builder {
     display: none;
   }
@@ -3552,7 +3634,7 @@ dialog h3 {
     margin: 0 -12px -14px;
   }
 
-  .course-points-list {
+  .route-points-list {
     max-height: 150px;
   }
 }
@@ -3657,8 +3739,10 @@ dialog h3 {
   .routes-map-tools .keycap.compact,
   .routes-map-tools .seg-btn,
   .routes-sheet-tabs .seg-btn,
+  .routes-view-bar .keycap.compact,
+  .routes-mobile-done-btn,
   .route-card-actions .keycap.compact,
-  .course-pt-btn,
+  .route-pt-btn,
   .routes-collapse-btn,
   .routes-sheet-collapse-btn,
   .hud-route-stop,
@@ -3668,7 +3752,7 @@ dialog h3 {
   }
 
   .route-card-actions .keycap.compact,
-  .course-pt-btn,
+  .route-pt-btn,
   .routes-collapse-btn,
   .routes-sheet-collapse-btn,
   .routes-map-tools .routes-zoom-btn {
@@ -3801,11 +3885,11 @@ dialog h3 {
     grid-column: 1 / -1;
   }
 
-  .lcd-val-course {
+  .lcd-val-route {
     gap: 5px;
   }
 
-  .course-rem {
+  .route-rem {
     font-size: 0.75rem;
   }
 
@@ -3839,9 +3923,10 @@ dialog h3 {
   .routes-collapse-btn,
   .routes-chevron,
   .route-name-input,
-  .course-point-row,
-  .course-pt-btn,
-  .course-points-expand-btn,
+  .route-point-row,
+  .route-pt-btn,
+  .route-points-expand-btn,
+  .route-active-progress-fill,
   .map-anchor-pin-inner,
   .routes-profile-well.is-snapping svg,
   .settings-advanced-disclosure summary::after,

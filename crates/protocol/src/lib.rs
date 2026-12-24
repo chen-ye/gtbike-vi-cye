@@ -3,7 +3,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub const MAGIC: u32 = 0x4754_4236; // "GTB6"
-pub const PROTOCOL_VERSION: u16 = 5;
+pub const PROTOCOL_VERSION: u16 = 6;
 const HEADER_SIZE: usize = 6;
 
 pub const PLUGIN_UDP_ADDR: &str = "127.0.0.1:47610";
@@ -246,9 +246,13 @@ pub struct RouteTarget {
     pub distance_remaining_m: f32, // course distance left
     pub distance_to_next_m: f32,   // distance to current target waypoint
     pub total_distance_m: f32,
-    /// Optional compact 24-point normalized elevation profile [0..=255] along the course
+    /// Optional compact 24-point normalized elevation profile [0..=255] along the route
     /// for rendering the background progress sparkline inside the Distance cell.
     pub profile_samples: Vec<u8>,
+    /// Step distance in meters between consecutive samples in `upcoming_elev_dm` (`0` when unavailable).
+    pub upcoming_step_m: u16,
+    /// Upcoming route elevation samples in decimeters (`(z_m * 10.0).round() as i16`).
+    pub upcoming_elev_dm: Vec<i16>,
 }
 
 /// Telemetry payload sent from `GTBikeVI.asi` -> `gtbikevi-bridge` inside [`PluginToBridge::Telemetry`].
@@ -363,7 +367,7 @@ mod tests {
         };
         let env = BridgeToPlugin::Command(pkt);
         let bytes = env.to_bytes();
-        assert_eq!(PROTOCOL_VERSION, 5);
+        assert_eq!(PROTOCOL_VERSION, 6);
         assert_eq!(&bytes[0..4], &MAGIC.to_le_bytes());
         assert_eq!(&bytes[4..6], &PROTOCOL_VERSION.to_le_bytes());
         assert!(bytes.len() < 128, "command envelope too large: {}", bytes.len());
@@ -402,6 +406,8 @@ mod tests {
             distance_to_next_m: 412.5,
             total_distance_m: 8000.0,
             profile_samples: (0u8..24).map(|i| i.saturating_mul(11)).collect(),
+            upcoming_step_m: 50,
+            upcoming_elev_dm: (0i16..41).map(|i| -20 + i * 15).collect(),
         };
         let env = BridgeToPlugin::Route(route);
         let bytes = env.to_bytes();
@@ -616,7 +622,7 @@ mod tests {
         assert!(BridgeToPlugin::from_bytes(&cmd_bytes).is_none());
 
         let mut cmd_bytes = BridgeToPlugin::Command(CommandPacket::default()).to_bytes();
-        cmd_bytes[4..6].copy_from_slice(&3u16.to_le_bytes()); // old v3
+        cmd_bytes[4..6].copy_from_slice(&5u16.to_le_bytes()); // old v5
         assert!(BridgeToPlugin::from_bytes(&cmd_bytes).is_none());
 
         let mut cmd_bytes = BridgeToPlugin::Command(CommandPacket::default()).to_bytes();

@@ -6,6 +6,9 @@ pub const HISTORY_CAPACITY: usize = 300;
 pub const CHART_W: usize = 240;
 pub const CHART_H: usize = 56;
 pub const CHART_PIXELS: usize = CHART_W * CHART_H;
+pub const UPCOMING_NOW_X: usize = 96;
+pub const UPCOMING_WINDOW_M: f32 = 2000.0;
+const PAST_SPLIT_CAPACITY: usize = 120;
 const ELEV_GAIN_DEADBAND_M: f32 = 0.25;
 const ELEV_GAIN_MAX_STEP_M: f32 = 25.0;
 
@@ -259,6 +262,202 @@ impl RideHistory {
         }
         self.last_elapsed_s = Some(elapsed_s);
         reset
+    }
+
+    /// Renders a split 240×56 premultiplied BGRA elevation chart: left 40% (`0..NOW_X`) shows
+    /// softer recent ridden history and right 60% (`NOW_X..CHART_W`) shows crisp upcoming route
+    /// terrain across `window_m` on a single shared Y elevation scale.
+    ///
+    /// Falls back to [`render_elevation_grade_chart`] unchanged when fewer than 2 upcoming
+    /// samples are available or `upcoming_step_m == 0`.
+    pub fn render_elevation_with_upcoming(
+        &self,
+        out: &mut [u32],
+        upcoming_elev_dm: &[i16],
+        upcoming_step_m: u16,
+        window_m: f32,
+    ) {
+        if upcoming_elev_dm.len() < 2
+            || upcoming_step_m == 0
+            || !window_m.is_finite()
+            || window_m <= 0.0
+        {
+            render_elevation_grade_chart(self, out);
+            return;
+        }
+        assert!(out.len() >= CHART_PIXELS, "chart buffer too small");
+        let buf = &mut out[..CHART_PIXELS];
+        clear_chart_bg(buf);
+
+        let mut past = [HistorySample::default(); PAST_SPLIT_CAPACITY];
+        let skip = self.count.saturating_sub(PAST_SPLIT_CAPACITY);
+        let mut p_n = 0usize;
+        for s in self.iter_chronological().skip(skip) {
+            if p_n < PAST_SPLIT_CAPACITY {
+                past[p_n] = *s;
+                p_n += 1;
+            }
+        }
+
+        // Single shared Y range covering both past history and all upcoming terrain samples.
+        let mut min_e = f32::INFINITY;
+        let mut max_e = f32::NEG_INFINITY;
+        for s in &past[..p_n] {
+            if s.elev_m.is_finite() {
+                min_e = min_e.min(s.elev_m);
+                max_e = max_e.max(s.elev_m);
+            }
+        }
+        for &dm in upcoming_elev_dm {
+            let e = f32::from(dm) * 0.1;
+            if e.is_finite() {
+                min_e = min_e.min(e);
+                max_e = max_e.max(e);
+            }
+        }
+        if !min_e.is_finite() || !max_e.is_finite() {
+            return;
+        }
+
+        let raw_span = max_e - min_e;
+        let (e_lo, e_hi) = if raw_span < 10.0 {
+            let mid = (min_e + max_e) * 0.5;
+            (mid - 5.0, mid + 5.0)
+        } else {
+            let pad = raw_span * 0.12;
+            (min_e - pad, max_e + pad)
+        };
+        let e_span = (e_hi - e_lo).max(10.0);
+
+        let pad_top = 4.0f32;
+        let pad_bot = 2.0f32;
+        let plot_h = CHART_H as f32 - pad_top - pad_bot;
+        let y_base = CHART_H - 1 - pad_bot as usize;
+        let y_for_elev =
+            |e: f32| -> f32 { pad_top + plot_h * (1.0 - ((e - e_lo) / e_span).clamp(0.0, 1.0)) };
+
+        // Left side (0..NOW_X): recent ridden history right-aligned to NOW_X at softer opacity.
+        let now_x_f = UPCOMING_NOW_X as f32;
+        let x_step_past = now_x_f / (PAST_SPLIT_CAPACITY - 1) as f32;
+        let x_for_past = |i: usize| -> f32 { now_x_f - (p_n - 1 - i) as f32 * x_step_past };
+        let mute_grade = |r: u8, g: u8, b: u8| -> (u8, u8, u8) {
+            (
+                ((u16::from(r) + 0x94) / 2) as u8,
+                ((u16::from(g) + 0xA3) / 2) as u8,
+                ((u16::from(b) + 0xB8) / 2) as u8,
+            )
+        };
+
+        if p_n == 1 {
+            let y = y_for_elev(past[0].elev_m);
+            let (r, g, b) = grade_color_rgb(past[0].grade_pct);
+            let (mr, mg, mb) = mute_grade(r, g, b);
+            let start_x = UPCOMING_NOW_X.saturating_sub(4);
+            for px in start_x..UPCOMING_NOW_X {
+                fill_vertical_gradient_column(buf, px, y, y_base, r, g, b, 51, 8);
+            }
+            draw_aa_line(buf, start_x as f32, y, now_x_f, y, 1.3, mr, mg, mb, 165);
+        } else if p_n >= 2 {
+            let x_first = x_for_past(0);
+            let px_start = x_first.floor().clamp(0.0, (UPCOMING_NOW_X - 1) as f32) as usize;
+            for px in px_start..UPCOMING_NOW_X {
+                let u = ((p_n - 1) as f32 - (now_x_f - px as f32) / x_step_past)
+                    .clamp(0.0, (p_n - 1) as f32);
+                let lo = u.floor() as usize;
+                let hi = (lo + 1).min(p_n - 1);
+                let t = u - lo as f32;
+                let e = past[lo].elev_m + (past[hi].elev_m - past[lo].elev_m) * t;
+                let g = past[lo].grade_pct + (past[hi].grade_pct - past[lo].grade_pct) * t;
+                let (r, gg, b) = grade_color_rgb(g);
+                fill_vertical_gradient_column(buf, px, y_for_elev(e), y_base, r, gg, b, 51, 8);
+            }
+            for i in 0..(p_n - 1) {
+                let x0 = x_for_past(i).max(0.0);
+                let x1 = x_for_past(i + 1);
+                if x1 < 0.0 {
+                    continue;
+                }
+                let y0 = y_for_elev(past[i].elev_m);
+                let y1 = y_for_elev(past[i + 1].elev_m);
+                let g_mid = (past[i].grade_pct + past[i + 1].grade_pct) * 0.5;
+                let (r, g, b) = grade_color_rgb(g_mid);
+                let (mr, mg, mb) = mute_grade(r, g, b);
+                draw_aa_line(buf, x0, y0, x1, y1, 1.3, mr, mg, mb, 165);
+            }
+        }
+
+        // Right side (NOW_X..CHART_W): single-pass column fill + crisp AA ridge for upcoming route.
+        let step_m = f32::from(upcoming_step_m);
+        let up_len = upcoming_elev_dm.len();
+        let upcoming_total_m = (up_len - 1) as f32 * step_m;
+        let right_span_px = (CHART_W - 1 - UPCOMING_NOW_X) as f32;
+
+        for px in UPCOMING_NOW_X..CHART_W {
+            let d = ((px - UPCOMING_NOW_X) as f32 / right_span_px) * window_m;
+            if d > upcoming_total_m {
+                break;
+            }
+            let u = (d / step_m).clamp(0.0, (up_len - 1) as f32);
+            let lo = (u.floor() as usize).min(up_len - 2);
+            let hi = lo + 1;
+            let t = u - lo as f32;
+            let e0 = f32::from(upcoming_elev_dm[lo]) * 0.1;
+            let e1 = f32::from(upcoming_elev_dm[hi]) * 0.1;
+            let e = e0 + (e1 - e0) * t;
+            let grade_pct = ((e1 - e0) / step_m) * 100.0;
+            let (r, g, b) = grade_color_rgb(grade_pct);
+            fill_vertical_gradient_column(buf, px, y_for_elev(e), y_base, r, g, b, 96, 16);
+        }
+
+        for i in 0..(up_len - 1) {
+            let d0 = i as f32 * step_m;
+            if d0 >= window_m {
+                break;
+            }
+            let mut d1 = (i + 1) as f32 * step_m;
+            let e0 = f32::from(upcoming_elev_dm[i]) * 0.1;
+            let mut e1 = f32::from(upcoming_elev_dm[i + 1]) * 0.1;
+            let grade_pct = ((e1 - e0) / step_m) * 100.0;
+            if d1 > window_m {
+                let t = ((window_m - d0) / step_m).clamp(0.0, 1.0);
+                e1 = e0 + (e1 - e0) * t;
+                d1 = window_m;
+            }
+            let x0 = now_x_f + (d0 / window_m) * right_span_px;
+            let x1 = now_x_f + (d1 / window_m) * right_span_px;
+            let (r, g, b) = grade_color_rgb(grade_pct);
+            draw_aa_line(buf, x0, y_for_elev(e0), x1, y_for_elev(e1), 1.6, r, g, b, 245);
+        }
+
+        // Subtle finish tick when remaining route ends before the edge of the window.
+        if upcoming_total_m < window_m - 1.0 {
+            let end_x = (now_x_f + (upcoming_total_m / window_m) * right_span_px)
+                .round()
+                .clamp(now_x_f, (CHART_W - 1) as f32) as usize;
+            for py in (pad_top as usize)..=y_base {
+                if (py / 2) % 2 == 0 {
+                    blend_pixel(buf, end_x, py, 0xE2, 0xE8, 0xF0, 150);
+                }
+            }
+        }
+
+        // Crisp 1px vertical light-slate cursor line at NOW_X + bright 3x3 live dot.
+        for py in (pad_top as usize)..=y_base {
+            blend_pixel(buf, UPCOMING_NOW_X, py, 0xCB, 0xD5, 0xE1, 170);
+        }
+        let rider_e = f32::from(upcoming_elev_dm[0]) * 0.1;
+        let dot_y = y_for_elev(rider_e).round().clamp(1.0, (CHART_H - 2) as f32) as usize;
+        fill_rect(
+            buf,
+            UPCOMING_NOW_X - 1,
+            dot_y - 1,
+            3,
+            3,
+            0xF8,
+            0xFA,
+            0xFC,
+            255,
+        );
     }
 }
 
@@ -995,6 +1194,111 @@ mod tests {
                 assert_eq!(
                     px, expected,
                     "elevation chart vertical banding at ({x}, {y}): got {px:#010x}, expected {expected:#010x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn render_elevation_with_upcoming_fallback_climb_finish_and_no_striping() {
+        let mut h = RideHistory::new();
+        for i in 0..80 {
+            h.push(
+                HistorySample {
+                    power_w: 220.0,
+                    hr_bpm: 145.0,
+                    elev_m: 10.0 + i as f32 * 0.1,
+                    grade_pct: 1.0,
+                },
+                true,
+            );
+        }
+
+        // Empty / 1-sample / zero-step fall back to render_elevation_grade_chart identically.
+        let mut base = vec![0u32; CHART_PIXELS];
+        let mut out = vec![0u32; CHART_PIXELS];
+        render_elevation_grade_chart(&h, &mut base);
+        for (samples, step) in [
+            (&[][..], 50u16),
+            (&[180i16][..], 50u16),
+            (&[180i16, 190, 200][..], 0u16),
+        ] {
+            h.render_elevation_with_upcoming(&mut out, samples, step, UPCOMING_WINDOW_M);
+            assert_eq!(out, base, "fallback must match render_elevation_grade_chart byte-for-byte");
+        }
+
+        // Steep upcoming climb (10% grade: +5.0 m per 50 m step -> +200 m over 2 km).
+        let climb_dm: Vec<i16> = (0i16..41).map(|i| 180 + i * 50).collect();
+        h.render_elevation_with_upcoming(&mut out, &climb_dm, 50, UPCOMING_WINDOW_M);
+        let bg = pack_premul_bgra(BG_R, BG_G, BG_B, BG_A);
+        // Live dot at NOW_X near bottom of plot (shared range puts 10 m..218 m across plot height).
+        let dot_col_count = (0..CHART_H)
+            .filter(|&y| out[y * CHART_W + UPCOMING_NOW_X] == pack_premul_bgra(0xF8, 0xFA, 0xFC, 255))
+            .count();
+        assert_eq!(dot_col_count, 3, "expected crisp 3px tall live dot at NOW_X");
+        // Steep red fill pixels should appear on the right half (grade >= 8%).
+        let mut red_dom_right = 0usize;
+        for y in 4..(CHART_H - 3) {
+            for x in (UPCOMING_NOW_X + 10)..CHART_W {
+                let p = out[y * CHART_W + x];
+                if p != bg {
+                    let r = (p >> 16) & 0xFF;
+                    let g = (p >> 8) & 0xFF;
+                    if r > g + 25 {
+                        red_dom_right += 1;
+                    }
+                }
+            }
+        }
+        assert!(red_dom_right > 100, "expected steep red climb fill on right half, got {red_dom_right}");
+
+        // Short remaining finish (600 m left -> ends well before CHART_W - 1).
+        let short_dm: Vec<i16> = (0i16..13).map(|i| 180 + i * 10).collect();
+        let mut short_buf = vec![0u32; CHART_PIXELS];
+        h.render_elevation_with_upcoming(&mut short_buf, &short_dm, 50, UPCOMING_WINDOW_M);
+        // Columns far past finish (e.g. x=200) must stay untouched background (excluding gridlines).
+        let end_x = (UPCOMING_NOW_X as f32 + (600.0 / UPCOMING_WINDOW_M) * (CHART_W - 1 - UPCOMING_NOW_X) as f32)
+            .round() as usize;
+        assert!(end_x < 160);
+        let tick_pixels = (4..(CHART_H - 2))
+            .filter(|&y| short_buf[y * CHART_W + end_x] != bg)
+            .count();
+        assert!(tick_pixels > 10, "expected finish tick at x={end_x}, got {tick_pixels} pixels");
+        for y in [30usize, 36, 46, 50] {
+            assert_eq!(short_buf[y * CHART_W + 200], bg, "expected blank bg past finish at (200, {y})");
+        }
+
+        // Flat constant history + flat constant upcoming span -> zero vertical striping on interior rows.
+        let mut flat_h = RideHistory::new();
+        for _ in 0..PAST_SPLIT_CAPACITY {
+            flat_h.push(
+                HistorySample {
+                    power_w: 200.0,
+                    hr_bpm: 130.0,
+                    elev_m: 100.0,
+                    grade_pct: 0.0,
+                },
+                true,
+            );
+        }
+        let flat_dm = vec![1000i16; 41];
+        let mut flat_buf = vec![0u32; CHART_PIXELS];
+        flat_h.render_elevation_with_upcoming(&mut flat_buf, &flat_dm, 50, UPCOMING_WINDOW_M);
+        for y in [36usize, 44, 48, 52] {
+            let left_expected = flat_buf[y * CHART_W + 10];
+            for x in 1..(UPCOMING_NOW_X - 2) {
+                assert_eq!(
+                    flat_buf[y * CHART_W + x],
+                    left_expected,
+                    "past vertical banding at ({x}, {y})"
+                );
+            }
+            let right_expected = flat_buf[y * CHART_W + UPCOMING_NOW_X + 10];
+            for x in (UPCOMING_NOW_X + 2)..(CHART_W - 1) {
+                assert_eq!(
+                    flat_buf[y * CHART_W + x],
+                    right_expected,
+                    "upcoming vertical banding at ({x}, {y})"
                 );
             }
         }

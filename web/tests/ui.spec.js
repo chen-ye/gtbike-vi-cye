@@ -1054,7 +1054,7 @@ test('multi-client WebBT ownership, remote release, and tab-close cleanup', asyn
   expect(errors).toEqual([]);
 });
 
-test('Routes builder, snap/save/activate/delete, Course-Mode distance cell, and egocentric minimap', async ({
+test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and egocentric minimap', async ({
   page,
 }) => {
   /** @type {string[]} */
@@ -1078,7 +1078,8 @@ test('Routes builder, snap/save/activate/delete, Course-Mode distance cell, and 
   await expect(page.locator('body')).not.toContainText('NODES');
   await expect(page.getByTestId('route-profile-chart')).toBeHidden();
 
-  // Click three points on the full-bleed interactive map to build and snap a route.
+  // Starts in calm view mode: clicking the map must NOT drop pins.
+  await expect(page.getByTestId('routes-view-bar')).toBeVisible();
   const mapEl = page.locator('.routes-svg-canvas');
   const box = await mapEl.boundingBox();
   expect(box).not.toBeNull();
@@ -1086,20 +1087,30 @@ test('Routes builder, snap/save/activate/delete, Course-Mode distance cell, and 
     expect(box.width).toBeGreaterThanOrEqual(1200);
     expect(box.height).toBeGreaterThanOrEqual(650);
     await page.mouse.click(box.x + box.width * 0.38, box.y + box.height * 0.42);
+  }
+  await expect(page.locator('.svg-anchor-handle')).toHaveCount(0);
+
+  // Enter edit mode via New Route and plot three points on the full-bleed interactive map.
+  await page.getByTestId('btn-new-route').click();
+  await expect(page.getByTestId('routes-view-bar')).toHaveCount(0);
+  await expect(page.getByTestId('btn-exit-edit')).toBeVisible();
+  if (box) {
+    await page.mouse.click(box.x + box.width * 0.38, box.y + box.height * 0.42);
     await page.mouse.click(box.x + box.width * 0.52, box.y + box.height * 0.48);
     await page.mouse.click(box.x + box.width * 0.62, box.y + box.height * 0.56);
   }
 
   await expect(page.getByTestId('route-profile-stats')).toBeVisible();
-  await expect(page.getByTestId('course-points-list')).toBeVisible();
-  await expect(page.getByTestId('course-point-0')).toContainText('Start');
-  await expect(page.getByTestId('course-point-2')).toContainText('Finish');
+  await expect(page.getByTestId('route-points-section')).toContainText('ROUTE POINTS');
+  await expect(page.getByTestId('route-points-list')).toBeVisible();
+  await expect(page.getByTestId('route-point-0')).toContainText('Start');
+  await expect(page.getByTestId('route-point-2')).toContainText('Finish');
 
-  // Exercise Course Points reorder and single-point removal.
+  // Exercise Route Points reorder and single-point removal.
   await page.getByTestId('btn-point-up-2').click();
   await page.getByTestId('btn-point-remove-1').click();
-  await expect(page.getByTestId('course-point-2')).toHaveCount(0);
-  await expect(page.getByTestId('course-point-1')).toContainText('Finish');
+  await expect(page.getByTestId('route-point-2')).toHaveCount(0);
+  await expect(page.getByTestId('route-point-1')).toContainText('Finish');
 
   // Toggle Loop and Reverse switches cleanly.
   await page.getByTestId('seg-route-loop').getByRole('button', { name: 'Loop' }).click();
@@ -1117,15 +1128,15 @@ test('Routes builder, snap/save/activate/delete, Course-Mode distance cell, and 
   await expect(page.getByTestId('val-power')).toBeVisible();
   await page.getByTestId('nav-routes').click();
   await expect(page.getByTestId('input-route-name')).toHaveValue('Vice Beach Test Loop');
-  await expect(page.getByTestId('course-point-0')).toContainText('Start');
-  await expect(page.getByTestId('course-point-1')).toContainText('Finish');
+  await expect(page.getByTestId('route-point-0')).toContainText('Start');
+  await expect(page.getByTestId('route-point-1')).toContainText('Finish');
   await expect(page.getByTestId('route-profile-stats')).toBeVisible();
 
   await page.reload();
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
   await expect(page.getByTestId('input-route-name')).toHaveValue('Vice Beach Test Loop');
-  await expect(page.getByTestId('course-point-0')).toContainText('Start');
-  await expect(page.getByTestId('course-point-1')).toContainText('Finish');
+  await expect(page.getByTestId('route-point-0')).toContainText('Start');
+  await expect(page.getByTestId('route-point-1')).toContainText('Finish');
   await expect(page.getByTestId('route-profile-stats')).toBeVisible();
 
   // Save the route -> appears in Saved Routes selector with 2D shape silhouette.
@@ -1133,12 +1144,22 @@ test('Routes builder, snap/save/activate/delete, Course-Mode distance cell, and 
   await expect(page.getByTestId('saved-routes-list')).toContainText('Vice Beach Test Loop');
   await expect(page.locator('.route-shape-thumb').first()).toBeVisible();
 
-  // Start the route -> pins active route in Saved Routes (no duplicate banner), shows Course-Mode Distance Cell on #ride.
+  // Start the route -> pins active route in Saved Routes (no duplicate banner), shows progress bar.
   const startBtn = page.locator('[data-testid^="btn-route-start-"]').first();
   await startBtn.click();
   await expect(page.getByTestId('routes-active-banner')).toHaveCount(0);
   await expect(page.getByTestId('routes-active-progress')).toBeVisible();
+  await expect(page.getByTestId('route-active-progress-bar')).toBeVisible();
   await expect(page.getByTestId('saved-routes-list')).toContainText('Vice Beach Test Loop');
+
+  // Exit edit mode via Done -> view mode shows live rider progress cursor on active route profile.
+  await page.getByTestId('btn-exit-edit').click();
+  await expect(page.getByTestId('routes-view-bar')).toBeVisible();
+  await expect(page.getByTestId('route-profile-progress-cursor')).toBeVisible();
+  const storedAfterDone = await page.evaluate(() =>
+    window.localStorage.getItem('gtbikevi.routeDraft.v1'),
+  );
+  expect(storedAfterDone).toBeNull();
 
   // Mobile #routes: Elevation Profile docks visibly between map and sheet inside 844px viewport.
   await page.setViewportSize({ width: 390, height: 844 });
@@ -1160,7 +1181,7 @@ test('Routes builder, snap/save/activate/delete, Course-Mode distance cell, and 
   await expect(page.getByTestId('val-distance-left')).toContainText('left');
   await expect(page.getByTestId('val-route-wp')).toContainText('WP 1/');
   await expect(page.getByTestId('val-route-wp')).toContainText('LOOP');
-  await expect(page.getByTestId('course-sparkline')).toBeVisible();
+  await expect(page.getByTestId('route-sparkline')).toBeVisible();
 
   // Flip LCD to Map Page -> egocentric minimap fills LCD with live route overlay strip.
   await page.getByTestId('btn-toggle-page').click();
@@ -1169,7 +1190,7 @@ test('Routes builder, snap/save/activate/delete, Course-Mode distance cell, and 
   await page.getByTestId('btn-toggle-page').click();
   await expect(page.getByTestId('ride-minimap')).toBeHidden();
 
-  // Verify zero horizontal overflow on Course-Mode #ride at 390x844 mobile.
+  // Verify zero horizontal overflow on Route-Mode #ride at 390x844 mobile.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(100);
   const mobileOverflow = await page.evaluate(
@@ -1182,8 +1203,23 @@ test('Routes builder, snap/save/activate/delete, Course-Mode distance cell, and 
   await page.getByTestId('btn-hud-stop-route').click();
   await expect(page.getByTestId('hud-route-name')).toBeHidden();
 
-  // Return to #routes and exercise 2-step guarded Delete.
+  // Return to #routes and verify Edit enters edit mode, Clear stays in edit mode, and Delete works.
   await page.getByTestId('nav-routes').click();
+  await page.locator('[data-testid^="btn-route-load-"]').first().click();
+  await expect(page.getByTestId('btn-exit-edit')).toBeVisible();
+  await expect(page.getByTestId('input-route-name')).toHaveValue('Vice Beach Test Loop');
+
+  // Clicking Clear explicitly wipes the persisted draft route while staying in edit mode.
+  await page.getByTestId('btn-route-clear').click();
+  await expect(page.getByTestId('btn-exit-edit')).toBeVisible();
+  await expect(page.getByTestId('route-points-list')).toHaveCount(0);
+  await expect(page.getByTestId('route-profile-chart')).toBeHidden();
+  const storedDraft = await page.evaluate(() =>
+    window.localStorage.getItem('gtbikevi.routeDraft.v1'),
+  );
+  expect(storedDraft).toBeNull();
+
+  // Exercise 2-step guarded Delete.
   const deleteBtn = page.locator('[data-testid^="btn-route-delete-"]').first();
   await deleteBtn.click();
   const cancelBtn = page.locator('[data-testid^="btn-route-delete-cancel-"]').first();
@@ -1196,14 +1232,8 @@ test('Routes builder, snap/save/activate/delete, Course-Mode distance cell, and 
   await confirmBtn.click();
   await expect(page.getByTestId('saved-routes-empty')).toBeVisible();
 
-  // Clicking Clear explicitly wipes the persisted draft route and removes localStorage key.
-  await page.getByTestId('btn-route-clear').click();
-  await expect(page.getByTestId('course-points-list')).toHaveCount(0);
-  await expect(page.getByTestId('route-profile-chart')).toBeHidden();
-  const storedDraft = await page.evaluate(() =>
-    window.localStorage.getItem('gtbikevi.routeDraft.v1'),
-  );
-  expect(storedDraft).toBeNull();
+  await page.getByTestId('btn-exit-edit').click();
+  await expect(page.getByTestId('routes-view-bar')).toBeVisible();
 
   expect(errors).toEqual([]);
 });
@@ -1227,6 +1257,9 @@ test('Routes drag anchor then click appends third point cleanly', async ({ page 
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
   await expect(page.getByTestId('routes-svg-map')).toBeVisible();
 
+  // Enter edit mode before plotting.
+  await page.getByTestId('btn-new-route').click();
+
   const mapEl = page.locator('.routes-svg-canvas');
   const box = await mapEl.boundingBox();
   expect(box).not.toBeNull();
@@ -1235,9 +1268,9 @@ test('Routes drag anchor then click appends third point cleanly', async ({ page 
   // Plot 2 points on the map.
   await page.mouse.click(box.x + box.width * 0.4, box.y + box.height * 0.44);
   await page.mouse.click(box.x + box.width * 0.56, box.y + box.height * 0.5);
-  await expect(page.getByTestId('course-point-0')).toBeVisible();
-  await expect(page.getByTestId('course-point-1')).toBeVisible();
-  await expect(page.getByTestId('course-point-2')).toHaveCount(0);
+  await expect(page.getByTestId('route-point-0')).toBeVisible();
+  await expect(page.getByTestId('route-point-1')).toBeVisible();
+  await expect(page.getByTestId('route-point-2')).toHaveCount(0);
 
   // Drag point 1 (index 0) to a new position and verify it actually moved.
   const handle0 = page.locator('.svg-anchor-handle').first();
@@ -1258,8 +1291,8 @@ test('Routes drag anchor then click appends third point cleanly', async ({ page 
   // Wait past the 250 ms just-committed cooldown, then click the map to append point 3.
   await page.waitForTimeout(300);
   await page.mouse.click(box.x + box.width * 0.66, box.y + box.height * 0.58);
-  await expect(page.getByTestId('course-point-2')).toBeVisible();
-  await expect(page.getByTestId('course-point-2')).toContainText('Finish');
+  await expect(page.getByTestId('route-point-2')).toBeVisible();
+  await expect(page.getByTestId('route-point-2')).toContainText('Finish');
 
   expect(errors).toEqual([]);
 });
@@ -1420,6 +1453,7 @@ test('Routes road-graph overlay toggle caches payload, shows legend, and renders
   expect(roadsFetches).toBe(1);
 
   // Plot two points -> Elevation profile card displays surface strip and summary breakdown.
+  await page.getByTestId('btn-new-route').click();
   const mapEl = page.locator('.routes-svg-canvas');
   const box = await mapEl.boundingBox();
   expect(box).not.toBeNull();
@@ -1594,6 +1628,66 @@ test('Advanced settings accordion patches fields over WS and At Last Ride Pos re
   await expect
     .poll(() => sentActions.some((a) => a.action === 'respawn_at_last_pos' && a.bike_index === 1))
     .toBe(true);
+
+  expect(errors).toEqual([]);
+});
+
+test('Upcoming 2 km terrain profile renders in #ride Band 3 when active route includes upcoming_elev_m', async ({
+  page,
+}) => {
+  /** @type {string[]} */
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      errors.push(msg.text());
+    }
+  });
+
+  await page.routeWebSocket('**/ws', (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((msg) => {
+      if (typeof msg === 'string') {
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed?.type !== 'welcome' && parsed?.type !== 'sensor_released') {
+            parsed.history = [
+              { power_w: 200, hr_bpm: 138, elev_m: 12, grade_pct: 1.5 },
+              { power_w: 215, hr_bpm: 141, elev_m: 16, grade_pct: 2.0 },
+              { power_w: 230, hr_bpm: 145, elev_m: 20, grade_pct: 2.5 },
+            ];
+            parsed.active_route = {
+              id: 'upcoming-demo',
+              name: 'Key Biscayne Climb',
+              current_wp: 1,
+              total_wps: 4,
+              distance_done_m: 600,
+              distance_remaining_m: 2400,
+              total_distance_m: 3000,
+              distance_to_next_m: 350,
+              loop_route: false,
+              reverse: false,
+              finished: false,
+              profile_samples: [40, 80, 120, 180, 220],
+              upcoming_step_m: 500,
+              upcoming_elev_m: [20, 32, 48, 56, 62],
+            };
+            ws.send(JSON.stringify(parsed));
+            return;
+          }
+        } catch {
+          // Pass through unmodified.
+        }
+      }
+      ws.send(msg);
+    });
+  });
+
+  await page.goto('/#ride');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('chart-elev-grade')).toHaveAttribute('data-has-upcoming', 'true');
+  await expect(page.getByTestId('elev-chart-upcoming')).toContainText('NEXT 2.0 km');
+  await expect(page.getByTestId('elev-chart-upcoming')).toContainText('Δ 50 m');
 
   expect(errors).toEqual([]);
 });

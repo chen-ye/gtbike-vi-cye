@@ -1,6 +1,6 @@
 //! GTBikeVI ViceHook plugin (`GTBikeVI.asi`).
 //!
-//! Thin in-game adapter that communicates with `gtbikevi-bridge` over localhost UDP (Protocol v5):
+//! Thin in-game adapter that communicates with `gtbikevi-bridge` over localhost UDP (Protocol v6):
 //! - Receives `BridgeToPlugin::{Command, Route, SpawnAt}` on `127.0.0.1:47610`
 //! - Sends `PluginToBridge::Telemetry` to `127.0.0.1:47611` at ~20 Hz
 //! - Spawns GTA VI bicycles (`tribike`, `scorcher`, `erode`, `cruiser`, `bmx`)

@@ -1040,11 +1040,16 @@ export class GtbApp extends LitElement {
   }
 
   /**
-   * Inline SVG 5-minute Elevation + Grade profile mirroring `crates/plugin/src/charts.rs`.
+   * Inline SVG Elevation + Grade profile.
+   * When an active route supplies `upcoming_elev_m` + `upcoming_step_m`, splits at `NOW_X`
+   * (40% recent ridden history on the left, 60% upcoming 2 km terrain on the right) using one
+   * shared Y elevation range so there is zero jump at `NOW_X`.
+   * Otherwise renders the classic 5-minute past profile mirroring `crates/plugin/src/charts.rs`.
    * @param {HistorySample[]} samples
    * @param {boolean} isImperial
+   * @param {ActiveRouteSummary | null} [activeRoute]
    */
-  #renderElevGradeChart(samples, isImperial) {
+  #renderElevGradeChart(samples, isImperial, activeRoute = null) {
     const W = 420;
     const H = 96;
     const padTop = 24;
@@ -1054,6 +1059,202 @@ export class GtbApp extends LitElement {
     const plotH = H - padTop - padBot;
     const yBase = H - padBot;
     const n = samples.length;
+    const elevUnit = isImperial ? 'ft' : 'm';
+
+    const rawUpcoming = activeRoute?.upcoming_elev_m;
+    const upcomingStepM = activeRoute?.upcoming_step_m ?? 0;
+    const hasUpcoming =
+      Boolean(activeRoute) &&
+      Array.isArray(rawUpcoming) &&
+      rawUpcoming.length >= 2 &&
+      Number.isFinite(upcomingStepM) &&
+      upcomingStepM > 0;
+
+    if (hasUpcoming && rawUpcoming) {
+      const windowM = 2000;
+      const nowX = Math.round(padLeft + 0.4 * (W - padLeft - padRight));
+      const leftW = nowX - padLeft;
+      const rightW = W - padRight - nowX;
+
+      /** @type {Array<{ d: number; elev: number }>} */
+      const upcomingSamples = [];
+      for (let i = 0; i < rawUpcoming.length; i += 1) {
+        const e = rawUpcoming[i];
+        if (!Number.isFinite(e)) continue;
+        const d = i * upcomingStepM;
+        if (d > windowM) {
+          const prev = upcomingSamples.at(-1);
+          if (prev && prev.d < windowM && d > prev.d) {
+            const t = (windowM - prev.d) / (d - prev.d);
+            upcomingSamples.push({ d: windowM, elev: prev.elev + (e - prev.elev) * t });
+          }
+          break;
+        }
+        upcomingSamples.push({ d, elev: e });
+      }
+
+      if (upcomingSamples.length >= 2) {
+        let minE = Number.POSITIVE_INFINITY;
+        let maxE = Number.NEGATIVE_INFINITY;
+        for (const s of samples) {
+          if (Number.isFinite(s.elev_m)) {
+            if (s.elev_m < minE) minE = s.elev_m;
+            if (s.elev_m > maxE) maxE = s.elev_m;
+          }
+        }
+        for (const u of upcomingSamples) {
+          if (u.elev < minE) minE = u.elev;
+          if (u.elev > maxE) maxE = u.elev;
+        }
+
+        const hasElev = Number.isFinite(minE) && Number.isFinite(maxE);
+        const rawSpan = hasElev ? maxE - minE : 0;
+        let eLo = -5;
+        let eHi = 5;
+        if (hasElev) {
+          if (rawSpan < 10) {
+            const mid = (minE + maxE) * 0.5;
+            eLo = mid - 5;
+            eHi = mid + 5;
+          } else {
+            const pad = rawSpan * 0.14;
+            eLo = minE - pad;
+            eHi = maxE + pad;
+          }
+        }
+        const eSpan = Math.max(10, eHi - eLo);
+        /** @param {number} e */
+        const yForElev = (e) => padTop + plotH * (1 - Math.max(0, Math.min(1, (e - eLo) / eSpan)));
+
+        const pastSlots = Math.min(HISTORY_CAPACITY, Math.max(n, 24));
+        const pastStep = leftW / Math.max(1, pastSlots - 1);
+        /** @param {number} i */
+        const xForPastIdx = (i) => nowX - (n - 1 - i) * pastStep;
+        /** @type {Array<{ x: number; y: number }>} */
+        const pastPts = [];
+        for (let i = 0; i < n; i += 1) {
+          pastPts.push({ x: xForPastIdx(i), y: yForElev(samples[i].elev_m) });
+        }
+        const pastRuns = buildColoredRuns(
+          pastPts,
+          (i) => gradeColor((samples[i].grade_pct + samples[i + 1].grade_pct) * 0.5),
+          yBase,
+        );
+
+        const upcomingPts = upcomingSamples.map((u) => ({
+          x: nowX + (u.d / windowM) * rightW,
+          y: yForElev(u.elev),
+        }));
+        const upcomingRuns = buildColoredRuns(
+          upcomingPts,
+          (i) => {
+            const dd = Math.max(1, upcomingSamples[i + 1].d - upcomingSamples[i].d);
+            const dz = upcomingSamples[i + 1].elev - upcomingSamples[i].elev;
+            return gradeColor((dz / dd) * 100);
+          },
+          yBase,
+        );
+
+        const upcomingEndD = upcomingSamples[upcomingSamples.length - 1].d;
+        const stopsBeforeWindow = upcomingEndD < windowM - 1;
+        const finishX = nowX + (upcomingEndD / windowM) * rightW;
+
+        const nowY = yForElev(upcomingSamples[0].elev);
+        const nowDd = Math.max(1, upcomingSamples[1].d - upcomingSamples[0].d);
+        const nowDz = upcomingSamples[1].elev - upcomingSamples[0].elev;
+        const nowCol = gradeColor((nowDz / nowDd) * 100);
+
+        const shownWindowM = Math.min(windowM, upcomingEndD);
+        const distLabel = isImperial
+          ? `${(shownWindowM * M_TO_MI).toFixed(1)} mi`
+          : `${(shownWindowM / 1000).toFixed(1)} km`;
+        const spanVal = rawSpan * (isImperial ? M_TO_FT : 1);
+
+        return html`
+          <div class="chart-well" data-testid="chart-elev-grade" data-has-upcoming="true">
+            <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Recent and upcoming 2 km elevation and slope grade profile">
+              <defs>
+                <clipPath id="elev-past-clip">
+                  <rect x=${padLeft} y="0" width=${Math.max(0, nowX - padLeft)} height=${H} />
+                </clipPath>
+              </defs>
+              ${[0.25, 0.5, 0.75].map(
+                (frac) => svg`
+                  <line
+                    class="chart-gridline"
+                    x1="0"
+                    y1=${(padTop + plotH * frac).toFixed(1)}
+                    x2=${W}
+                    y2=${(padTop + plotH * frac).toFixed(1)}
+                  />
+                `,
+              )}
+              <g clip-path="url(#elev-past-clip)">
+                ${pastRuns.map(
+                  (run) => svg`
+                    <path d=${run.areaD} fill=${run.color} fill-opacity="0.14" />
+                    <path
+                      class="chart-stroke"
+                      d=${run.lineD}
+                      fill="none"
+                      stroke=${run.color}
+                      stroke-opacity="0.55"
+                      stroke-linejoin="round"
+                      stroke-linecap="round"
+                    />
+                  `,
+                )}
+              </g>
+              ${upcomingRuns.map(
+                (run) => svg`
+                  <path d=${run.areaD} fill=${run.color} fill-opacity="0.28" />
+                  <path
+                    class="chart-stroke"
+                    d=${run.lineD}
+                    fill="none"
+                    stroke=${run.color}
+                    stroke-linejoin="round"
+                    stroke-linecap="round"
+                  />
+                `,
+              )}
+              ${
+                stopsBeforeWindow
+                  ? svg`
+                      <line
+                        x1=${finishX.toFixed(1)}
+                        y1=${padTop}
+                        x2=${finishX.toFixed(1)}
+                        y2=${yBase}
+                        stroke="rgba(245, 158, 11, 0.58)"
+                        stroke-width="1"
+                        stroke-dasharray="3 2"
+                        vector-effect="non-scaling-stroke"
+                      />
+                    `
+                  : null
+              }
+              <line
+                x1=${nowX}
+                y1=${padTop}
+                x2=${nowX}
+                y2=${yBase}
+                stroke="rgba(226, 232, 240, 0.52)"
+                stroke-width="1"
+                vector-effect="non-scaling-stroke"
+              />
+            </svg>
+            <span
+              class="chart-dot"
+              style="left: ${((nowX / W) * 100).toFixed(2)}%; top: ${((nowY / H) * 100).toFixed(2)}%; --dot-color: ${nowCol}"
+              aria-hidden="true"
+            ></span>
+            <span class="chart-tag chart-tag-tl">ELEV / GRADE</span>
+            <span class="chart-tag chart-tag-tr" data-testid="elev-chart-upcoming">NEXT ${distLabel} · Δ ${spanVal.toFixed(0)} ${elevUnit}</span>
+          </div>
+        `;
+      }
+    }
 
     let minE = Number.POSITIVE_INFINITY;
     let maxE = Number.NEGATIVE_INFINITY;
@@ -1106,7 +1307,6 @@ export class GtbApp extends LitElement {
     const lastCol = n > 0 ? gradeColor(samples[n - 1].grade_pct) : '#cbd5e1';
 
     const spanVal = rawSpan * (isImperial ? M_TO_FT : 1);
-    const elevUnit = isImperial ? 'ft' : 'm';
 
     return html`
       <div class="chart-well" data-testid="chart-elev-grade">
@@ -1468,12 +1668,12 @@ export class GtbApp extends LitElement {
   }
 
   /**
-   * Background SVG elevation & progress sparkline behind the Course-Mode Distance cell.
+   * Background SVG elevation & progress sparkline behind the Route-Mode Distance cell.
    * Brighter sky-cyan on completed `0..progress`, muted slate on remaining `progress..1`.
    * @param {number[]} samples
    * @param {number} progress
    */
-  #renderCourseSparkline(samples, progress) {
+  #renderRouteSparkline(samples, progress) {
     const W = 240;
     const H = 64;
     const yTop = 26;
@@ -1495,21 +1695,21 @@ export class GtbApp extends LitElement {
 
     return html`
       <svg
-        class="course-sparkline"
-        data-testid="course-sparkline"
+        class="route-sparkline"
+        data-testid="route-sparkline"
         viewBox="0 0 ${W} ${H}"
         preserveAspectRatio="none"
         aria-hidden="true"
       >
         <defs>
-          <clipPath id="course-done-clip">
+          <clipPath id="route-done-clip">
             <rect x="0" y="0" width=${splitX.toFixed(1)} height=${H} />
           </clipPath>
-          <clipPath id="course-rem-clip">
+          <clipPath id="route-rem-clip">
             <rect x=${splitX.toFixed(1)} y="0" width=${(W - splitX).toFixed(1)} height=${H} />
           </clipPath>
         </defs>
-        <g clip-path="url(#course-done-clip)">
+        <g clip-path="url(#route-done-clip)">
           <path d=${areaD} fill="#38bdf8" fill-opacity="0.22" />
           <path
             d=${lineD}
@@ -1520,7 +1720,7 @@ export class GtbApp extends LitElement {
             vector-effect="non-scaling-stroke"
           />
         </g>
-        <g clip-path="url(#course-rem-clip)">
+        <g clip-path="url(#route-rem-clip)">
           <path d=${areaD} fill="#64748b" fill-opacity="0.14" />
           <path
             d=${lineD}
@@ -1765,7 +1965,7 @@ export class GtbApp extends LitElement {
                 </div>
               </div>
 
-              ${this.#renderElevGradeChart(history, isImperial)}
+              ${this.#renderElevGradeChart(history, isImperial, activeRoute)}
             </article>
           </div>
 
@@ -1794,12 +1994,12 @@ export class GtbApp extends LitElement {
             ${
               activeRoute
                 ? html`
-                    <article class="lcd-cell is-course" data-testid="cell-distance">
-                      ${this.#renderCourseSparkline(activeRoute.profile_samples, routeProgress)}
-                      <div class="cell-label-row course-fg">
+                    <article class="lcd-cell is-route" data-testid="cell-distance">
+                      ${this.#renderRouteSparkline(activeRoute.profile_samples, routeProgress)}
+                      <div class="cell-label-row route-fg">
                         <a
                           href="#routes"
-                          class="course-name-link"
+                          class="route-name-link"
                           data-testid="hud-route-name"
                           title=${`${activeRoute.name} — open Routes`}
                           @click=${(/** @type {Event} */ e) => this.#navigate('routes', e)}
@@ -1814,23 +2014,23 @@ export class GtbApp extends LitElement {
                           STOP
                         </button>
                       </div>
-                      <div class="lcd-val lcd-val-course course-fg" data-testid="val-distance">
+                      <div class="lcd-val lcd-val-route route-fg" data-testid="val-distance">
                         <span>${routeDoneVal.toFixed(1)}<span class="lcd-unit">${distUnit}</span></span>
-                        <span class="course-rem" data-testid="val-distance-left">
+                        <span class="route-rem" data-testid="val-distance-left">
                           ${activeRoute.finished ? 'DONE' : `${routeRemVal.toFixed(1)} left`}
                         </span>
                       </div>
-                      <div class="course-sub-row course-fg">
-                        <span class="lcd-sub course-wp" data-testid="val-route-wp">
+                      <div class="route-sub-row route-fg">
+                        <span class="lcd-sub route-wp" data-testid="val-route-wp">
                           ${
                             routeTotalWps > 0
                               ? `WP ${routeCurWp}/${routeTotalWps} · ${routeNextStr}${activeRoute.loop_route ? ' · LOOP' : ''}`
                               : activeRoute.loop_route
                                 ? 'LOOP'
-                                : 'COURSE'
+                                : 'ROUTE'
                           }
                         </span>
-                        <span class="lcd-sub course-time" data-testid="val-duration">
+                        <span class="lcd-sub route-time" data-testid="val-duration">
                           ${formatDuration(snap?.elapsed_s ?? 0)}
                         </span>
                       </div>
@@ -1919,7 +2119,7 @@ export class GtbApp extends LitElement {
                           activeRoute
                             ? html`
                                 <div class="map-hud-cell is-route">
-                                  <span class="map-hud-lbl">COURSE</span>
+                                  <span class="map-hud-lbl">ROUTE</span>
                                   <span class="map-hud-val">
                                     ${activeRoute.finished ? 'DONE' : `${routeRemVal.toFixed(1)} ${distUnit}`}
                                     ${routeTotalWps > 0 ? html`<span class="map-hud-unit">· WP ${routeCurWp}/${routeTotalWps}</span>` : null}
