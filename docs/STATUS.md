@@ -2,7 +2,7 @@
 
 Current implementation status, verification matrix, known limitations, and backlog for **GTBikeVI** on **GTA VI** (Xbox Series build `1.0.2.1`, PE timestamp `1794606036`) under **VODKA** + **ViceHook `0.29.2`**.
 
-Last updated: `2026-12-23` (matching commit `7b3be9a` on `main`).
+Last updated: `2026-12-24` (at commit `6ec76f8` on `main`).
 
 ---
 
@@ -17,35 +17,39 @@ Last updated: `2026-12-23` (matching commit `7b3be9a` on `main`).
 | `VH_HANDLING_SPEED_CAP` (`0x03F0_E258`) | Returned `ok=true` on `tribike`; held speed tightly to target without disabling AI steering. |
 | Native steering (`VEHICLE::SET_VEHICLE_STEER_BIAS`) | Live-verified with Elite `STERZO` Smart (`-17°..+33.7°`) and with `road_follower` autopilot. |
 | `road_follower` autopilot + pedaling animations | Verified carving 50° left / 90° right turns at `±0.01 rad` error with active pedaling via `vehiclePedal(VH_PEDAL_GAS, 0.4, 60)`. |
-| Metric / Imperial 2D HUD overlay | Synced via `cmd_flags::IMPERIAL_UNITS`; hotkey `\` toggles overlay. |
+| Concept B **WAHUU** 2D bike-computer HUD | Live-verified in GTA VI (`docs/assets/gtbikevi-ingame.jpg`): aspect-locked bezel, 7-LED FTP zone bar, 5-minute Power/HR and Elevation/Grade BGRA plots, metric/imperial sync (`cmd_flags::IMPERIAL_UNITS`), `Full / Compact / Minimal / Off` modes (`\` and `SET_HUD_MODE`), and dismount/fade/cinematic auto-hide. |
 | Real BLE Heart Rate (`0x180D`) | Live-verified with Garmin `fenix 7` (`70–76 BPM`). |
 | Real BLE Elite Sterzo Smart | Live-verified handshake, deadband/scale normalization, and steering response on `tribike`. |
-| Localhost UDP & hot-reload fallback | Zero stalls inside VODKA process; if `47610` is briefly held on hot reload, plugin falls back to an ephemeral port and bridge replies to the active telemetry source address. |
+| Localhost UDP v4 & hot-reload fallback | Zero stalls inside VODKA process; if `47610` is briefly held on hot reload, plugin falls back to an ephemeral port and bridge replies to the active telemetry source address. |
 
 ### Automated Unit & E2E Tested
 
 | Suite | Coverage |
 |---|---|
-| `cargo test --workspace` (**24 passed**) | `gtbikevi-protocol` (4): v2 `CommandPacket` / `TelemetryPacket` round-trip, `bike_idx` clamp, bad magic/version/truncation.<br>`gtbikevi-physics` (8): equilibrium speeds, inertia/auto-brake, `sync_external_decel`, trainer difficulty uphill-only scaling, Sterzo challenge formula, deadband/scale/damping, GPX 1.1 XML.<br>`gtbikevi-bridge` (12): FTMS `0x2AD2`/`0x11` & HR `0x2A37` parsing, `mock_ftms` forces physical trainer grade to `0%`, sensor precedence, WebBT ownership/takeover/stale cleanup, disconnected native target flag, patch validation/clamping. |
-| Web UI checks | Biome lint (`13 files`), `tsc --noEmit` (`0 errors`), Playwright E2E (**6 passed**): mock controls, Web Bluetooth FTMS/HRM/Sterzo handshake, insecure-context notice, responsive viewports, Bridge BLE scan/pick sync, multi-client WebBT ownership & cleanup. |
+| `cargo test --workspace` | **90 passed** (`0 failed`):<br>• `gtbikevi-bridge` (**36**): FTMS `0x2AD2`/`0x11` & HR `0x2A37` parsing, signed wind + surface $C_{rr}$ SIM encoding & immediate write triggers, `mock_ftms` 0% trainer fail-safe, sensor precedence & multi-client WebBT ownership, patch validation (`ftp_w`, `set_hud_mode`), durable `active-session.jsonl` (`SessionRecord::Route` & truncated-line recovery), `config.toml` atomic persistence (`sterzo_center_deg`, CLI override isolation), `service` CLI plan generation, `ActiveRouteRunner` lookahead/loop/reverse, route storage CRUD, cached `GET /api/map/roads` 5-class overlay JSON, surface breakdown persistence, and end-to-end `/api/routes/*`, `/api/map/*`, & `/api/ride/trail` HTTP tests.<br>• `gtbikevi-physics` (**20**): equilibrium speeds, dynamic `step_with_crr` + signed headwind/tailwind, inertia & 3 s zero-effort auto-brake, `sync_external_decel`, Sterzo challenge/deadband/scale, GPX 1.1 export/import + `wgs84_to_world` round-trip, `RecorderSnapshot` hydrate, synthetic + live 59,186-node Leonida `RoadGraph` A\* snapping & curved shape expansion, `road-meta.json` `edge_class`, `10×` rail A\* penalty, `SurfaceBreakdown`/`SurfaceSpan`, and `RoadOverlayLines`.<br>• `gtbikevi-plugin` (**26**): 7-zone Coggan FTP classification, premultiplied BGRA packing, single-pass zero-striping charts, `RideHistory` wraparound/reset/off-bike-climb guards, aspect-locked 16:9 & 21:9 WAHUU layout + course-mode `DIST` sparkline cell, `world_env` signed headwind + `phMaterialMgr` hysteresis, opt-in probes, and `CPathFind` road dumper binary round-trip.<br>• `gtbikevi-protocol` (**8**): v4 `serde`+`postcard` `BridgeToPlugin::{Command, Route}` & `PluginToBridge::Telemetry` envelopes, `HUD_MODE_MASK` (`0x3000`), 3-bit `surface` tier (`0xC080` exhaustive 20,480-combo zero-collision check), `surface::classify_material_name`, bad magic/version/truncation/trailing-byte rejection. |
+| Web UI unit, lint, & typecheck | Consolidated 3-tab **GTBikeVI** Web UI (`#ride` / `#routes` / `#settings`): Biome lint (`20 files`, 0 errors), strict `tsc --noEmit` (`checkJs`, 0 errors), and **23 Web unit tests** across `tests/ble-parsers.test.js`, `tests/route-model.test.js` (pure reactive `RouteDraft` / `RouteView` + `localStorage` draft persistence + surface summaries), and `tests/route-interaction.test.js` (5-state map interaction FSM). |
+| Playwright E2E (`web/tests/ui.spec.js`) | **9 E2E specs** covering Option A hardware console (Data / Egocentric Map / Pause screens, direct HUD mode, two-step Respawn popover, 0-CLS Reset Ride), Web Bluetooth FTMS/HRM/Sterzo handshake & `0x11` writeback, insecure-context guard, responsive zero-overflow layouts across `1280×800`, `820×900`, and `390×844`, Bridge BLE scan/pick sync, multi-client WebBT ownership/takeover, `#routes` builder + Course-Mode distance cell + egocentric minimap, anchor drag + click sequencing, and **Roads** vector surface overlay caching, legend, and route surface breakdown. |
+| Windows user service + Tailscale Service + `road-meta.json` | Verified `gtbikevi-bridge service install --tailscale-service svc:gtbikevi` (`GTBikeVI-Bridge` per-user `AtLogOn` Scheduled Task via `conhost --headless`), localhost & tailnet HTTPS reachability, 59,186-node Leonida graph A\* snapping via `POST /api/routes/snap`, and `uv run python scripts/build-road-meta.py --validate-only` passing all 59,186 nodes (`820.3 KiB`, 0 unmatched, max match distance `< 0.01 m`). |
 | Release build | `cargo build --release -p gtbikevi-bridge -p gtbikevi-plugin` — **0 warnings**. |
 
 ### Untested Live in Game
 
-- **Physical FTMS (`0x1826`) smart trainer ride:** Live power/cadence stream and SIM mode `0x11` grade/resistance feel against real Leonida climbs and descents.
+- **Newest multi-waypoint route & vector overlay tweaks in game:** Road-snapped route targeting (`BridgeToPlugin::Route`), ViceHook `mapMarkerAdd`/`Move`/`Remove` minimap pin, Course-Mode WAHUU `DIST` sparkline, and rail-penalized routes generated with `road-meta.json` are automated-tested and deployed; pending a full live ride-through check in GTA VI.
+- **Surface-material $C_{rr}$ & live signed headwind (`world_env.rs`):** End-to-end live `phMaterialMgr` material classification (8 tiers in `tel_flags` `0xC080`), 3D wind vector dot-product headwind/tailwind, `VirtualTrainer::step_with_crr`, and immediate FTMS `0x11` resistance writes are deployed and unit-tested; pending live ride-feel verification across asphalt, dirt, grass, gravel, mud, and sand.
+- **3 s zero-effort coast-to-brake & slope hold:** `auto_brake_timeout_s = 3.0` and `VH_PEDAL_BRAKE` standstill hold on steep Leonida grades.
+- **Phone/tablet Web Bluetooth over Tailscale HTTPS:** Live Web Bluetooth pairing from a remote phone or tablet over tailnet HTTPS still needs an in-hand test.
+- **Physical FTMS (`0x1826`) smart trainer ride:** Live power/cadence stream and SIM mode `0x11` grade, wind, and $C_{rr}$ resistance feel against Leonida climbs and descents.
 - **Non-`tribike` bicycle models:** `scorcher`, `erode`, `cruiser`, `bmx` (spawning, handling, `VH_HANDLING_SPEED_CAP`, AI steering, and pedaling animation).
 - **ViceHook pipe steering (`pad LX`) live ride:** Implemented and requires `[pipe] on = 1` in `ViceHook.ini` plus a game restart.
-- **Sustained `native_ai` obstacle/traffic weaving (`0x023C`):** Confirmed waypoint routing, braking, and wander transition; crowded intersections and ped avoidance still merit longer live testing.
-- **Zero-watt coast-to-stop & slope hold:** `VH_PEDAL_BRAKE` standstill behavior on steep grades.
+- **Sustained `native_ai` obstacle/traffic weaving (`0x023C`):** Waypoint routing, arrival braking, and wander transition are live-verified; crowded intersections and ped avoidance merit longer live testing.
 
 ### Backlog / Not Yet Built
 
-- **Multi-waypoint GPX courses:** Load a `.gpx` route and step through intermediate waypoints (like GTBikeV Courses) for exact route-following instead of relying on GTA's pathfinder.
+- **Binary road-graph cache (`leonida-roads.bin`):** Optional auto-cached `postcard` binary compiled on first load from `road-graph.json` + `road-shapes.json` to shrink disk size (`8.1 MB` → `~2.2 MB`) and drop bridge load time to `< 10 ms`.
 - **FIT file export:** Currently GPX 1.1 only (`recordings/`).
-- **Surface-material $C_{rr}$:** Use `_GET_GROUND_Z_AND_MATERIAL_FOR_3D_COORD` (`0x004F7197441A49C1`) to vary rolling resistance (tarmac, concrete, gravel, sand).
-- **Cadence-scaled pedaling animation:** Requires finding an equivalent to `SET_ENTITY_ANIM_SPEED` in GTA VI `1.0.2.1` (likely via `rea` + Ghidra).
-- **ANT+ FE-C support:** Intentionally deferred for BLE-only MVP.
-- **Wind direction:** `MISC::GET_WIND_DIRECTION` is missing in `1.0.2.1` natives (only scalar `GET_WIND_SPEED` is available).
+- **Cadence-scaled pedaling animation:** `SET_ENTITY_ANIM_SPEED`, `SET_PED_MOVE_RATE_OVERRIDE`, and `SET_TRANSFORM_RATE_FOR_ANIMATION` ruled out; follow-up MoVE `AnimRate` (`0x77F5D0B5`) hook planned.
+- **Auto-equip cycling kit:** Path 1 `pedWornEquip` verified on 14/19 cyclist donor pieces on Jason (`50–250 ms` each); needs filtering out the 5 slow-streaming slots or using protagonist-native catalog items before shipping as an opt-in toggle.
+- **ANT+ FE-C support:** Intentionally deferred for BLE-only scope.
 
 ---
 
@@ -54,10 +58,11 @@ Last updated: `2026-12-23` (matching commit `7b3be9a` on `main`).
 | Item | Impact / Workaround |
 |---|---|
 | `SET_VEHICLE_FORWARD_SPEED` disables AI steering | Never call it during `native_ai`; use the 4-layer controller (`VH_HANDLING_SPEED_CAP` + `SET_DRIVE_TASK_CRUISE_SPEED` + gated CoM assist + `VH_PEDAL_BRAKE`). |
-| `TASK_VEHICLE_DRIVE_TO_DESTINATION` fails on `tribike` | Produced zero steering toward an 11 km waypoint; use `TASK_VEHICLE_DRIVE_TO_COORD` with raw `MAP::_GET_WAYPOINT_COORDS()`. |
+| `TASK_VEHICLE_DRIVE_TO_DESTINATION` fails on `tribike` | Produced zero steering toward an 11 km waypoint; use `TASK_VEHICLE_DRIVE_TO_COORD` with raw `MAP::_GET_WAYPOINT_COORDS()` or road-snapped route target coordinates. |
 | No red-light stopping (`0x80`) | Per ViceHook's `docs/DRIVING.md` live tests on `1.0.2.1`, no driving style stopped vehicles at red lights. |
 | Pathfinder vs. pink GPS polyline | `TASK_VEHICLE_DRIVE_TO_COORD` computes its own road-node route rather than reading the minimap's GPS polyline (same as GTBikeV's `DriveTo`). |
 | Missing `IS_THIS_MODEL_A_BICYCLE` | Workaround: check `PED::IS_PED_ON_ANY_BIKE` or match `last_spawned_bike` against `kM1` 64-bit model keys. |
-| Missing `GET_WIND_DIRECTION` | Uses scalar `MISC::GET_WIND_SPEED()` only. |
+| Missing `GET_WIND_DIRECTION` | Workaround: `world_env.rs` reads GTA VI's live 3D wind vector via signature-guarded SEH-safe `sys::memRead` and falls back to scalar `MISC::GET_WIND_SPEED()` if the signature mismatches. |
 | Missing `SET_ENTITY_ANIM_SPEED` | Pedaling animation cadence is driven by GTA's native gas pedal input rather than scaled to exact RPM. |
 | Missing `GET_DISABLED_CONTROL_NORMAL` | Steering relies on `VEHICLE::SET_VEHICLE_STEER_BIAS` or optional ViceHook pipe `pad LX`. |
+| Missing `IS_PAUSE_MENU_ACTIVE` | HUD hides automatically on dismount, screen fade-out, non-gameplay cam, and cinematic cam (`CAM::IS_GAMEPLAY_CAM_RENDERING`, `CAM::IS_SCREEN_FADED_IN`, `CAM::IS_CINEMATIC_CAM_RENDERING`); pause/map halts script ticks so ViceHook retains the last published overlay frame while paused. |

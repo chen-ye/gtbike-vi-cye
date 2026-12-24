@@ -6,7 +6,7 @@ Reference findings gathered while building **GTBikeVI** against **GTA VI** (Xbox
 
 ## 1. GTBikeV Mechanics (What We Ported vs. Fixed)
 
-### 1.1 Power-to-Speed Physics (`VirtualTrainer.cs`)
+### 1.1 Power-to-Speed Physics (`VirtualTrainer`)
 
 GTBikeV solves longitudinal cycling equilibrium with Cardano's cubic formula:
 
@@ -14,17 +14,17 @@ $$K_a (v + v_w)^2 v + m g (\sin\theta + C_{rr} \cos\theta) v - P = 0$$
 
 - $\sin\theta = s / \sqrt{s^2 + 1}$, $\cos\theta = 1 / \sqrt{s^2 + 1}$ for fractional slope $s = \text{slopePct} / 100$
 - $g = 9.806\ \text{m/s}^2$, $m = m_{\text{rider}} + m_{\text{bike}}$ (default `75 + 7.5 kg` in GTBikeVI)
-- $v_w$ = headwind (`m/s`), positive opposing forward motion
-- $K_a = 0.5 \cdot C_d A \cdot \rho$ (default `0.5 * 0.40 * 1.225 = 0.245` sea level ISA)
-- $C_{rr}$ = rolling resistance (`0.004` tarmac, `0.002` concrete, `0.010` gravel/dirt, `0.020` sand/mud, `0.5` auto-brake after 10 s at zero power and zero cadence)
+- $v_w$ = signed headwind (`m/s`), positive opposing forward motion, negative assisting tailwind
+- $K_a = 0.5 \cdot C_d A \cdot \rho$ (default `0.5 * 0.40 * 1.225 = 0.245` sea-level ISA)
+- $C_{rr}$ = dynamic rolling resistance by surface tier (`0.003` concrete, `0.004` tarmac, `0.006` rough paved, `0.009` hardpack/dirt, `0.010` grass, `0.012` gravel, `0.016` mud, `0.020` sand; `0.5` auto-brake after `3.0 s` at zero power and zero cadence)
 - Speed clamp: `< 0.05 m/s → 0`, max `25.0 m/s` (`90 km/h`)
 - **Trainer difficulty:** scales **positive (uphill)** grade only; downhill stays unscaled (clamped `-15%..+20%` sent to FTMS trainers).
-- **Slope scaling:** GTA V hills are unrealistically steep, so GTBikeV multiplies in-game slope by `0.5` (preserved as configurable `--slope-scale`).
+- **Slope scaling:** GTA hills are unrealistically steep, so GTBikeV multiplies in-game slope by `0.5` (preserved as configurable `--slope-scale`).
 
 ### 1.2 Bugs in GTBikeV Intentionally Not Copied
 
 1. **Aero constant init bug:** `VirtualTrainer.cs` initializes `_aeroCoefficient = 0.0006885f` (`DEFAULT_K_CONST * 0.0027`) until `AtmosphericCalculation` overwrites it. GTBikeVI always initializes $K_a = 0.5 \cdot C_d A \cdot \rho$.
-2. **FTMS Control Point write throttling bug:** `FTMService.cs` throttles writes with `DateTime.Now.Ticks - LastCommandTime > 2000` (`0.2 ms`, not `2000 ms` = `20_000_000` ticks). GTBikeVI explicitly rate-limits FTMS Control Point writes to ≤ ~3 Hz.
+2. **FTMS Control Point write throttling bug:** `FTMService.cs` throttles writes with `DateTime.Now.Ticks - LastCommandTime > 2000` (`0.2 ms`, not `2000 ms` = `20_000_000` ticks). GTBikeVI explicitly rate-limits FTMS Control Point writes to ≤ ~3 Hz (with immediate writes on meaningful grade, surface, or wind changes).
 
 ### 1.3 GTBikeV Autopilot & Driving Style (`GTBikeVScript.cs`, `Utils.cs`)
 
@@ -38,7 +38,7 @@ $$K_a (v + v_w)^2 v + m g (\sin\theta + C_{rr} \cos\theta) v - P = 0$$
   | UseShortCutLinks              // 0x40000 (not used in GTA VI scripts)
   ```
   GTBikeV deliberately **omits** `StopForCars` (`0x1`), `StopForPeds` (`0x2`), and `StopAtTrafficLights` (`0x80`) so riders weave around obstacles instead of stalling behind parked cars or at lights.
-- **Speed actuation difference:** GTBikeV sets `ForwardSpeed = visualSpeed` every frame while keeping AI steering alive in GTA V. In **GTA VI `1.0.2.1`**, calling `SET_VEHICLE_FORWARD_SPEED` every frame **disables** native bicycle AI steering (see §3.1 below).
+- **Speed actuation difference:** GTBikeV sets `ForwardSpeed = visualSpeed` every frame while keeping AI steering alive in GTA V. In **GTA VI `1.0.2.1`**, calling `SET_VEHICLE_FORWARD_SPEED` every frame **disables** native bicycle AI steering (see §3.5 below).
 
 ### 1.4 Reference GTBikeV Bicycle Presets (`Config.cs`)
 
@@ -89,7 +89,7 @@ From `0x000NULL/vicehook` (`sdk/inc/types.h`, `docs/SPAWNING.md`, `docs/DRIVING.
 - **Headings are in radians**, not degrees.
 - **Model keys are 64-bit MurmurHash3 x64_128 (seed 0)**, not 32-bit joaat hashes.
 - There is **no synchronous `CREATE_VEHICLE` native** — use ViceHook's `spawnVehicle(...)` C export.
-- ViceHook hot-reloads plugins (`Insert` or `` ` `` → `reload`) from a copy in `%TEMP%\ViceHook`, so sockets should be released in `unloadHandlerRegister` / `DLL_PROCESS_DETACH`.
+- ViceHook hot-reloads plugins (`Insert` or `` ` `` → `reload`) from a copy in `%TEMP%\ViceHook`, so sockets, layers, markers, and textures must be released in `unloadHandlerRegister` / `DLL_PROCESS_DETACH`.
 
 ### 3.2 Verified Bicycle Model Keys (`menu/spawnlist.h` → `kM1`)
 
@@ -111,24 +111,26 @@ From `0x000NULL/vicehook` (`sdk/inc/types.h`, `docs/SPAWNING.md`, `docs/DRIVING.
 | On bike check | `IsOnBike` | `PED::IS_PED_ON_ANY_BIKE(ped)` (`0x94C74948338D2A83`) | Verified |
 | Spawn bicycle | `World.CreateVehicle` | `spawnVehicle(modelKey, pos, heading, &out)` | Verified |
 | Seat player | `Ped.SetIntoVehicle` | `PED::SET_PED_INTO_VEHICLE(ped, veh, -1)` (`0x61E3F9C208A4F29D`) | Verified |
-| Direct speed (Road Follower / manual) | `ForwardSpeed = v` | `VEHICLE::SET_VEHICLE_FORWARD_SPEED(veh, v, false)` (`0x60ED09180606D50B`) | Verified (disables AI steering!) |
+| Direct speed (`road_follower` / manual) | `ForwardSpeed = v` | `VEHICLE::SET_VEHICLE_FORWARD_SPEED(veh, v, false)` (`0x60ED09180606D50B`) | Verified (disables AI steering!) |
 | Physics speed cap (`native_ai`) | `HandlingData` | `vehicleHandlingSet(veh, VH_HANDLING_SPEED_CAP, v)` (`0x03F0E258`) | Live-verified `ok=true` on `tribike` |
 | Throttle / brake | `Vehicle.Throttle` | `vehiclePedal(veh, VH_PEDAL_GAS/BRAKE, value, ms)` | ViceHook `0.29.2+` (replaces driver pedal input for `ms`) |
 | Native steering bias | `SteeringAngle` / control | `VEHICLE::SET_VEHICLE_STEER_BIAS(veh, bias)` | Live-verified on `tribike` |
 | Waypoint | `World.WaypointPosition` | `HUD::IS_WAYPOINT_ACTIVE()` + `MAP::_GET_WAYPOINT_COORDS()` | Live-verified |
+| Minimap route pin | Blip native | `mapMarkerAdd` / `mapMarkerMove` / `mapMarkerRemove` | ViceHook `0.29.2` export |
 | Road-node lookup | `GetClosestVehicleNode` | `PATHFIND::GET_CLOSEST_VEHICLE_NODE_WITH_HEADING` | Live-verified (heading in radians) |
-| Autopilot (waypoint) | `Task.DriveTo` | `TASK::TASK_VEHICLE_DRIVE_TO_COORD` (`0x9A6288581D5D55D0`) | Live-verified on `tribike` |
+| Autopilot (waypoint / route) | `Task.DriveTo` | `TASK::TASK_VEHICLE_DRIVE_TO_COORD` (`0x9A6288581D5D55D0`) | Live-verified on `tribike` |
 | Autopilot (wander) | `Task.CruiseWithVehicle` | `TASK::TASK_VEHICLE_DRIVE_WANDER` (`0x62CC82FFB7FEBD6A`) | Live-verified |
 | Cruise speed update | `Ped.DrivingSpeed` | `TASK::SET_DRIVE_TASK_CRUISE_SPEED` | Verified |
 | Prevent knock-off | `KnockOffVehicleType` | `PED::SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE(ped, 1)` (`0xE4B883B7859ACA96`) | Verified |
 | Invincible / wanted | `IsInvincible`, `WantedLevel` | `ENTITY::SET_ENTITY_INVINCIBLE`, `PLAYER::CLEAR_PLAYER_WANTED_LEVEL` | Verified |
-| Wind speed | `GET_WIND_SPEED` | `MISC::GET_WIND_SPEED()` (`0xFBEEAF5B004818B1`) | Verified (`GET_WIND_DIRECTION` missing) |
-| Ground Z & material | `World.GetGroundHeight` | `PATHFIND::_GET_GROUND_Z_AND_MATERIAL_FOR_3D_COORD` (`0x004F7197441A49C1`) | Deferred (for surface $C_{rr}$) |
+| Wind speed / live vector | `GET_WIND_SPEED` / `GET_WIND_DIRECTION` | `world_env.rs` signature-guarded live 3D wind vector + `MISC::GET_WIND_SPEED()` (`0xFBEEAF5B004818B1`) fallback | Verified (`GET_WIND_DIRECTION` missing; see §3.6) |
+| Ground Z & material | `World.GetGroundHeight` | Raw 7-slot `MISC::_GET_GROUND_Z_AND_MATERIAL_FOR_3D_COORD` (`0x004F7197441A49C1`, RVA `0x3E858B0`) + `phMaterialMgr` (`RVA 0xA9B33C0`) | Implemented in `world_env.rs` (see §3.6; opt-in `;` probe in `probes.rs`) |
 | Bicycle model check | `Model.IsBicycle` | `IS_THIS_MODEL_A_BICYCLE` | Missing in `1.0.2.1` (use `IS_PED_ON_ANY_BIKE` / `kM1` keys) |
-| Wind direction | `GET_WIND_DIRECTION` | — | Missing in `1.0.2.1` |
-| Pedaling anim speed | `SET_ENTITY_ANIM_SPEED` | — | Missing in `1.0.2.1` |
+| Pedaling anim speed | `SET_ENTITY_ANIM_SPEED` | `PED::SET_PED_MOVE_RATE_OVERRIDE` (caps `1.15×`), `VEHICLE::SET_TRANSFORM_RATE_FOR_ANIMATION`, `ENTITY::GET_ENTITY_ANIM_CURRENT_TIME` (`0x3C09840`) | `SET_ENTITY_ANIM_SPEED` / `TASK_PLAY_ANIM` missing in `1.0.2.1`; opt-in `,` probe in `probes.rs` |
 | Disabled control read | `GET_DISABLED_CONTROL_NORMAL` | — | Missing in `1.0.2.1` |
-| 2D HUD overlay | `LemonUI` / sprites | `drawRect`, `drawTextFont`, `showNotification` | Built into ViceHook |
+| Pause/Map HUD hide | `IS_PAUSE_MENU_ACTIVE` | `CAM::IS_GAMEPLAY_CAM_RENDERING`, `CAM::IS_SCREEN_FADED_IN`, `CAM::IS_CINEMATIC_CAM_RENDERING` | `IS_PAUSE_MENU_ACTIVE` missing; pause/map halts script ticks so ViceHook retains last published frame while paused |
+| Outfit / cycling kit | `SET_PED_COMPONENT_VARIATION` | `outfitSave`, `outfitApply`, `outfitRelease`, `pedWornKeys`, `pedWornEquip`, `catalogGet("clothing")` | Built into ViceHook `0.29.2`; ambient cyclist peds in `spawnlist.h` (`a_{f,m}_y_aa_cyclist_sport_mixed_mid_00`) |
+| 2D HUD overlay | `LemonUI` / sprites | `drawRect`, `drawGradient`, `drawTextFont`, `getTextWidthFont`, `layerBegin`/`layerEnd`/`layerDraw`/`layerFree`, `createTextureFromPixels`/`setTexturePixels`/`drawImage`, `showNotification` | Built into ViceHook |
 
 ### 3.4 Driving Style Flags (`docs/DRIVING.md`, GTA VI `1.0.2.1`)
 
@@ -162,64 +164,107 @@ Verified by ViceHook's `drive` tests (on a `banshee`) and script analysis (1,796
 6. **In-process UDP:** Localhost UDP (`127.0.0.1:47610` ↔ `47611`) works inside the VODKA runner process with zero stalls. On hot-reload, if `47610` is still briefly held, `GTBikeVI.asi` falls back to an ephemeral port and the bridge replies to the active telemetry source address.
 7. **End-to-end `native_ai` (`0x023C`) + 4-layer controller proof:** Confirmed live in `ViceHook.log` on a ~9.5 km waypoint ride to `(-2982.9, 8101.0)`: AI braked on arrival (`dv=-8.39`, `assist=+0.00`, `slow=true`, virtual speed bled `10.8 → 7.1 m/s`), automatically transitioned to `wander (style=0x23c)`, and smoothly accelerated back up (`7.0/7.1 → 9.1/9.1`, then `assist=+1.12..+1.30` at higher target speed).
 
+### 3.6 Live World Environment: Signed Headwind & `phMaterialMgr` Surface $C_{rr}$ (`crates/plugin/src/world_env.rs`)
+
+All direct game memory reads use SEH-safe `sys::memRead` gated behind exact `1.0.2.1` instruction byte signatures and strict bounds checks:
+
+- **Live signed headwind:**
+  - Verifies the 9-byte prologue signature at `RVA 0x3E950E0` before reading wind globals (`RVA 0xAB46410` direction override, `0x9FEFFB4` flags, `0x9FEFFC0` wind vector, `0x9FEFFCC` scale, and `*(ptr@0x9E44F08) + 0x170/+0x180`).
+  - Projects world wind velocity `(wx, wy)` against horizontally normalized bike forward `(fx_u, fy_u)` as `-(wx * fx_u + wy * fy_u)` (positive = headwind, negative = tailwind, clamped `±30 m/s`), falling back to scalar `MISC::GET_WIND_SPEED()` if the signature mismatches or a read fails.
+- **Live surface material $C_{rr}$:**
+  - Calls `MISC::_GET_GROUND_Z_AND_MATERIAL_FOR_3D_COORD` (`0x004F7197441A49C1`) via raw 7-slot `nativeInit`/`nativePush64`/`nativeCall` with `include_flags = 0x91` (world + props/bridges + water) and 16-byte aligned out-buffers (`ViceHook`'s generated Rust wrapper has mismatched arg types).
+  - Verifies the 10-byte code signature at `RVA 0x3EB1CAB` before lazily loading `phMaterialMgr` at `RVA 0xA9B33C0` (`count` at `+0x18`, `stride` at `+0x1C`, `array` at `+0x20`, ASCII name pointer at entry `+0x18`), hashes each name with case-insensitive `joaat`, and maps it via `surface::classify_material_name` into the 8 protocol surface tiers.
+  - Samples at **4 Hz** with **2-reading hysteresis** (`~0.5 s`) so curb lines or painted markings do not chatter resistance; falls back to `PATHFIND::IS_POINT_ON_ROAD` (`TARMAC` vs `GRASS`) if ground lookup or material load is unavailable.
+
 ---
 
-## 4. UDP v2 Wire Protocol (`crates/protocol`)
+## 4. UDP v4 Wire Protocol (`crates/protocol`)
 
-Fixed little-endian binary packets exchanged over localhost UDP:
+Typed `serde` + `postcard` binary envelopes exchanged over localhost UDP, prefixed with a 6-byte header (`[MAGIC: u32 LE][PROTOCOL_VERSION: u16 LE][postcard payload]`):
 
-- `MAGIC = 0x4754_4236` (`"GTB6"`), `PROTOCOL_VERSION = 2`
+- `MAGIC = 0x4754_4236` (`"GTB6"`), `PROTOCOL_VERSION = 4`
 - Default ports: Bridge → Plugin `127.0.0.1:47610`, Plugin → Bridge `127.0.0.1:47611`
+- Decoder rejects bad magic, non-v4 versions, truncated frames, invalid variants/bools, and trailing bytes.
 - **Stale-link fail-safes:**
-  - If `GTBikeVI.asi` receives no `CommandPacket` for `> 1000 ms`, it releases speed/steering override and displays offline status on the HUD.
-  - If `gtbikevi-bridge` receives no `TelemetryPacket` for `> 1000 ms`, it sends `0%` grade to any connected FTMS smart trainer (and forces `0%` whenever FTMS is mocked).
+  - If `GTBikeVI.asi` receives no `BridgeToPlugin::Command` for `> 1000 ms`, it releases speed/steering override and displays offline status on the HUD; `BridgeToPlugin::Route` expires after `> 3000 ms`.
+  - If `gtbikevi-bridge` receives no `PluginToBridge::Telemetry` for `> 1000 ms`, it sends `0%` grade to any connected FTMS smart trainer (and forces `0%` whenever FTMS is mocked).
 
-### 4.1 `CommandPacket` (Bridge → Plugin, 56 bytes, ~30 Hz)
+### 4.1 `BridgeToPlugin` (Bridge → Plugin, port `47610`)
 
-| Offset | Type | Field | Notes |
-|---|---|---|---|
-| `0..4` | `u32` | `magic` | `0x4754_4236` |
-| `4..6` | `u16` | `version` | `2` |
-| `6..8` | `u16` | `flags` | `cmd_flags` bitmask (below) |
-| `8..12` | `u32` | `seq` | Monotonic sequence number |
-| `12..16` | `f32` | `target_speed_mps` | `VirtualTrainer` solved speed |
-| `16..20` | `f32` | `power_w` | Instantaneous watts |
-| `20..24` | `f32` | `cadence_rpm` | Cadence RPM |
-| `24..28` | `f32` | `heart_rate_bpm` | Heart rate BPM (`0` if unavailable) |
-| `28..32` | `f32` | `steer_norm` | Normalized steering (`-1.0..1.0`) |
-| `32..36` | `f32` | `steer_angle_deg` | Raw/calibrated Sterzo angle (deg) |
-| `36..40` | `f32` | `brake` | Brake (`0.0..1.0`) |
-| `40..44` | `f32` | `distance_m` | Recorded ride distance (m) |
-| `44..48` | `u32` | `elapsed_s` | Moving time (s) |
-| `48..52` | `u32` | `action_seq` | Incremented on each Web UI action |
-| `52` | `u8` | `action_code` | `plugin_action` code (below) |
-| `53` | `u8` | `action_arg` | Optional arg (e.g., bike index) |
-| `54..56` | `[u8; 2]` | *(reserved)* | Zero padding |
-
+- **`BridgeToPlugin::Command(CommandPacket)` (~30 Hz):** `seq`, `flags` (`cmd_flags`), `target_speed_mps`, `power_w`, `cadence_rpm`, `heart_rate_bpm`, `steer_norm`, `steer_angle_deg`, `brake`, `distance_m`, `elapsed_s`, `action_seq`, `action_code`, `action_arg`, `rider_weight_kg`, `ftp_w`.
+- **`BridgeToPlugin::Route(RouteTarget)` (~5 Hz + immediate on route change):** `active`, `is_final`, `loop_route`, `wp_index`, `wp_total`, `target_x`/`y`/`z`, `distance_done_m`, `distance_remaining_m`, `distance_to_next_m`, `total_distance_m`, `profile_samples: Vec<u8>` (24 normalized elevation points `0..=255` for the Distance cell progress sparkline).
 - **`cmd_flags`:** `ACTIVE (1<<0)`, `AUTOPILOT (1<<1)`, `TRAINER_OK (1<<2)`, `STERZO_OK (1<<3)`, `RECORDING (1<<4)`, `MOCK_MODE (1<<5)`, `NATIVE_STEER (1<<6)`, `AUTO_NATIVE_AI (1<<7)`, `IMPERIAL_UNITS (1<<8)`.
-- **`plugin_action`:** `NONE (0)`, `SPAWN_BIKE (1)`, `CYCLE_BIKE (2)`, `TOGGLE_OVERRIDE (3)`, `TOGGLE_AUTOPILOT (4)`, `TOGGLE_HUD (5)`, `SELECT_BIKE (6)`.
+- **`plugin_action`:** `NONE (0)`, `SPAWN_BIKE (1)`, `CYCLE_BIKE (2)`, `TOGGLE_OVERRIDE (3)`, `TOGGLE_AUTOPILOT (4)`, `TOGGLE_HUD (5)`, `SELECT_BIKE (6)`, `SET_HUD_MODE (7)`.
 
-### 4.2 `TelemetryPacket` (Plugin → Bridge, 40 bytes, ~20 Hz)
+### 4.2 `PluginToBridge` (Plugin → Bridge, port `47611`)
 
-| Offset | Type | Field | Notes |
-|---|---|---|---|
-| `0..4` | `u32` | `magic` | `0x4754_4236` |
-| `4..6` | `u16` | `version` | `2` |
-| `6..8` | `u16` | `flags` | `tel_flags` bitmask (below) |
-| `8..12` | `u32` | `seq` | Monotonic sequence number |
-| `12..16` | `f32` | `grade_pct` | Smoothed road grade (`%`) |
-| `16..20` | `f32` | `actual_speed_mps` | `GET_ENTITY_SPEED(veh)` |
-| `20..24` | `f32` | `wind_speed_mps` | `GET_WIND_SPEED()` |
-| `24..28` | `f32` | `pos_x` | World X |
-| `28..32` | `f32` | `pos_y` | World Y |
-| `32..36` | `f32` | `pos_z` | World Z |
-| `36..40` | `f32` | `heading_rad` | Heading in radians |
-
-- **`tel_flags`:** `ON_BIKE (1<<0)`, `IN_AIR (1<<1)`, `IN_WATER (1<<2)`, `OVERRIDE_ON (1<<3)`, `AUTOPILOT_ON (1<<4)`, `HUD_ON (1<<5)`, `AI_SLOWING (1<<6)`, `BIKE_IDX_MASK (0x0F00, shift 8)`.
+- **`PluginToBridge::Telemetry(TelemetryPacket)` (~20 Hz):** `seq`, `flags` (`tel_flags`), `grade_pct`, `actual_speed_mps`, `wind_speed_mps` (signed headwind `+` / tailwind `-` from live 3D wind vector dot-product), `pos_x`/`y`/`z`, `heading_rad`.
+- **`tel_flags`:** `ON_BIKE (1<<0)`, `IN_AIR (1<<1)`, `IN_WATER (1<<2)`, `OVERRIDE_ON (1<<3)`, `AUTOPILOT_ON (1<<4)`, `HUD_ON (1<<5)`, `AI_SLOWING (1<<6)`, `BIKE_IDX_MASK (0x0F00, shift 8)`, `HUD_MODE_MASK (0x3000, shift 12)`, `SURFACE_TIER_MASK (0xC080)` (3-bit tier packed in bit `7` as LSB and bits `14..=15` as MSBs; zero collisions across all 16 bits).
+- **`hud_mode`:** `FULL (0)`, `COMPACT (1)`, `MINIMAL (2)`, `OFF (3)`.
+- **`surface` (8 tiers):** `0` concrete (`0.0030`), `1` tarmac (`0.0040`), `2` rough paved (`0.0060`), `3` hardpack (`0.0090`), `4` grass (`0.0100`), `5` gravel (`0.0120`), `6` mud (`0.0160`), `7` sand (`0.0200`).
 
 ---
 
-## 5. Upstream References
+## 5. ViceHook `0.29.2` 2D Overlay Findings (WAHUU HUD)
+
+Verified against ViceHook `0.29.2` (`sdk/inc/main.h`, `src/overlay.cpp`, `sdk/rust/vicehook/src/sys.rs` @ `883b7e6`):
+
+- **No GTA VI script 2D draw or Scaleform natives:** `DRAW_RECT`, `DRAW_SPRITE`, `DRAW_TEXT`, `REQUEST_SCALEFORM_MOVIE`, and `CREATE_RUNTIME_TXD` do not exist in GTA VI `1.0.2.1`. All custom in-game HUD drawing goes through ViceHook's Direct2D/DirectWrite overlay API (or `presentRegister` for direct D3D12).
+- **Coordinate scaling & ultrawide (`21:9`) safety:** `x`/`w` scale by window width `W`, whereas `y`/`h`, `drawGradient` corner `radius`/`line`, `drawLine` thickness, and `drawTextFont` `size` scale by window height `H`. Lock horizontal HUD dimensions via `GRAPHICS::_GET_ASPECT_RATIO()` (`0xF9F0FE6C20641BA6`) so portrait bezels stay proportional on `5120×2160` instead of stretching `1.33×`.
+- **Premultiplied BGRA pixel buffers (`createTextureFromPixels` / `setTexturePixels`):** Expect little-endian `u32` `0xAARRGGBB` (bytes `[B, G, R, A]`, `DXGI_FORMAT_B8G8R8A8_UNORM` + `D2D1_ALPHA_MODE_PREMULTIPLIED`).
+- **Dirty-tracking quirk:** `setTexturePixels` bumps internal texture version without dirtying the overlay frame, and `Item::operator==` ignores texture version — so repeating `drawImage` with the same handle skips repaints. Pre-allocate a 2-slot ping-pong pair once (never in a loop; `releaseTexture` does not recycle `g_textures` slots) and alternate handles on each 1 Hz chart update.
+- **Unload cleanup:** ViceHook does not auto-free plugin layers or textures on reload; register `unloadHandlerRegister` (`__gtbikevi_unload`) to release all `layerBegin`, `mapMarkerAdd`, and `createTextureFromPixels` handles cleanly.
+
+---
+
+## 6. Leonida Road Graph & `road_nodes.rpf` Schema (`1.0.2.1`)
+
+Verified directly against GTA VI `1.0.2.1`'s `levels.rpf/levels/americas/road_nodes.rpf` (`b7602f9ff0471984.rpf`, **790** `.zmt` files converted to XML via `vicerpf`) and cross-matched against the **59,186**-node `road-graph.json`.
+
+### 6.1 Exact Node Filter & Matching
+
+- Selecting road nodes satisfying **`bit 8 && !bit 3`** in the 64-bit node flag mask (`_0x4B621302`) — i.e., active road-network nodes excluding water/boat paths — reproduces the exact **59,186** main-region nodes in `road-graph.json`.
+- Matching by 3D coordinate (`4.0 m` spatial grid) aligns all `59,186 / 59,186` nodes with `0` unmatched and maximum distance `< 0.01 m`.
+
+### 6.2 XML Field Hash Reference (`*.zmt.xml`)
+
+| Container | Field Hash | Type / Encoding | Meaning |
+|---|---|---|---|
+| `_0x2FEEA5D2` (nodes) | `_0x0C928991` | `"x,y,z"` (`f32×3`) | 3D world position in Leonida meters |
+| `_0x2FEEA5D2` (nodes) | `_0x65F1B6A3` | struct (`_0x9E70E58E`, `_0x3DBCF2F4`) | Node address `(area_id, node_id)` used to join link attributes |
+| `_0x2FEEA5D2` (nodes) | `_0x4B621302` | 8-byte LE hex bitmask | Node flags: bit `0` = `no_gps`, bit `3` = `water`, bit `4` = `junction` (degree ≥ 3), bit `5` = `tunnel`, bit `8` = drivable road inclusion, bit `12` = `off_main_network`, bit `24` = `high_speed_strip` (70–100 mph), bit `41` = `elevated` (bridges/viaducts) |
+| `_0x2FEEA5D2` (nodes) | `_0x3B407343` | `f32` (`m/s`) | Road speed limit (converted via `× 2.23694` to mph; observed range `4..100 mph`) |
+| `_0x2FEEA5D2` (nodes) | `_0xD2CFA3BC` | `u32` hex | Street-name hash (`!= 0` marks `named_street`, `35.52%` of nodes) |
+| `_0x2FEEA5D2` (nodes) | `_0xBDA79497` | `u8` enum | Road class/hierarchy: `0` = interstate/expressway, `1` = major arterial, `5` = dirt/off-road, `9`/`10` = service/parking/alley, `11` = rail/Metrorail (`w = 1.50 m`), `12` = narrow path/boardwalk/bike/ATV (`w_p50 = 1.60 m`) |
+| `_0x2FEEA5D2` (nodes) | `_0xBD3CA0C8` | `u8` tier | Surface roughness (`>= 3` marks `rough_surface` and classifies non-primary roads `bda ∉ {0, 1, 2, 3}` as `dirt`) |
+| `_0xD6353998` (links) | `_0xA0227AD4` | struct (`_0x9E70E58E`, `_0x3DBCF2F4`) | Source node address `(area_id, node_id)` |
+| `_0xD6353998` (links) | `_0x5E323133` | `u8` | Lane count (direction 1) |
+| `_0xD6353998` (links) | `_0xD85153A7` | `u8` | Lane count (direction 2); summed with `_0x5E323133` for total lanes (`1..5`) |
+| `_0xD6353998` (links) | `_0x028EA656` | `f32` (meters) | Road/lane width (aggregated as max per node, stored in decimeters; `P10 = 3.0 m`, `P50 = 4.0 m`, `P90 = 5.8 m`, `max = 25.0 m`) |
+
+### 6.3 Verified `road-meta.json` Class & Flag Distribution (`59,186` Nodes)
+
+Generated by `scripts/build-road-meta.py` (`version = 1`, `839,955 bytes` / `820.3 KiB`, 5 parallel arrays: `node_class`, `node_flags`, `node_speed_mph`, `node_lanes`, `node_width_dm`):
+
+| Class ID | Name | Node Count | Share | Classification Rule |
+|---|---|---:|---:|---|
+| `0` | `paved` | `38,946` | `65.80%` | Default paved surface |
+| `1` | `highway` | `4,301` | `7.27%` | `_0xBDA79497 ∈ {0, 1}` |
+| `2` | `dirt` | `15,409` | `26.03%` | `_0xBDA79497 == 5` or (`_0xBD3CA0C8 >= 3` and `_0xBDA79497 ∉ {0, 1, 2, 3}`) |
+| `3` | `tunnel` | `180` | `0.30%` | Raw flag bit `5` (`0x0004` packed) |
+| `4` | `water` | `0` | `0.00%` | Raw flag bit `3` (excluded by `!bit 3` graph filter) |
+| `5` | `rail` | `350` | `0.59%` | `_0xBDA79497 == 11` (Metrorail / shuttle / rail corridors) |
+
+Key packed `node_flags` counts: `no_gps` (`0x0001`: `1,495`), `junction` (`0x0002`: `9,928`), `tunnel` (`0x0004`: `180`), `elevated` (`0x0008`: `3,254`), `off_main_network` (`0x0020`: `36,578`), `arterial` (`0x0040`: `3,306`), `service_or_alley` (`0x0080`: `15,512`), `narrow_path` (`0x0100`: `732`), `rough_surface` (`0x0200`: `14,131`), `high_speed_strip` (`0x0400`: `129`), `rail` (`0x0800`: `361`), `named_street` (`0x1000`: `21,020`).
+
+### 6.4 Builder Script & Runtime Integration
+
+- **`scripts/build-road-meta.py`:** Pure Python 3 stdlib CLI. Reads either pre-extracted XML (`--xml-dir`) or invokes `vicerpf` read-only against a GTA VI install (`--game-dir`, `--vicerpf`), writes `~/.config/gtbikevi/leonida-map/road-meta.json` atomically with a round-trip length check, and validates all 59,186 nodes + 11 Leonida landmark spot-checks (`--validate` / `--validate-only`).
+- **`RoadGraph` (`crates/physics/src/routes.rs`) & Bridge (`crates/bridge/src/web.rs`):** Loads `road-meta.json` alongside `road-graph.json`, derives `edge_class(u, v)` (`rail` > `tunnel` > `dirt` > `highway` > `paved`), applies a `10×` A\* edge penalty on rail corridors so routes stay off Metrorail tracks unless forced, computes `SurfaceBreakdown` + `SurfaceSpan` for every snapped route, and serves the 5-class vector overlay once via cached `GET /api/map/roads`.
+
+---
+
+## 7. Upstream References
 
 - **ViceHook:** https://github.com/0x000NULL/vicehook (`docs/DRIVING.md`, `docs/SPAWNING.md`, `sdk/inc/main.h`, `menu/spawnlist.h`, `menu/menu.cpp`)
 - **GTBikeV:** Decompiled reference `GTBikeV.dll` (`0.8.0.4`) and `BLE_Receiver.dll` (`1.3.0.7`) (`VirtualTrainer.cs`, `GTBikeVScript.cs`, `Utils.cs`, `Config.cs`, `FTMService.cs`)

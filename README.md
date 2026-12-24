@@ -1,87 +1,71 @@
-# GTBikeVI (MVP)
+# GTBikeVI
 
-Indoor cycling mod for **GTA VI** (Xbox Series build `1.0.2.1`) running under **VODKA** + **ViceHook** (`0x000NULL/vicehook`).
+Ride your Bluetooth smart trainer, heart rate monitor, and Elite Sterzo Smart steering plate across Leonida in **GTA VI** (`1.0.2.1` under VODKA + ViceHook `0.29.2`). GTBikeVI runs as a lightweight two-process setup — a standalone Windows bridge daemon handles Bluetooth, cycling physics, routes, GPX recording, and a companion Web UI, while a thin ViceHook plugin drives your bike and renders an in-game bike computer inside GTA VI.
 
-## Architecture
+![GTBikeVI live in GTA VI with the WAHUU in-game bike computer](docs/assets/gtbikevi-ingame.jpg)
 
-Two-process split so BLE/WinRT I/O never runs inside `game_scarlett_master.exe`:
+---
 
-- **`gtbikevi-protocol`** (`crates/protocol`): Fixed little-endian UDP wire format (`PROTOCOL_VERSION = 2`)
-  - 56-byte `CommandPacket` (`127.0.0.1:47610`) and 40-byte `TelemetryPacket` (`127.0.0.1:47611`)
-  - Flags for active/mock/sensor status, `NATIVE_STEER`, `AUTO_NATIVE_AI`, `IMPERIAL_UNITS`, and `AI_SLOWING`
-- **`gtbikevi-physics`** (`crates/physics`):
-  - **VirtualTrainer**: Cardano cubic power-balance solver, inertia smoothing, auto-brake after 10 s at zero effort, and `sync_external_decel` to bleed virtual speed downward when the native AI slows for corners or traffic
-  - **SterzoCalibration**: Challenge-response handshake (`sterzo_challenge_reply`), speed-sensitive damping, and configurable deadband (`0–15°`) and scaling multiplier (`0.1–3.0×`)
-  - **GpxRecorder**: 1 Hz GPX 1.1 writer with `<power>`, `<gpxtpx:cad>`, and `<gpxtpx:hr>` extensions
-- **`gtbikevi-bridge`** (`crates/bridge`): Standalone Windows Rust daemon
-  - **BLE FTMS (`0x1826`)** smart trainer client (reads power/cadence/speed/HR; writes SIM mode `0x11` grade/wind/Crr/Cw at ≤ ~3 Hz; forces `0%` grade to real trainers whenever FTMS is mocked)
-  - **BLE Heart Rate (`0x180D`)** optional standalone strap support
-  - **Elite Sterzo Smart** (`347b0001-7635-408b-8918-8ff3949ce592`) steering plate with challenge-response handshake, native `VEHICLE::SET_VEHICLE_STEER_BIAS` steering in-plugin (works immediately), and optional `\\.\pipe\ViceHook` left-stick injection (`pad LX=...` when `[pipe] on = 1` is set in `ViceHook.ini`)
-  - **Interactive BLE Manager & Web Bluetooth Relay**: Supports per-device mock toggles, native Bridge BLE scan/pick, and browser-side Web Bluetooth pairing with multi-client ownership & takeover notifications
-  - **GPX 1.1 Recorder**: Saves Strava/Garmin-compatible `.gpx` files to `recordings/` on `Ctrl+C` or from the Web UI
-  - **Web UI** (`web/`): Served directly at `http://0.0.0.0:47612` over HTTP + WebSocket (zero-bundler ESM + Lit + import map) for live telemetry, BLE connection UX, mock inputs, autopilot/unit controls, Sterzo calibration, physics tuning, and GPX save/reset
-- **`GTBikeVI.asi`** (`crates/plugin`): Thin ViceHook Rust plugin
-  - Receives `CommandPacket` on `127.0.0.1:47610`, sends `TelemetryPacket` to `127.0.0.1:47611` at ~20 Hz
-  - Spawns GTA VI bicycles (`tribike`, `scorcher`, `erode`, `cruiser`, `bmx`)
-  - Drives forward speed, pedaling gas/brake input (`vehiclePedal`), invincibility, no-knockoff, autopilot (`native_ai` or `road_follower`), and the metric/imperial 2D HUD overlay
+## Highlights
 
-## Build & Deploy
+- **Realistic Cycling Physics & Smart-Trainer Resistance:** Cardano cubic power-to-speed solver driven by road grade, live in-game headwind and tailwind, and surface rolling resistance ($C_{rr}$) across concrete, asphalt, rough pavement, dirt, grass, gravel, mud, and sand. Trainer difficulty scales uphill grade only, zero-effort coasting engages braking after 3 seconds, and real trainers automatically drop to `0%` grade whenever FTMS is mocked or game telemetry goes stale.
+- **WAHUU In-Game Bike Computer HUD:** Aspect-locked bottom-right overlay for 16:9 and 21:9 displays with a 7-LED FTP zone bar, 5-minute Power/HR and Elevation/Grade sparklines, Course-Mode remaining distance and upcoming elevation profile, and four display densities (`Full`, `Compact`, `Minimal`, `Off`). Automatically hides when you dismount or during screen fades and cutscenes.
+- **Companion Web UI for Desktop, Tablet, and Phone:**
+  - **`#ride`** — Hardware-styled head unit with **Data**, **Egocentric Map**, and **Pause** screens, plus direct controls for HUD mode, autopilot, bicycle selection/respawn, and ride save/reset.
+  - **`#routes`** — Full-bleed Leonida route builder with click-to-add pins, marker dragging, rubber-band leg shaping, A\* snap-to-road routing, a toggleable **Roads** vector surface overlay and legend, elevation and surface breakdown charts, and GPX import/export.
+  - **`#settings`** — Native Windows BLE scanning and browser Web Bluetooth pairing, per-sensor mock sliders, rider/bike weights, FTP, trainer difficulty, slope scale, Sterzo calibration, and metric/imperial units.
+- **Multi-Waypoint GPX Routes & Crash-Safe Ride Recording:** Active rides append incrementally to `~/.config/gtbikevi/active-session.jsonl` and resume automatically across restarts until you reset the ride. Export completed rides as Strava- and Garmin-compatible GPX 1.1 files with power, cadence, and heart-rate extensions.
+- **Always-On Background Service & Mobile Access:** Install `gtbikevi-bridge.exe` as a native Windows per-user background task at logon, with optional one-command Tailscale Serve HTTPS publishing for Web Bluetooth on phones and tablets.
+
+---
+
+## Quick Start
+
+### Prerequisites
+
+- **GTA VI** (`1.0.2.1`) running under **AmericasLauncher / VODKA** with `LARP_NO_MODS=0`
+- **ViceHook** (`0.29.2+`) installed in your VODKA `mods\` folder
+- **Rust** toolchain (`cargo`) for building from source
+
+### 1. Build & Deploy the Plugin
 
 ```powershell
-# Run Rust unit tests
-cargo test --workspace
-
-# Build bridge + plugin in release mode
-cargo build --release -p gtbikevi-bridge -p gtbikevi-plugin
-
-# Build & copy GTBikeVI.asi into VODKA's mods folder
+# Build gtbikevi-bridge.exe + GTBikeVI.asi (release) and copy GTBikeVI.asi into VODKA's mods folder
 .\scripts\deploy-vodka.ps1
-# Or specify a custom mods folder:
+
+# Or target a specific VODKA mods directory:
 .\scripts\deploy-vodka.ps1 -ModsDir "D:\path\to\vodka\mods"
 ```
 
-## Running
-
-Start GTA VI via **AmericasLauncher** (VODKA with `LARP_NO_MODS=0`), then start the bridge daemon:
+### 2. Start the Bridge (or Install as a Background Service)
 
 ```powershell
-# Real hardware (auto-discovers FTMS trainer, Sterzo Smart, and BLE HR strap)
+# Option A: Run directly in a terminal (auto-discovers BLE trainer, HRM, and Sterzo)
 .\target\release\gtbikevi-bridge.exe
 
-# Start with Mock Mode enabled for all devices (also toggleable per device in the Web UI)
+# Option B: Test without hardware using simulated sensors
 .\target\release\gtbikevi-bridge.exe --mock --mock-watts 220 --mock-cadence 88
 
-# Imperial display units + custom Sterzo calibration
-.\target\release\gtbikevi-bridge.exe --imperial --steer-deadband 2.0 --steer-scale 1.2
+# Option C: Install as a per-user Windows background service (starts at logon)
+.\target\release\gtbikevi-bridge.exe service install
+
+# Option C with Tailscale Serve HTTPS for phone/tablet Web Bluetooth:
+.\target\release\gtbikevi-bridge.exe service install --tailscale-service svc:gtbikevi
 ```
 
-Open **`http://127.0.0.1:47612`** on this PC — or **`http://<PC-IP>:47612`** from your phone on the same LAN (the Web UI binds to `0.0.0.0:47612` by default) — for live telemetry, BLE device selection, mock sliders, physics tuning, autopilot mode, unit toggle, Sterzo calibration, and GPX save/reset controls.
+### 3. Open the Companion Web UI & Ride
 
-Press **`Ctrl+C`** in the bridge terminal to send `0%` grade to your trainer and save the ride to `recordings\GTBikeVI_YYYYMMDD_HHMMSS.gpx`.
+Open **`http://127.0.0.1:47612`** on your PC — or **`http://<PC-IP>:47612`** (or your Tailscale HTTPS URL) on a tablet or phone. Launch GTA VI, press **`F11`** (or use **Spawn Bike** in `#ride`) to mount a bicycle, and start pedaling.
 
-### Notable CLI Flags
+Press **`Ctrl+C`** in a foreground bridge terminal to return your trainer to `0%` grade and auto-save the ride to `recordings\GTBikeVI_YYYYMMDD_HHMMSS.gpx`.
 
-| Flag | Default | Description |
-|---|---|---|
-| `--mock` | off | Enable mock mode for all sensors (FTMS, HRM, Sterzo) |
-| `--mock-ftms` / `--mock-hrm` / `--mock-sterzo` | off | Enable mock mode for individual sensors |
-| `--mock-watts` / `--mock-cadence` / `--mock-hr` / `--mock-steer` | `200` / `85` / `140` / `0` | Initial mock sensor values |
-| `--no-native-ble` | off | Disable native `btleplug` BLE tasks (WebBT & mock stay available) |
-| `--trainer` / `--sterzo` | none | Substring filter for FTMS trainer / Sterzo BLE device name |
-| `--no-sterzo` / `--no-hr` / `--no-pipe-steer` | off | Disable Sterzo BLE / standalone HR BLE / ViceHook pipe steering |
-| `--weight` / `--bike-weight` | `75.0` / `7.5` | Rider and bike weight in kg |
-| `--difficulty` | `100.0` | Trainer difficulty % (`0–100`, scales uphill grade only) |
-| `--slope-scale` | `0.5` | Multiplier applied to GTA VI road grade (`0.5` matches GTBikeV) |
-| `--imperial` | off | Display speed, distance, and weights in imperial units (`mph`, `mi`, `lb`) |
-| `--steer-deadband` | `1.5` | Sterzo steering deadband in degrees (`0.0–15.0`) |
-| `--steer-scale` | `1.0` | Sterzo steering output multiplier (`0.1–3.0`) |
-| `--out-dir` / `--min-distance` | `recordings` / `50.0` | GPX output directory and minimum distance (m) for auto-save |
-| `--bind` / `--plugin-addr` | `127.0.0.1:47611` / `127.0.0.1:47610` | UDP sockets for plugin telemetry / commands |
-| `--web-addr` / `--web-dir` / `--no-web` | `0.0.0.0:47612` / auto / off | Web UI bind address, static directory, or disable flag |
+---
 
-## Bluetooth & Sensor Precedence
+## Riding Guide
 
-Each sensor (**FTMS Trainer**, **Heart Rate Monitor**, **Elite Sterzo Smart**) can be independently mocked, paired via **Bridge BLE** (native Windows scan/pick), or paired via **Web Bluetooth** (requires a secure browser context such as `http://127.0.0.1:47612` or HTTPS).
+### Connecting Sensors
+
+Each sensor — **FTMS Smart Trainer (`0x1826`)**, **Heart Rate Monitor (`0x180D`)**, and **Elite Sterzo Smart** — can be paired through **Native Windows BLE** (auto-connect or interactive scan/pick in `#settings`), paired directly from a browser via **Web Bluetooth**, or driven with **Mock Mode** sliders for testing.
 
 Active reading precedence per sensor:
 
@@ -89,81 +73,146 @@ Active reading precedence per sensor:
 Mock > Web Bluetooth > Native BLE > (HRM only: FTMS inline HR)
 ```
 
-When multiple browser tabs/devices are connected, Web Bluetooth ownership is coordinated by the bridge with remote release and stale-owner cleanup.
+- **Web Bluetooth** requires a secure browser context (`http://127.0.0.1:47612` locally, or HTTPS such as Tailscale Serve from a phone or tablet). When multiple browser tabs or devices connect, the bridge coordinates Web Bluetooth ownership with remote release and stale-owner cleanup.
+- **Safety:** Physical FTMS trainers always receive `0%` grade whenever FTMS mock mode is active or game telemetry is stale for more than `1000 ms`.
 
-## Autopilot Modes
+### Controls & In-Game Hotkeys
 
-Select **Autopilot Mode** in the Web UI under **In-Game Controls**, then toggle autopilot on/off with **`]`** (note: **Override (`F12`)** must be ON).
-
-### Native AI (`native_ai`, default)
-
-Uses GTA VI's native driving AI so steering, leaning, and obstacle avoidance stay authentic:
-
-- **Routing:** Calls `TASK_VEHICLE_DRIVE_TO_COORD` directly to the active map waypoint, or `TASK_VEHICLE_DRIVE_WANDER` when no waypoint is set.
-- **Driving Style (`0x023C`):** Matches GTBikeV's weave/avoid style (`0x4 | 0x8 | 0x10 | 0x20 | 0x200` — swerve/steer around moving vehicles, stationary vehicles, peds, and objects, allow oncoming-lane passing, and omit dead-stop flags for peds/traffic lights so rides do not stall).
-- **4-Layer Power-True Speed Controller** (never calls `SET_VEHICLE_FORWARD_SPEED` in `native_ai`, because doing so overrides GTA VI bicycle steering physics and disables AI driving):
-  1. **Speed ceiling & cruise sync:** Sets ViceHook's `VH_HANDLING_SPEED_CAP` (`0x03F0_E258`) to `target_speed_mps` and syncs `SET_DRIVE_TASK_CRUISE_SPEED` to `(target_speed_mps + 1.5)` (clamped `4.0–25.0 m/s`) after a 250 ms settle window.
-  2. **Yaw/brake-gated CoM assist:** Applies a gentle forward center-of-mass assist (up to `2.2 m/s²`) only when grounded, pedaling (`> 5 W`) or descending (`grade < -1.5%`), not turning sharply (`|yaw| ≤ 0.22 rad/s`), not braking (`dv/dt ≥ -0.65 m/s²`), and trailing target speed by `> 0.6 m/s`.
-  3. **Clean stop & standstill:** Clears the drive task with hysteresis when stopping and applies smooth `vehiclePedal(VH_PEDAL_BRAKE, 0.85, 60)` until stopped.
-  4. **Corner deceleration sync:** Sets `tel_flags::AI_SLOWING` when the AI turns or brakes; the bridge blends `VirtualTrainer` speed smoothly downward (τ = `0.35 s`) toward `actual_speed_mps + 0.5` so you accelerate naturally back out of corners under your own wattage.
-
-### Road Follower (`road_follower`)
-
-Local steering-bias fallback using 10 Hz two-stage forward road-node probing (`PATHFIND::GET_CLOSEST_VEHICLE_NODE_WITH_HEADING`) and `VEHICLE::SET_VEHICLE_STEER_BIAS`, with:
-
-- Lane-side and target-continuity hysteresis, corner speed cap, and off-road recovery
-- Pedaling animation kept active (`vehiclePedal(VH_PEDAL_GAS, 0.4, 60)`) whenever cadence or power is positive
-- Live Sterzo override whenever steering exceeds `8%`
-
-Note: `road_follower` does not stop or dodge traffic and steers crow-flies toward road nodes rather than using GTA's pathfinder.
-
-## Steering Modes & Calibration
-
-The **Steering Preview** panel in the Web UI lets you choose how Sterzo / simulated steering is applied:
-
-- **Native Steer Bias** *(default)*: Calls GTA VI's `VEHICLE::SET_VEHICLE_STEER_BIAS` directly inside `GTBikeVI.asi`. Works immediately after hot-reloading plugins (`Insert`), with no game restart.
-- **ViceHook Pipe (`pad LX`)**: Sends duplex `pad CONNECT` and `pad LX=<val> 250` commands over `\\.\pipe\ViceHook`. Requires `[pipe]` / `on = 1` in `ViceHook.ini` beside `ViceHook.dll` and a game restart.
-- **Both**: Sends both native steer bias and pipe `pad LX` simultaneously.
-
-Additional Sterzo controls in the Web UI (applies to both real BLE and mock Sterzo):
-
-- **Deadband** (`0–15°`, default `1.5°`): Centers small bar wobble to `0`.
-- **Scale** (`0.1–3.0×`, default `1.0×`): Adjusts steering sensitivity before speed damping and clamping.
-- **Invert**: Reverses steering direction.
-
-## Display Units
-
-Toggle **Metric / Imperial** in the Web UI top bar (or pass `--imperial` to `gtbikevi-bridge`). Units stay synchronized across:
-
-- Bridge console `[LIVE]` output (`km/h`/`km` vs `mph`/`mi`)
-- Web UI telemetry readouts and rider/bike weight inputs (`kg` vs `lb`)
-- In-game 2D HUD overlay via `cmd_flags::IMPERIAL_UNITS`
-
-## In-Game Hotkeys
-
-All actions are also available directly in the Web UI under **In-Game Controls**.
+All riding actions are available both on the keyboard and in the `#ride` tab of the Web UI.
 
 | Key | Action |
 |---|---|
-| `F11` | Spawn selected bicycle (`tribike`, `scorcher`, `erode`, `cruiser`, `bmx`) & mount |
-| `F12` | Toggle GTBikeVI override ON/OFF |
+| `F11` | Spawn selected bicycle (`tribike`, `scorcher`, `erode`, `cruiser`, `bmx`) and mount |
+| `F12` | Toggle GTBikeVI physics and steering override ON/OFF |
 | `[` | Cycle bicycle model |
-| `]` | Toggle autopilot (`native_ai` or `road_follower`) |
-| `\` | Toggle HUD overlay |
+| `]` | Toggle autopilot ON/OFF (requires Override ON) |
+| `\` | Cycle WAHUU HUD mode (`Full` → `Compact` → `Minimal` → `Off`) |
 
-*(Note: `F1`–`F3` and `F5`–`F10` are avoided because VODKA/larp use them; `F4` opens ViceMenu; `Insert` hot-reloads plugins.)*
+`F1`–`F3` and `F5`–`F10` are avoided because VODKA uses them; `F4` opens ViceMenu and `Insert` hot-reloads ViceHook plugins.
 
-## Web UI Checks
+#### Autopilot Modes
+
+Select your preferred autopilot mode in `#settings`, then toggle it with **`]`** or the **Autosteer** button:
+
+- **Native AI (`native_ai`, default):** Uses GTA VI's native driving AI (`TASK_VEHICLE_DRIVE_TO_COORD` for an active route or map waypoint, `TASK_VEHICLE_DRIVE_WANDER` otherwise) with weave/avoid driving style `0x023C` so your bike steers, leans, and routes around traffic naturally. Speed stays true to your wattage via a 4-layer controller (`VH_HANDLING_SPEED_CAP`, synced cruise speed, yaw/brake-gated center-of-mass assist, and corner deceleration sync) without disabling AI steering.
+- **Road Follower (`road_follower`):** Local steering-bias fallback probing nearby road nodes at 10 Hz with corner speed capping, off-road recovery, and live Sterzo override above `8%` steering input.
+
+#### Steering & Calibration
+
+Choose how Elite Sterzo Smart or simulated steering is applied in `#settings`:
+
+- **Native Steer Bias (default):** Applies `VEHICLE::SET_VEHICLE_STEER_BIAS` directly inside `GTBikeVI.asi`. Works immediately after hot-reloading plugins.
+- **ViceHook Pipe (`pad LX`):** Streams duplex left-stick commands over `\\.\pipe\ViceHook` (requires `[pipe] on = 1` in `ViceHook.ini` and a game restart).
+- **Both:** Drives native steer bias and pipe input together.
+
+Fine-tune steering feel with **Deadband** (`0–15°`, default `1.5°`), **Scale** (`0.1–3.0×`, default `1.0×`), **Invert**, and **Zero Sterzo**.
+
+### Building & Riding Routes
+
+Open **`#routes`** to plan rides across Leonida:
+
+- Click the map to drop anchors, drag pins to reposition them, or drag along any route leg to rubber-band a detour.
+- Toggle **Loop** or **Reverse**, inspect the elevation profile and paved/highway/dirt/tunnel/rail surface breakdown, and save or activate the route to stream turn-by-turn targets and a minimap pin straight into GTA VI.
+- Import existing `.gpx` tracks, export saved routes to GPX, or convert your current ride trail into a reusable route.
+
+#### Optional Local Leonida Map Cache
+
+By default, `#routes` streams map tiles from PMTiles and falls back to straight chord routing or an SVG canvas when local graph files are absent. Placing the local Leonida road cache in `~/.config/gtbikevi/leonida-map/` unlocks offline 59,186-node A\* snap-to-road routing and the vector **Roads** surface overlay:
+
+- `road-graph.json` + `road-shapes.json` — Leonida road graph and curved edge geometry for A\* snapping
+- `road-meta.json` — Road surface classes (`paved`, `highway`, `dirt`, `tunnel`, `rail`), flags, speed limits, lanes, and widths
+- `leonida-basemap.json` *(optional)* — Offline SVG basemap polygons
+
+You can build or validate `road-meta.json` directly from your read-only GTA VI install with `vicerpf`:
 
 ```powershell
-cd web
-npm run lint
-npm run typecheck
-npm run test:e2e
+# Extract from GTA VI levels.rpf (read-only) and build ~/.config/gtbikevi/leonida-map/road-meta.json
+uv run python scripts/build-road-meta.py --game-dir "path/to/Grand Theft Auto VI" --vicerpf path/to/vicerpf.exe --validate
+
+# Validate an existing road-meta.json
+uv run python scripts/build-road-meta.py --validate-only
 ```
 
-## Documentation
+---
 
-- [AGENTS.md](AGENTS.md) — Repository index, key invariants, and build/test workflows for contributors and agents.
-- [docs/STATUS.md](docs/STATUS.md) — Verification matrix (live-verified vs. tested vs. untested vs. backlog) and known `1.0.2.1` limitations.
-- [docs/RESEARCH.md](docs/RESEARCH.md) — GTA VI (`1.0.2.1` + ViceHook `0.29.2`) and GTBikeV (`0.8.0.4`) technical research, verified model keys, native/export mappings, driving-style flags, UDP v2 wire protocol, BLE protocols, and live-verified findings.
+## Configuration, Persistence & CLI Reference
+
+### Persistence Layout
+
+| Path | Purpose |
+|---|---|
+| `~/.config/gtbikevi/config.toml` | Persistent settings edited in the Web UI (weights, FTP, difficulty, slope scale, units, autopilot mode, Sterzo calibration, BLE device preferences). Precedence is `defaults < config.toml < explicit CLI flags`; mock toggles are never persisted. |
+| `~/.config/gtbikevi/active-session.jsonl` | Append-only active ride journal flushed periodically so rides survive crashes or restarts. Resumed automatically on launch until **Reset Ride**; skip once with `--no-resume`. |
+| `~/.config/gtbikevi/routes/` | Saved multi-waypoint route JSON definitions. |
+| `~/.config/gtbikevi/leonida-map/` | Optional local road graph, metadata, and offline basemap cache. |
+| `recordings/` | Exported GPX 1.1 rides (`GTBikeVI_YYYYMMDD_HHMMSS.gpx`). |
+
+Pass `--no-config` to run strictly in memory without reading or writing `config.toml` or `active-session.jsonl`.
+
+### Windows Background Service CLI
+
+```powershell
+gtbikevi-bridge.exe service install [--dry-run] [--config <path>] [--web-addr <addr>] [--web-dir <dir>] [--tailscale-port <port> | --tailscale-service <svc:name>]
+gtbikevi-bridge.exe service status
+gtbikevi-bridge.exe service uninstall [--dry-run] [--tailscale-port <port> | --tailscale-service <svc:name>]
+```
+
+Registers a per-user Windows Scheduled Task (`GTBikeVI-Bridge`) that starts headless at logon in your interactive session. Pass `--dry-run` to preview the exact PowerShell and `tailscale serve` commands before applying them.
+
+### Bridge CLI Flags
+
+| Flag | Default | Description |
+|---|---|---|
+| `--config <path>` | `~/.config/gtbikevi/config.toml` | Path to persistent `config.toml` |
+| `--no-config` | off | Disable reading and writing `config.toml` and `active-session.jsonl` |
+| `--no-resume` | off | Skip resuming `active-session.jsonl` on startup |
+| `--mock` | off | Enable mock mode for all sensors (FTMS, HRM, Sterzo) |
+| `--mock-ftms` / `--mock-hrm` / `--mock-sterzo` | off | Enable mock mode for individual sensors |
+| `--mock-watts` / `--mock-cadence` / `--mock-hr` / `--mock-steer` | `200` / `85` / `140` / `0` | Initial mock sensor readings |
+| `--no-native-ble` | off | Disable native `btleplug` BLE tasks (Web Bluetooth and mock remain available) |
+| `--trainer <substr>` / `--sterzo <substr>` | none | Substring filter for FTMS trainer or Sterzo BLE device name |
+| `--no-sterzo` / `--no-hr` / `--no-pipe-steer` | off | Disable Sterzo BLE, standalone HR BLE, or ViceHook pipe steering |
+| `--weight <kg>` / `--bike-weight <kg>` | `75.0` / `7.5` | Rider and bike weight in kg |
+| `--ftp <watts>` | `250.0` | Functional Threshold Power (`50.0–1000.0 W`) |
+| `--difficulty <pct>` | `100.0` | Trainer difficulty percentage (`0–100`, scales uphill grade only) |
+| `--slope-scale <mult>` | `0.5` | Multiplier applied to GTA VI road grade (`0.5` matches GTBikeV) |
+| `--imperial` | off | Use imperial units (`mph`, `mi`, `lb`) across console, Web UI, and in-game HUD |
+| `--steer-deadband <deg>` | `1.5` | Sterzo steering deadband (`0.0–15.0°`) |
+| `--steer-scale <mult>` | `1.0` | Sterzo steering output multiplier (`0.1–3.0×`) |
+| `--out-dir <dir>` / `--min-distance <m>` | `recordings` / `50.0` | GPX output directory and minimum distance for auto-save |
+| `--bind <addr>` / `--plugin-addr <addr>` | `127.0.0.1:47611` / `127.0.0.1:47610` | Local UDP sockets for plugin telemetry and commands |
+| `--web-addr <addr>` / `--web-dir <dir>` / `--no-web` | `0.0.0.0:47612` / auto / off | Companion Web UI bind address, static directory, or disable switch |
+
+---
+
+## Architecture & Development
+
+### Repository Layout
+
+- **`crates/protocol`** — Shared versioned UDP v4 `serde` + `postcard` envelopes (`BridgeToPlugin::{Command, Route}`, `PluginToBridge::Telemetry`, 6-byte `GTB6` header, HUD mode & 8-tier surface flags).
+- **`crates/physics`** — `VirtualTrainer` cubic solver (`step_with_crr`, `sync_external_decel`, 3 s zero-effort auto-brake), `SterzoCalibration`, `GpxRecorder` (GPX 1.1 export/import + `wgs84_to_world`), and `RoadGraph` (59,186-node A\* snap-to-road router with `road-meta.json` surface classification).
+- **`crates/bridge`** — Standalone Windows Rust daemon (`gtbikevi-bridge.exe`): native BLE manager, Web Bluetooth relay, UDP v4 loop, ViceHook pipe steering, route storage & active runner, durable JSONL ride journal, Task Scheduler + Tailscale service CLI, and Axum HTTP/WS server.
+- **`crates/plugin`** — Thin ViceHook Rust plugin (`GTBikeVI.asi`): bicycle spawning, 4-layer `native_ai` speed controller, `road_follower` fallback, live headwind and `phMaterialMgr` surface $C_{rr}$ reader, WAHUU 2D bike-computer HUD, and opt-in diagnostic probes.
+- **`web/`** — Zero-bundler ESM + Lit companion Web UI with MapLibre GL JS + PMTiles, Biome formatting/linting, strict `tsc --noEmit` (`checkJs`), unit tests, and Playwright E2E specs.
+- **`scripts/`** — `deploy-vodka.ps1` (build & deploy plugin) and `build-road-meta.py` (read-only road metadata builder/validator).
+
+### Running Tests & Checks
+
+```powershell
+# Rust workspace tests and release build
+cargo test --workspace
+cargo build --release -p gtbikevi-bridge -p gtbikevi-plugin
+
+# Web UI checks (run inside web/ using bun or npm)
+cd web
+bun run lint
+bun run typecheck
+bun test tests/ble-parsers.test.js tests/route-model.test.js tests/route-interaction.test.js
+bun run test:e2e
+```
+
+### Further Reading
+
+- [AGENTS.md](AGENTS.md) — Contributor & agent index, build/test commands, and key engineering invariants.
+- [docs/STATUS.md](docs/STATUS.md) — Ground-truth verification matrix, test coverage, known `1.0.2.1` limitations, and backlog.
+- [docs/RESEARCH.md](docs/RESEARCH.md) — GTA VI `1.0.2.1` + ViceHook `0.29.2` technical reference: RAGE 9 ABI notes, bicycle keys, driving styles, live wind & `phMaterialMgr` surface $C_{rr}$, UDP v4 wire protocol, and `road_nodes.rpf` schema.
