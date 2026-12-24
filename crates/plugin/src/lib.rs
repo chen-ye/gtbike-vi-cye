@@ -1,27 +1,33 @@
 //! GTBikeVI ViceHook plugin (`GTBikeVI.asi`).
 //!
-//! Thin in-game adapter that communicates with `gtbikevi-bridge` over localhost UDP:
-//! - Receives `CommandPacket` on `127.0.0.1:47610`
-//! - Sends `TelemetryPacket` to `127.0.0.1:47611` at ~20 Hz
+//! Thin in-game adapter that communicates with `gtbikevi-bridge` over localhost UDP (Protocol v4):
+//! - Receives `BridgeToPlugin::{Command, Route}` on `127.0.0.1:47610`
+//! - Sends `PluginToBridge::Telemetry` to `127.0.0.1:47611` at ~20 Hz
 //! - Spawns GTA VI bicycles (`tribike`, `scorcher`, `erode`, `cruiser`, `bmx`)
 //! - Drives forward speed, pedaling gas input, no-knockoff, invincibility, autopilot, and 2D HUD.
 
-use std::ffi::CString;
+mod charts;
+mod hud;
+mod probes;
+mod road_dump;
+mod world_env;
+
 use std::net::UdpSocket;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gtbikevi_protocol::{
-    cmd_flags, plugin_action, tel_flags, CommandPacket, TelemetryPacket, BIKE_MODELS,
-    BRIDGE_UDP_ADDR, PLUGIN_UDP_ADDR,
+    cmd_flags, hud_mode, plugin_action, tel_flags, BridgeToPlugin, CommandPacket, PluginToBridge,
+    RouteTarget, TelemetryPacket, BIKE_MODELS, BRIDGE_UDP_ADDR, PLUGIN_UDP_ADDR,
 };
-use vicehook::natives::{ENTITY, HUD, MAP, MISC, PATHFIND, PED, PLAYER, TASK, VEHICLE};
+use vicehook::natives::{CAM, ENTITY, HUD, MAP, PATHFIND, PED, PLAYER, TASK, VEHICLE};
 use vicehook::{sys, Entity, Vector3};
 
 const VK_F11: u32 = 0x7A;
 const VK_F12: u32 = 0x7B;
 const VK_OEM_4: u32 = 0xDB; // '[' — cycle bicycle model
-const VK_OEM_5: u32 = 0xDC; // '\' — toggle HUD overlay
+const VK_OEM_5: u32 = 0xDC; // '\' — cycle HUD mode
 const VK_OEM_6: u32 = 0xDD; // ']' — toggle autopilot
 
 const VH_PEDAL_GAS: i32 = 0;
@@ -42,10 +48,18 @@ enum ActiveDriveTask {
 }
 
 static PLUGIN_SOCKET: Mutex<Option<UdpSocket>> = Mutex::new(None);
+static ROUTE_MARKER_ID: AtomicI32 = AtomicI32::new(0);
 
 fn drop_plugin_socket() {
     if let Ok(mut guard) = PLUGIN_SOCKET.lock() {
         *guard = None;
+    }
+}
+
+fn remove_route_marker() {
+    let id = ROUTE_MARKER_ID.swap(0, Ordering::SeqCst);
+    if id > 0 {
+        unsafe { sys::mapMarkerRemove(id) };
     }
 }
 
@@ -54,6 +68,8 @@ unsafe extern "C" fn __gtbikevi_script() {
 }
 
 unsafe extern "C" fn __gtbikevi_unload() {
+    remove_route_marker();
+    hud::release_registered_resources();
     drop_plugin_socket();
 }
 
@@ -79,27 +95,6 @@ pub unsafe extern "system" fn DllMain(
     1
 }
 
-fn draw_text_font(text: &str, x: f32, y: f32, size: f32, rgba: u32, align: i32, font: i32) {
-    let c = CString::new(text.replace('\0', " ")).unwrap_or_default();
-    unsafe { sys::drawTextFont(c.as_ptr(), x, y, size, rgba, align, font) };
-}
-
-fn draw_rect(x: f32, y: f32, w: f32, h: f32, rgba: u32) {
-    unsafe { sys::drawRect(x, y, w, h, rgba) };
-}
-
-fn grade_color(grade_pct: f32) -> u32 {
-    if grade_pct >= 8.0 {
-        0xEF4444FF // red
-    } else if grade_pct >= 3.0 {
-        0xF59E0BFF // amber
-    } else if grade_pct <= -1.0 {
-        0x22C55EFF // green
-    } else {
-        0xE2E8F0FF // slate white
-    }
-}
-
 #[repr(C, align(16))]
 struct AlignedVec3(Vector3);
 
@@ -123,6 +118,19 @@ fn snap_to_road(spot: Vector3) -> Option<(Vector3, f32)> {
     } else {
         None
     }
+}
+
+fn dist3(a: (f32, f32, f32), b: (f32, f32, f32)) -> f32 {
+    (a.0 - b.0).hypot(a.1 - b.1).hypot(a.2 - b.2)
+}
+
+fn route_target_is_finite(rt: &RouteTarget) -> bool {
+    rt.target_x.is_finite() && rt.target_y.is_finite() && rt.target_z.is_finite()
+}
+
+fn snapped_route_target(rt: &RouteTarget) -> Vector3 {
+    let raw = Vector3::new(rt.target_x, rt.target_y, rt.target_z);
+    snap_to_road(raw).map_or(raw, |(node, _)| node)
 }
 
 fn fwd_from_heading(h: f32) -> (f32, f32) {
@@ -328,22 +336,27 @@ fn toggle_override_state(override_enabled: &mut bool) {
     });
 }
 
-fn toggle_autopilot_state(autopilot: &mut bool) {
+fn toggle_autopilot_state(autopilot: &mut bool, latest_flags: Option<u16>) {
     *autopilot = !*autopilot;
-    vicehook::log(if *autopilot {
-        "GTBikeVI: autopilot toggled ON"
+    if *autopilot {
+        let mode_label = match latest_flags {
+            Some(flags) if (flags & cmd_flags::AUTO_NATIVE_AI) != 0 => "native AI",
+            Some(_) => "road follower",
+            None => "waiting for bridge",
+        };
+        let msg = format!("GTBikeVI: Autosteer ON ({mode_label})");
+        vicehook::log(&msg);
+        vicehook::notify(&msg);
     } else {
-        "GTBikeVI: autopilot toggled OFF"
-    });
-    vicehook::notify(if *autopilot {
-        "GTBikeVI autopilot: ON"
-    } else {
-        "GTBikeVI autopilot: OFF"
-    });
+        vicehook::log("GTBikeVI: Autosteer OFF");
+        vicehook::notify("GTBikeVI: Autosteer OFF");
+    }
 }
 
 fn main() {
-    vicehook::log("GTBikeVI: plugin started (F11 bike, F12 on/off, [ model, ] auto, \\ HUD)");
+    vicehook::log(
+        "GTBikeVI: plugin started (F11 bike, F12 on/off, [ model, ] auto, \\ HUD; probes: ; surf/wind, ' kit, , cadence, . roads)",
+    );
 
     let bound = match UdpSocket::bind(PLUGIN_UDP_ADDR) {
         Ok(s) => Some(s),
@@ -378,11 +391,19 @@ fn main() {
     let mut last_spawned_bike: Option<Entity> = None;
     let mut override_enabled = true;
     let mut autopilot = false;
-    let mut show_hud = true;
+    let mut hud_mode = hud_mode::FULL;
+    let mut hud_renderer = hud::HudRenderer::new();
+    let mut world_env = world_env::WorldEnv::new();
+    let mut probes = probes::Probes::new();
+    let mut last_elev_m: f32 = 0.0;
     let mut applied_steer_bias = false;
     let mut last_action_seq: Option<u32> = None;
 
     let mut latest_cmd: Option<(CommandPacket, Instant)> = None;
+    let mut latest_route: Option<(RouteTarget, Instant)> = None;
+    let mut route_marker_id: i32 = 0;
+    let mut route_marker_pos: Option<(f32, f32, f32)> = None;
+    let mut cached_route_snap: Option<((f32, f32, f32), Instant, Vector3)> = None;
     let mut tel_seq: u32 = 0;
     let mut smoothed_grade: f32 = 0.0;
     let mut last_tel_send = Instant::now() - Duration::from_millis(100);
@@ -399,7 +420,7 @@ fn main() {
     let mut speed_cap_ok = false;
     let mut last_auto_probe = Instant::now() - Duration::from_secs(1);
     let mut last_auto_diag = Instant::now() - Duration::from_secs(5);
-    let mut recv_buf = [0u8; 128];
+    let mut recv_buf = [0u8; 512];
 
     loop {
         // 1. Hotkeys (non-numpad friendly)
@@ -408,13 +429,20 @@ fn main() {
             vicehook::notify(&format!("GTBikeVI bike: {}", BIKE_MODELS[bike_idx]));
         }
         if vicehook::key_pressed(VK_OEM_5) {
-            show_hud = !show_hud;
+            hud_mode = hud_mode::next(hud_mode);
+            vicehook::notify(&format!(
+                "GTBikeVI: HUD {}",
+                hud_mode::as_str(hud_mode).to_uppercase()
+            ));
         }
         if vicehook::key_pressed(VK_F12) {
             toggle_override_state(&mut override_enabled);
         }
         if vicehook::key_pressed(VK_OEM_6) {
-            toggle_autopilot_state(&mut autopilot);
+            toggle_autopilot_state(
+                &mut autopilot,
+                latest_cmd.as_ref().map(|(c, _)| c.flags),
+            );
         }
         if vicehook::key_pressed(VK_F11) {
             if let Some(veh) = spawn_bike(bike_idx) {
@@ -422,57 +450,81 @@ fn main() {
             }
         }
 
-        // 2. Drain UDP commands from bridge (keep newest) and dispatch Web UI actions
+        // 2. Drain UDP envelopes from bridge (keep newest) and dispatch Web UI actions
         if let Ok(guard) = PLUGIN_SOCKET.lock() {
             if let Some(sock) = guard.as_ref() {
                 while let Ok((n, _)) = sock.recv_from(&mut recv_buf) {
-                    if let Some(pkt) = CommandPacket::from_bytes(&recv_buf[..n]) {
-                        match last_action_seq {
-                            None => {
-                                last_action_seq = Some(pkt.action_seq);
-                            }
-                            Some(prev) if pkt.action_seq != prev => {
-                                last_action_seq = Some(pkt.action_seq);
-                                match pkt.action_code {
-                                    plugin_action::SPAWN_BIKE => {
-                                        if (pkt.action_arg as usize) < BIKE_MODELS.len() {
-                                            bike_idx = pkt.action_arg as usize;
+                    match BridgeToPlugin::from_bytes(&recv_buf[..n]) {
+                        Some(BridgeToPlugin::Command(pkt)) => {
+                            match last_action_seq {
+                                None => {
+                                    last_action_seq = Some(pkt.action_seq);
+                                }
+                                Some(prev) if pkt.action_seq != prev => {
+                                    last_action_seq = Some(pkt.action_seq);
+                                    match pkt.action_code {
+                                        plugin_action::SPAWN_BIKE => {
+                                            if (pkt.action_arg as usize) < BIKE_MODELS.len() {
+                                                bike_idx = pkt.action_arg as usize;
+                                            }
+                                            if let Some(veh) = spawn_bike(bike_idx) {
+                                                last_spawned_bike = Some(veh);
+                                            }
                                         }
-                                        if let Some(veh) = spawn_bike(bike_idx) {
-                                            last_spawned_bike = Some(veh);
-                                        }
-                                    }
-                                    plugin_action::CYCLE_BIKE => {
-                                        bike_idx = (bike_idx + 1) % BIKE_MODELS.len();
-                                        vicehook::notify(&format!(
-                                            "GTBikeVI bike: {}",
-                                            BIKE_MODELS[bike_idx]
-                                        ));
-                                    }
-                                    plugin_action::SELECT_BIKE => {
-                                        if (pkt.action_arg as usize) < BIKE_MODELS.len() {
-                                            bike_idx = pkt.action_arg as usize;
+                                        plugin_action::CYCLE_BIKE => {
+                                            bike_idx = (bike_idx + 1) % BIKE_MODELS.len();
                                             vicehook::notify(&format!(
                                                 "GTBikeVI bike: {}",
                                                 BIKE_MODELS[bike_idx]
                                             ));
                                         }
+                                        plugin_action::SELECT_BIKE => {
+                                            if (pkt.action_arg as usize) < BIKE_MODELS.len() {
+                                                bike_idx = pkt.action_arg as usize;
+                                                vicehook::notify(&format!(
+                                                    "GTBikeVI bike: {}",
+                                                    BIKE_MODELS[bike_idx]
+                                                ));
+                                            }
+                                        }
+                                        plugin_action::TOGGLE_OVERRIDE => {
+                                            toggle_override_state(&mut override_enabled);
+                                        }
+                                        plugin_action::TOGGLE_AUTOPILOT => {
+                                            toggle_autopilot_state(&mut autopilot, Some(pkt.flags));
+                                        }
+                                        plugin_action::TOGGLE_HUD => {
+                                            hud_mode = hud_mode::next(hud_mode);
+                                            vicehook::notify(&format!(
+                                                "GTBikeVI: HUD {}",
+                                                hud_mode::as_str(hud_mode).to_uppercase()
+                                            ));
+                                        }
+                                        plugin_action::SET_HUD_MODE => {
+                                            let target = pkt.action_arg.min(hud_mode::OFF);
+                                            if hud_mode != target {
+                                                hud_mode = target;
+                                                vicehook::notify(&format!(
+                                                    "GTBikeVI: HUD {}",
+                                                    hud_mode::as_str(hud_mode).to_uppercase()
+                                                ));
+                                            }
+                                        }
+                                        _ => {}
                                     }
-                                    plugin_action::TOGGLE_OVERRIDE => {
-                                        toggle_override_state(&mut override_enabled);
-                                    }
-                                    plugin_action::TOGGLE_AUTOPILOT => {
-                                        toggle_autopilot_state(&mut autopilot);
-                                    }
-                                    plugin_action::TOGGLE_HUD => {
-                                        show_hud = !show_hud;
-                                    }
-                                    _ => {}
                                 }
+                                Some(_) => {}
                             }
-                            Some(_) => {}
+                            latest_cmd = Some((pkt, Instant::now()));
                         }
-                        latest_cmd = Some((pkt, Instant::now()));
+                        Some(BridgeToPlugin::Route(rt)) => {
+                            latest_route = if rt.active {
+                                Some((rt, Instant::now()))
+                            } else {
+                                None
+                            };
+                        }
+                        None => {}
                     }
                 }
             }
@@ -483,6 +535,35 @@ fn main() {
             .as_ref()
             .filter(|(_, ts)| now.duration_since(*ts) <= Duration::from_millis(1000))
             .map(|(pkt, _)| *pkt);
+        let route_fresh = latest_route
+            .as_ref()
+            .filter(|(_, t)| now.duration_since(*t) < Duration::from_secs(3))
+            .map(|(r, _)| r);
+        let manual_wp_active = HUD::IS_WAYPOINT_ACTIVE();
+
+        // Keep minimap route target pin in sync (manual in-game waypoint takes precedence).
+        if let Some(rt) = route_fresh.filter(|r| !manual_wp_active && route_target_is_finite(r)) {
+            let raw_pos = (rt.target_x, rt.target_y, rt.target_z);
+            let marker_vec = Vector3::new(raw_pos.0, raw_pos.1, raw_pos.2);
+            if route_marker_id == 0 {
+                let id = unsafe { sys::mapMarkerAdd(marker_vec, 0) };
+                if id > 0 {
+                    route_marker_id = id;
+                    ROUTE_MARKER_ID.store(id, Ordering::SeqCst);
+                    route_marker_pos = Some(raw_pos);
+                }
+            } else if route_marker_pos.is_none_or(|prev| dist3(raw_pos, prev) > 1.5) {
+                unsafe { sys::mapMarkerMove(route_marker_id, marker_vec) };
+                route_marker_pos = Some(raw_pos);
+            }
+        } else if route_marker_id > 0 {
+            remove_route_marker();
+            route_marker_id = 0;
+            route_marker_pos = None;
+            cached_route_snap = None;
+        } else {
+            cached_route_snap = None;
+        }
 
         // 3. Read player & bike state
         let me = PLAYER::PLAYER_PED_ID();
@@ -498,6 +579,8 @@ fn main() {
         } else {
             0.0
         };
+        probes.tick(now, me, veh, on_bike, &mut world_env);
+        world_env.tick_surface(now, veh, on_bike);
 
         if on_bike {
             let veh_hdg = ENTITY::GET_ENTITY_HEADING(veh);
@@ -538,9 +621,12 @@ fn main() {
                 if let Some(sock) = guard.as_ref() {
                     last_tel_send = now;
                     let pos = ENTITY::GET_ENTITY_COORDS(me, false);
+                    last_elev_m = pos.z;
                     let hdg = ENTITY::GET_ENTITY_HEADING(me);
-                    let wind = MISC::GET_WIND_SPEED();
-                    let mut flags = tel_flags::encode_bike_idx(bike_idx);
+                    let fwd = ENTITY::GET_ENTITY_FORWARD_VECTOR(if on_bike { veh } else { me });
+                    let wind = world_env.sample_headwind_mps((fwd.x, fwd.y));
+                    let mut flags = tel_flags::encode_bike_idx(bike_idx)
+                        | tel_flags::encode_surface_tier(world_env.active_tier());
                     if on_bike {
                         flags |= tel_flags::ON_BIKE;
                     }
@@ -556,9 +642,10 @@ fn main() {
                     if autopilot {
                         flags |= tel_flags::AUTOPILOT_ON;
                     }
-                    if show_hud {
+                    if hud_mode != hud_mode::OFF {
                         flags |= tel_flags::HUD_ON;
                     }
+                    flags |= tel_flags::encode_hud_mode(hud_mode);
                     if ai_slowing_for_tel {
                         flags |= tel_flags::AI_SLOWING;
                     }
@@ -574,7 +661,7 @@ fn main() {
                         pos_z: pos.z,
                         heading_rad: hdg,
                     };
-                    let _ = sock.send_to(&tel.to_bytes(), BRIDGE_UDP_ADDR);
+                    let _ = sock.send_to(&PluginToBridge::Telemetry(tel).to_bytes(), BRIDGE_UDP_ADDR);
                 }
             }
         }
@@ -598,8 +685,11 @@ fn main() {
                 if autopilot && use_native_ai {
                     auto_steer = 0.0;
                     auto_target = None;
-                    let should_drive = if active_drive != ActiveDriveTask::None {
-                        cmd.target_speed_mps > 0.25
+                    let brake_to_stop = cmd.brake >= 0.5 && actual_speed < 1.5;
+                    let should_drive = if brake_to_stop {
+                        false
+                    } else if active_drive != ActiveDriveTask::None {
+                        cmd.target_speed_mps > 0.35
                     } else {
                         cmd.target_speed_mps > 0.45
                             && (cmd.power_w > 5.0
@@ -608,8 +698,28 @@ fn main() {
                     };
                     if should_drive {
                         native_ai_active = true;
-                        if HUD::IS_WAYPOINT_ACTIVE() {
-                            let wp = MAP::_GET_WAYPOINT_COORDS();
+                        let target_wp = if manual_wp_active {
+                            Some((MAP::_GET_WAYPOINT_COORDS(), "driveToWaypoint"))
+                        } else if let Some(rt) = route_fresh.filter(|r| route_target_is_finite(r)) {
+                            let raw_pos = (rt.target_x, rt.target_y, rt.target_z);
+                            let snapped = match cached_route_snap {
+                                Some((prev, ts, node))
+                                    if dist3(raw_pos, prev) <= 1.5
+                                        && now.duration_since(ts) < Duration::from_millis(500) =>
+                                {
+                                    node
+                                }
+                                _ => {
+                                    let node = snapped_route_target(rt);
+                                    cached_route_snap = Some((raw_pos, now, node));
+                                    node
+                                }
+                            };
+                            Some((snapped, "driveToRoute"))
+                        } else {
+                            None
+                        };
+                        if let Some((wp, label)) = target_wp {
                             let (wx, wy) = (wp.x, wp.y);
                             let need_issue = !matches!(
                                 active_drive,
@@ -639,7 +749,7 @@ fn main() {
                                 drive_task_issued_at = now;
                                 applied_cruise_speed = None;
                                 vicehook::log(&format!(
-                                    "GTBikeVI: autopilot [native_ai] -> driveToWaypoint ({wx:.1}, {wy:.1}) (style=0x23c)"
+                                    "GTBikeVI: autopilot [native_ai] -> {label} ({wx:.1}, {wy:.1}) (style=0x23c)"
                                 ));
                             }
                         } else if active_drive != (ActiveDriveTask::Wander { veh }) {
@@ -685,11 +795,19 @@ fn main() {
                             speed_cap_ok = ok;
                             applied_speed_cap = Some((veh, desired_cap));
                         }
+                        let decelerating = cmd.power_w <= 5.0
+                            || cmd.brake > 0.05
+                            || actual_speed > cmd.target_speed_mps + 0.4;
                         if now.duration_since(drive_task_issued_at) >= Duration::from_millis(250) {
-                            let desired_cruise = (cmd.target_speed_mps + 1.5).clamp(4.0, 25.0);
+                            let desired_cruise = if decelerating {
+                                cmd.target_speed_mps.clamp(0.5, 25.0)
+                            } else {
+                                (cmd.target_speed_mps + 1.5).clamp(4.0, 25.0)
+                            };
+                            let cruise_eps = if decelerating { 0.4 } else { 1.0 };
                             let need_cruise = match applied_cruise_speed {
                                 Some((v, prev)) => {
-                                    v != veh || (prev - desired_cruise).abs() >= 1.0
+                                    v != veh || (prev - desired_cruise).abs() >= cruise_eps
                                 }
                                 None => true,
                             };
@@ -699,7 +817,7 @@ fn main() {
                             }
                         }
 
-                        // Layer 2: yaw/brake-gated gentle CoM assist
+                        // Layer 2: yaw/brake-gated gentle CoM assist + proportional braking
                         let ai_turning = smoothed_yaw_rate.abs() > 0.22;
                         let ai_braking = smoothed_accel < -0.65
                             && cmd.target_speed_mps >= actual_speed - 0.2;
@@ -709,9 +827,30 @@ fn main() {
                                 && smoothed_accel < -0.25);
 
                         if !in_air && !in_water {
+                            if cmd.brake > 0.05 {
+                                unsafe {
+                                    sys::vehiclePedal(
+                                        veh,
+                                        VH_PEDAL_BRAKE,
+                                        cmd.brake.clamp(0.15, 1.0),
+                                        60,
+                                    );
+                                }
+                            } else if cmd.power_w <= 1.0
+                                && cmd.cadence_rpm <= 1.0
+                                && actual_speed > cmd.target_speed_mps + 0.45
+                            {
+                                let brk = ((actual_speed - cmd.target_speed_mps - 0.35) * 0.45)
+                                    .clamp(0.15, 0.90);
+                                unsafe {
+                                    sys::vehiclePedal(veh, VH_PEDAL_BRAKE, brk, 60);
+                                }
+                            }
+
                             let speed_err = cmd.target_speed_mps - actual_speed;
                             let want_assist = !ai_turning
                                 && !ai_braking
+                                && cmd.brake <= 0.05
                                 && (cmd.power_w > 5.0 || smoothed_grade < -1.5);
                             let accel = if want_assist && speed_err > 0.6 {
                                 ((speed_err - 0.6) * 1.2).clamp(0.0, 2.2)
@@ -760,9 +899,18 @@ fn main() {
                     } else {
                         // Layer 3: clean coast-to-stop & standstill
                         native_ai_stopped = true;
-                        if !in_air && actual_speed > 0.15 {
-                            unsafe {
-                                sys::vehiclePedal(veh, VH_PEDAL_BRAKE, 0.85, 60);
+                        if !in_air {
+                            let hold_brake = if actual_speed > 0.15 {
+                                Some(0.85)
+                            } else if smoothed_grade.abs() > 1.5 {
+                                Some(0.4)
+                            } else {
+                                None
+                            };
+                            if let Some(brk) = hold_brake {
+                                unsafe {
+                                    sys::vehiclePedal(veh, VH_PEDAL_BRAKE, brk, 60);
+                                }
                             }
                         }
                     }
@@ -780,9 +928,14 @@ fn main() {
                         let fwd = fwd_from_heading(hdg);
 
                         if now.duration_since(last_auto_probe) >= Duration::from_millis(100) {
-                            let wp = if HUD::IS_WAYPOINT_ACTIVE() {
+                            let wp = if manual_wp_active {
                                 let w = MAP::_GET_WAYPOINT_COORDS();
                                 Some((w.x, w.y))
+                            } else if let Some(rt) =
+                                route_fresh.filter(|r| route_target_is_finite(r))
+                            {
+                                let tgt = snapped_route_target(rt);
+                                Some((tgt.x, tgt.y))
                             } else {
                                 None
                             };
@@ -873,7 +1026,22 @@ fn main() {
                     if !in_air {
                         VEHICLE::SET_VEHICLE_FORWARD_SPEED(veh, applied_speed, false);
                     }
-                    if (cmd.cadence_rpm > 0.0 || cmd.power_w > 5.0) && applied_speed > 0.1 {
+                    let zero_effort_braking = cmd.power_w <= 1.0
+                        && cmd.cadence_rpm <= 1.0
+                        && actual_speed > cmd.target_speed_mps + 0.5;
+                    if cmd.brake > 0.05 || zero_effort_braking {
+                        if !in_air {
+                            let brk = if cmd.brake > 0.05 {
+                                cmd.brake.clamp(0.15, 1.0)
+                            } else {
+                                ((actual_speed - cmd.target_speed_mps - 0.35) * 0.45)
+                                    .clamp(0.15, 0.90)
+                            };
+                            unsafe {
+                                sys::vehiclePedal(veh, VH_PEDAL_BRAKE, brk, 60);
+                            }
+                        }
+                    } else if (cmd.cadence_rpm > 0.0 || cmd.power_w > 5.0) && applied_speed > 0.1 {
                         unsafe {
                             sys::vehiclePedal(veh, VH_PEDAL_GAS, 0.4, 60);
                         }
@@ -905,103 +1073,25 @@ fn main() {
             applied_steer_bias = false;
         }
 
-        // 6. Minimal top-right 2D telemetry HUD
-        if show_hud {
-            draw_rect(0.73, 0.02, 0.25, 0.105, 0x0F172AD8);
-            let accent = match cmd_fresh {
-                Some(c) if (c.flags & cmd_flags::MOCK_MODE) != 0 => 0x38BDF8FF,
-                Some(c) if (c.flags & cmd_flags::TRAINER_OK) != 0 => 0x22C55EFF,
-                Some(_) => 0xF59E0BFF,
-                None => 0x64748BFF,
-            };
-            draw_rect(0.73, 0.02, 0.004, 0.105, accent);
-
-            if let Some(cmd) = cmd_fresh {
-                let hr_str = if cmd.heart_rate_bpm > 0.0 {
-                    format!("{:.0}", cmd.heart_rate_bpm)
-                } else {
-                    "--".to_string()
-                };
-                let line1 = format!(
-                    "{:.0} W  |  {:.0} RPM  |  {} BPM",
-                    cmd.power_w, cmd.cadence_rpm, hr_str
-                );
-                let imperial = (cmd.flags & cmd_flags::IMPERIAL_UNITS) != 0;
-                let line2 = if imperial {
-                    format!(
-                        "{:.1} mph  |  {:.2} mi",
-                        cmd.target_speed_mps * 2.236_936_3,
-                        cmd.distance_m / 1609.344
-                    )
-                } else {
-                    format!(
-                        "{:.1} km/h  |  {:.2} km",
-                        cmd.target_speed_mps * 3.6,
-                        cmd.distance_m / 1000.0
-                    )
-                };
-                let grade_str = format!("{:+.1}%", smoothed_grade);
-                let mode = if (cmd.flags & cmd_flags::MOCK_MODE) != 0 {
-                    "MOCK"
-                } else if (cmd.flags & cmd_flags::TRAINER_OK) != 0 {
-                    "FTMS"
-                } else {
-                    "SCAN"
-                };
-                let sterzo = if (cmd.flags & cmd_flags::STERZO_OK) != 0 {
-                    format!("STR {:+.0}°", cmd.steer_angle_deg)
-                } else {
-                    "STR --".to_string()
-                };
-                let rec = if (cmd.flags & cmd_flags::RECORDING) != 0 {
-                    "REC"
-                } else {
-                    "IDLE"
-                };
-                let auto = if !autopilot {
-                    "MAN"
-                } else if (cmd.flags & cmd_flags::AUTO_NATIVE_AI) != 0 {
-                    "AI"
-                } else {
-                    "AUTO"
-                };
-                let ovr = if override_enabled { "ON" } else { "OFF" };
-                let status = format!("{mode} | {sterzo} | {auto} | {rec} | {ovr}");
-
-                draw_text_font(&line1, 0.742, 0.028, 0.022, 0xF8FAFCFF, 0, 2);
-                draw_text_font(&line2, 0.742, 0.058, 0.019, 0xCBD5E1FF, 0, 3);
-                draw_text_font(
-                    &grade_str,
-                    0.970,
-                    0.056,
-                    0.022,
-                    grade_color(smoothed_grade),
-                    2,
-                    2,
-                );
-                draw_text_font(&status, 0.742, 0.088, 0.013, 0x94A3B8FF, 0, 3);
-            } else {
-                draw_text_font("BRIDGE OFFLINE", 0.742, 0.032, 0.021, 0xF87171FF, 0, 2);
-                draw_text_font(
-                    "Start gtbikevi-bridge.exe",
-                    0.742,
-                    0.062,
-                    0.016,
-                    0x94A3B8FF,
-                    0,
-                    3,
-                );
-                draw_text_font(
-                    &format!("F11 {} | [ Model", BIKE_MODELS[bike_idx]),
-                    0.742,
-                    0.088,
-                    0.013,
-                    0x64748BFF,
-                    0,
-                    3,
-                );
-            }
-        }
+        // 6. Concept B — WAHUU physical bike computer 2D HUD (records 1 Hz history even when hidden)
+        let hud_visible_context = on_bike
+            && CAM::IS_GAMEPLAY_CAM_RENDERING()
+            && CAM::IS_SCREEN_FADED_IN()
+            && !CAM::IS_CINEMATIC_CAM_RENDERING();
+        hud_renderer.update_and_draw(&hud::HudFrame {
+            now,
+            mode: hud_mode,
+            cmd: cmd_fresh,
+            route: route_fresh,
+            smoothed_grade,
+            actual_speed_mps: actual_speed,
+            elev_m: last_elev_m,
+            on_bike,
+            visible: hud_visible_context,
+            override_enabled,
+            autopilot,
+            bike_idx,
+        });
 
         vicehook::wait(0);
     }

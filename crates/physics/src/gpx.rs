@@ -9,12 +9,15 @@ use std::io;
 use std::path::Path;
 
 use chrono::{DateTime, SecondsFormat, Utc};
+use quick_xml::events::Event;
+use quick_xml::Reader;
+use serde::{Deserialize, Serialize};
 
 pub const DEFAULT_ORIGIN_LAT: f64 = 25.7825;
 pub const DEFAULT_ORIGIN_LON: f64 = -80.1304;
 const EARTH_RADIUS_M: f64 = 6_371_000.0;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct TrackPoint {
     pub time_utc: DateTime<Utc>,
     pub lat: f64,
@@ -23,6 +26,17 @@ pub struct TrackPoint {
     pub power_w: f32,
     pub cadence_rpm: f32,
     pub heart_rate_bpm: f32,
+    /// Road grade (%) for Web UI elevation/grade graphs; ignored in GPX XML output.
+    #[serde(default)]
+    pub grade_pct: f32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecorderSnapshot {
+    pub points: Vec<TrackPoint>,
+    pub last_pos: Option<(f32, f32, f32)>,
+    pub total_distance_m: f32,
+    pub moving_time_s: f64,
 }
 
 /// Project local game `(x, y)` meters to WGS84 `(lat, lon)` degrees from the origin anchor.
@@ -48,6 +62,260 @@ pub fn project_to_wgs84(origin_lat: f64, origin_lon: f64, x_m: f32, y_m: f32) ->
             .atan2(angular.cos() - lat1.sin() * lat2.sin());
 
     (lat2.to_degrees(), lon2.to_degrees())
+}
+
+/// Exact spherical inverse of `project_to_wgs84`: converts WGS84 `(lat, lon)` degrees back to
+/// local GTA VI world `(x, y)` meters relative to `(origin_lat, origin_lon)`.
+pub fn wgs84_to_world(origin_lat: f64, origin_lon: f64, lat: f64, lon: f64) -> (f32, f32) {
+    let lat1 = origin_lat.to_radians();
+    let lon1 = origin_lon.to_radians();
+    let lat2 = lat.to_radians();
+    let lon2 = lon.to_radians();
+
+    let dlat = lat2 - lat1;
+    let dlon = lon2 - lon1;
+
+    let sin_dlat2 = (dlat * 0.5).sin();
+    let sin_dlon2 = (dlon * 0.5).sin();
+    let a = sin_dlat2 * sin_dlat2 + lat1.cos() * lat2.cos() * sin_dlon2 * sin_dlon2;
+    let angular = 2.0 * a.sqrt().clamp(0.0, 1.0).asin();
+    let dist = angular * EARTH_RADIUS_M;
+    if dist < 1e-9 {
+        return (0.0, 0.0);
+    }
+
+    let y = dlon.sin() * lat2.cos();
+    let x = lat1.cos() * lat2.sin() - lat1.sin() * lat2.cos() * dlon.cos();
+    let bearing = y.atan2(x);
+
+    let dx = dist * bearing.sin();
+    let dy = dist * bearing.cos();
+    (dx as f32, dy as f32)
+}
+
+/// Parse GPX `<trkpt>`, `<rtept>`, or `<wpt>` coordinates (with optional `<ele>`) into GTA VI
+/// world `(x, y, z)` coordinates relative to `DEFAULT_ORIGIN_LAT` / `DEFAULT_ORIGIN_LON`.
+///
+/// Prefers `<trkpt>` if present, otherwise `<rtept>`, otherwise `<wpt>`.
+pub fn parse_gpx_points(xml: &str) -> Result<Vec<(f32, f32, Option<f32>)>, String> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut trkpts = Vec::new();
+    let mut rtepts = Vec::new();
+    let mut wpts = Vec::new();
+
+    let mut current: Option<(PtKind, f64, f64, Option<f32>)> = None;
+    let mut in_ele = false;
+    let mut ele_buf = String::new();
+    let mut buf = Vec::new();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let name = e.local_name();
+                if let Some(kind) = PtKind::from_local_name(name.as_ref()) {
+                    let (lat, lon) = parse_lat_lon_attrs(e)?;
+                    current = Some((kind, lat, lon, None));
+                    in_ele = false;
+                    ele_buf.clear();
+                } else if current.is_some() && name.as_ref() == b"ele" {
+                    in_ele = true;
+                    ele_buf.clear();
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let name = e.local_name();
+                if let Some(kind) = PtKind::from_local_name(name.as_ref()) {
+                    let (lat, lon) = parse_lat_lon_attrs(e)?;
+                    let (x, y) = wgs84_to_world(DEFAULT_ORIGIN_LAT, DEFAULT_ORIGIN_LON, lat, lon);
+                    push_pt(kind, (x, y, None), &mut trkpts, &mut rtepts, &mut wpts);
+                }
+            }
+            Ok(Event::Text(ref e)) if in_ele => {
+                if let Ok(text) = e.unescape() {
+                    ele_buf.push_str(&text);
+                }
+            }
+            Ok(Event::CData(ref e)) if in_ele => {
+                if let Ok(text) = std::str::from_utf8(e.as_ref()) {
+                    ele_buf.push_str(text);
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = e.local_name();
+                if in_ele && name.as_ref() == b"ele" {
+                    in_ele = false;
+                    if let Some((_, _, _, ref mut ele)) = current {
+                        if let Ok(val) = ele_buf.trim().parse::<f32>() {
+                            if val.is_finite() {
+                                *ele = Some(val);
+                            }
+                        }
+                    }
+                    ele_buf.clear();
+                } else if let Some(kind) = PtKind::from_local_name(name.as_ref()) {
+                    if let Some((cur_kind, lat, lon, ele)) = current.take() {
+                        if cur_kind == kind {
+                            let (x, y) =
+                                wgs84_to_world(DEFAULT_ORIGIN_LAT, DEFAULT_ORIGIN_LON, lat, lon);
+                            push_pt(kind, (x, y, ele), &mut trkpts, &mut rtepts, &mut wpts);
+                        }
+                    }
+                    in_ele = false;
+                    ele_buf.clear();
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(err) => {
+                return Err(format!(
+                    "GPX XML parse error at byte {}: {err}",
+                    reader.buffer_position()
+                ));
+            }
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    if !trkpts.is_empty() {
+        Ok(trkpts)
+    } else if !rtepts.is_empty() {
+        Ok(rtepts)
+    } else if !wpts.is_empty() {
+        Ok(wpts)
+    } else {
+        Err("GPX contains no track, route, or waypoint coordinates".to_string())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PtKind {
+    Trk,
+    Rte,
+    Wpt,
+}
+
+impl PtKind {
+    fn from_local_name(name: &[u8]) -> Option<Self> {
+        match name {
+            b"trkpt" => Some(Self::Trk),
+            b"rtept" => Some(Self::Rte),
+            b"wpt" => Some(Self::Wpt),
+            _ => None,
+        }
+    }
+}
+
+fn push_pt(
+    kind: PtKind,
+    pt: (f32, f32, Option<f32>),
+    trkpts: &mut Vec<(f32, f32, Option<f32>)>,
+    rtepts: &mut Vec<(f32, f32, Option<f32>)>,
+    wpts: &mut Vec<(f32, f32, Option<f32>)>,
+) {
+    match kind {
+        PtKind::Trk => trkpts.push(pt),
+        PtKind::Rte => rtepts.push(pt),
+        PtKind::Wpt => wpts.push(pt),
+    }
+}
+
+fn parse_lat_lon_attrs(e: &quick_xml::events::BytesStart<'_>) -> Result<(f64, f64), String> {
+    let mut lat: Option<f64> = None;
+    let mut lon: Option<f64> = None;
+    for attr in e.attributes() {
+        let attr = attr.map_err(|err| format!("invalid GPX attribute: {err}"))?;
+        match attr.key.local_name().as_ref() {
+            b"lat" => {
+                let raw = attr
+                    .unescape_value()
+                    .map_err(|err| format!("invalid lat attribute: {err}"))?;
+                let val = raw
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid lat value: {raw}"))?;
+                if !val.is_finite() || !(-90.0..=90.0).contains(&val) {
+                    return Err(format!("lat out of range: {val}"));
+                }
+                lat = Some(val);
+            }
+            b"lon" => {
+                let raw = attr
+                    .unescape_value()
+                    .map_err(|err| format!("invalid lon attribute: {err}"))?;
+                let val = raw
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid lon value: {raw}"))?;
+                if !val.is_finite() || !(-180.0..=180.0).contains(&val) {
+                    return Err(format!("lon out of range: {val}"));
+                }
+                lon = Some(val);
+            }
+            _ => {}
+        }
+    }
+    match (lat, lon) {
+        (Some(lat), Some(lon)) => Ok((lat, lon)),
+        _ => Err("GPX point missing lat or lon attribute".to_string()),
+    }
+}
+
+/// Export GTA VI world `(x, y, z)` points as a valid GPX 1.1 document containing both `<rte>`
+/// and `<trk>` elements projected from `DEFAULT_ORIGIN_LAT` / `DEFAULT_ORIGIN_LON`.
+pub fn export_route_gpx(name: &str, points: &[(f32, f32, f32)]) -> String {
+    let mut out = String::with_capacity(512 + points.len() * 140);
+    let escaped_name = escape_xml(name);
+    let meta_time = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
+
+    let _ = write!(
+        out,
+        concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+            "<gpx version=\"1.1\" creator=\"GTBikeVI\" ",
+            "xmlns=\"http://www.topografix.com/GPX/1/1\">\n",
+            "  <metadata>\n",
+            "    <name>{name}</name>\n",
+            "    <time>{time}</time>\n",
+            "  </metadata>\n",
+            "  <rte>\n",
+            "    <name>{name}</name>\n",
+        ),
+        name = escaped_name,
+        time = meta_time,
+    );
+
+    let projected: Vec<(f64, f64, f32)> = points
+        .iter()
+        .map(|&(x, y, z)| {
+            let (lat, lon) = project_to_wgs84(DEFAULT_ORIGIN_LAT, DEFAULT_ORIGIN_LON, x, y);
+            (lat, lon, z)
+        })
+        .collect();
+
+    for &(lat, lon, z) in &projected {
+        let _ = writeln!(
+            out,
+            "    <rtept lat=\"{lat:.7}\" lon=\"{lon:.7}\"><ele>{z:.2}</ele></rtept>"
+        );
+    }
+
+    let _ = write!(
+        out,
+        "  </rte>\n  <trk>\n    <name>{name}</name>\n    <type>cycling</type>\n    <trkseg>\n",
+        name = escaped_name,
+    );
+
+    for &(lat, lon, z) in &projected {
+        let _ = writeln!(
+            out,
+            "      <trkpt lat=\"{lat:.7}\" lon=\"{lon:.7}\"><ele>{z:.2}</ele></trkpt>"
+        );
+    }
+
+    out.push_str("    </trkseg>\n  </trk>\n</gpx>\n");
+    out
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +356,28 @@ impl GpxRecorder {
         &self.points
     }
 
+    pub fn snapshot(&self) -> RecorderSnapshot {
+        RecorderSnapshot {
+            points: self.points.clone(),
+            last_pos: self.last_pos.map(|[x, y, z]| (x, y, z)),
+            total_distance_m: self.total_distance_m,
+            moving_time_s: self.moving_time_s,
+        }
+    }
+
+    pub fn from_snapshot(snap: RecorderSnapshot) -> Self {
+        Self {
+            origin_lat: DEFAULT_ORIGIN_LAT,
+            origin_lon: DEFAULT_ORIGIN_LON,
+            points: snap.points,
+            // Reset last_sample_time so the next sample cleanly resumes without a giant dt_s jump.
+            last_sample_time: None,
+            last_pos: snap.last_pos.map(|(x, y, z)| [x, y, z]),
+            total_distance_m: snap.total_distance_m,
+            moving_time_s: snap.moving_time_s,
+        }
+    }
+
     /// Record a sample if moving and at least ~1 second has elapsed since the previous sample.
     /// Returns `true` if a new trackpoint was appended.
     pub fn record_sample(
@@ -98,6 +388,22 @@ impl GpxRecorder {
         power_w: f32,
         cadence_rpm: f32,
         heart_rate_bpm: f32,
+    ) -> bool {
+        self.record_sample_with_grade(time_utc, pos, speed_mps, power_w, cadence_rpm, heart_rate_bpm, 0.0)
+    }
+
+    /// Record a sample with road grade (%) metadata retained for Web UI history plots.
+    /// Returns `true` if a new trackpoint was appended.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_sample_with_grade(
+        &mut self,
+        time_utc: DateTime<Utc>,
+        pos: [f32; 3],
+        speed_mps: f32,
+        power_w: f32,
+        cadence_rpm: f32,
+        heart_rate_bpm: f32,
+        grade_pct: f32,
     ) -> bool {
         if let Some(prev_time) = self.last_sample_time {
             let dt_ms = (time_utc - prev_time).num_milliseconds();
@@ -130,6 +436,7 @@ impl GpxRecorder {
             power_w: power_w.max(0.0),
             cadence_rpm: cadence_rpm.max(0.0),
             heart_rate_bpm: heart_rate_bpm.max(0.0),
+            grade_pct: if grade_pct.is_finite() { grade_pct } else { 0.0 },
         });
         self.last_sample_time = Some(time_utc);
         self.last_pos = Some(pos);

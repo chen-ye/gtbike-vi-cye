@@ -1,24 +1,36 @@
 //! Embedded HTTP + WebSocket server for the GTBikeVI companion Web UI.
 
+use std::fs;
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
+use axum::http::{header, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use gtbikevi_physics::{
+    build_profile_samples, compute_path_stats, decimate_to_waypoints, export_route_gpx,
+    parse_gpx_points, simplify_rdp, RoadOverlayLines, RouteAnchor, RouteDefinition, RoutePoint,
+    RouteWaypoint, SurfaceBreakdown, SurfaceSpan, DEFAULT_PROFILE_SAMPLES,
+};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
 use tower_http::services::ServeDir;
 
+use crate::routes::{
+    anchors_from_geometry, downsample_trail, snap_route_with_graph, ActiveRouteSummary,
+    RouteManager, RouteSummary,
+};
 use crate::sensors::{
     BleScanAction, BleScanSnapshot, DeviceStatus, NativeBleAction, SensorKind, ServerClientNotice,
     SimTargetSnapshot, WebBtSensorEvent,
 };
+use crate::storage;
 
 static NEXT_WS_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -37,6 +49,7 @@ pub struct ControlState {
     pub mock_grade_pct: f32,
     pub rider_weight_kg: f32,
     pub bike_weight_kg: f32,
+    pub ftp_w: f32,
     pub trainer_difficulty_pct: f32,
     pub slope_scale: f32,
     pub steer_mode: String,
@@ -62,6 +75,7 @@ pub struct ControlPatch {
     pub mock_grade_pct: Option<f32>,
     pub rider_weight_kg: Option<f32>,
     pub bike_weight_kg: Option<f32>,
+    pub ftp_w: Option<f32>,
     pub trainer_difficulty_pct: Option<f32>,
     pub slope_scale: Option<f32>,
     pub steer_mode: Option<String>,
@@ -132,6 +146,11 @@ impl ControlState {
                 self.bike_weight_kg = v.clamp(3.0, 40.0);
             }
         }
+        if let Some(v) = patch.ftp_w {
+            if v.is_finite() {
+                self.ftp_w = v.clamp(50.0, 1000.0);
+            }
+        }
         if let Some(v) = patch.trainer_difficulty_pct {
             if v.is_finite() {
                 self.trainer_difficulty_pct = v.clamp(0.0, 100.0);
@@ -188,12 +207,21 @@ pub enum ActionKind {
     ToggleOverride,
     ToggleAutopilot,
     ToggleHud,
+    SetHudMode,
 }
 
 #[derive(Debug, Clone, Copy)]
 pub struct BridgeAction {
     pub kind: ActionKind,
     pub arg: u8,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct UiHistoryPoint {
+    pub power_w: f32,
+    pub hr_bpm: f32,
+    pub elev_m: f32,
+    pub grade_pct: f32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -204,6 +232,7 @@ pub struct UiSnapshot {
     pub override_enabled: bool,
     pub autopilot: bool,
     pub show_hud: bool,
+    pub hud_mode: String,
     pub bike_model: String,
     pub bike_index: usize,
     pub pipe_connected: bool,
@@ -224,12 +253,20 @@ pub struct UiSnapshot {
     pub actual_speed_kmh: f32,
     pub raw_grade_pct: f32,
     pub trainer_grade_pct: f32,
+    pub surface_name: String,
     pub steer_angle_deg: f32,
     pub steer_norm: f32,
     pub distance_m: f32,
     pub elapsed_s: u32,
     pub trackpoints: usize,
     pub last_saved_gpx: Option<String>,
+    pub config_path: Option<String>,
+    pub session_resumed: bool,
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub heading_rad: f32,
+    pub active_route: Option<ActiveRouteSummary>,
+    pub history: Vec<UiHistoryPoint>,
     pub control: ControlState,
 }
 
@@ -242,6 +279,8 @@ pub struct WebState {
     pub ble_cmd_tx: mpsc::Sender<NativeBleAction>,
     pub notice_tx: broadcast::Sender<ServerClientNotice>,
     pub ws_clients_count: Arc<AtomicUsize>,
+    pub route_manager: Arc<RwLock<RouteManager>>,
+    pub route_notify: Arc<Notify>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -305,18 +344,41 @@ enum WsInbound {
     },
 }
 
+pub fn build_router(web_dir: PathBuf, state: WebState) -> Router {
+    Router::new()
+        .route("/api/state", get(get_state))
+        .route("/api/control", post(post_control))
+        .route("/api/action", post(post_action))
+        .route("/api/map/config", get(get_map_config))
+        .route("/api/map/basemap", get(get_map_basemap))
+        .route("/api/map/roads", get(get_map_roads))
+        .route("/api/routes", get(get_routes).post(post_save_route))
+        .route("/api/routes/snap", post(post_snap_route))
+        .route(
+            "/api/routes/import-gpx",
+            post(post_import_gpx).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+        )
+        .route("/api/routes/from-recording", post(post_route_from_recording))
+        .route("/api/routes/activate", post(post_activate_route))
+        .route("/api/routes/stop", post(post_stop_route))
+        .route(
+            "/api/routes/{id}",
+            get(get_route_by_id).delete(delete_route_by_id),
+        )
+        .route("/api/routes/{id}/gpx", get(get_route_gpx))
+        .route("/api/recordings", get(get_recordings))
+        .route("/api/ride/trail", get(get_ride_trail))
+        .route("/ws", get(ws_handler))
+        .fallback_service(ServeDir::new(&web_dir))
+        .with_state(state)
+}
+
 pub async fn run_web_server(
     addr: SocketAddr,
     web_dir: PathBuf,
     state: WebState,
 ) -> anyhow::Result<()> {
-    let app = Router::new()
-        .route("/api/state", get(get_state))
-        .route("/api/control", post(post_control))
-        .route("/api/action", post(post_action))
-        .route("/ws", get(ws_handler))
-        .fallback_service(ServeDir::new(&web_dir))
-        .with_state(state);
+    let app = build_router(web_dir.clone(), state);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     eprintln!(
@@ -325,6 +387,681 @@ pub async fn run_web_server(
     );
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[derive(Debug, Serialize)]
+struct MapConfigResponse {
+    graph_loaded: bool,
+    graph_nodes: usize,
+    has_basemap: bool,
+    has_road_meta: bool,
+    tile_versions: serde_json::Value,
+    regions: serde_json::Value,
+}
+
+fn default_tile_versions() -> serde_json::Value {
+    serde_json::json!({
+        "latest": "v4",
+        "versions": {
+            "v4": {
+                "day": "https://map-tiles.b-cdn.net/assets/gtavi/day_v4.pmtiles",
+                "night": "https://map-tiles.b-cdn.net/assets/gtavi/night_v4.pmtiles"
+            }
+        }
+    })
+}
+
+fn io_error_status(err: &io::Error) -> StatusCode {
+    match err.kind() {
+        io::ErrorKind::InvalidInput | io::ErrorKind::InvalidData => StatusCode::BAD_REQUEST,
+        io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+async fn get_map_config(State(state): State<WebState>) -> Json<MapConfigResponse> {
+    let (graph_loaded, graph_nodes, graph_has_meta, map_dir) = {
+        let mgr = state.route_manager.read().await;
+        (
+            mgr.graph_loaded(),
+            mgr.graph_nodes(),
+            mgr.graph_has_meta(),
+            mgr.map_dir.clone(),
+        )
+    };
+    let has_basemap = map_dir.join("leonida-basemap.json").is_file();
+    let has_road_meta = graph_has_meta || map_dir.join("road-meta.json").is_file();
+    let tile_versions = fs::read_to_string(map_dir.join("tile-versions.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or_else(default_tile_versions);
+    let regions = fs::read_to_string(map_dir.join("regions.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or_else(|| serde_json::json!([]));
+
+    Json(MapConfigResponse {
+        graph_loaded,
+        graph_nodes,
+        has_basemap,
+        has_road_meta,
+        tile_versions,
+        regions,
+    })
+}
+
+const EMPTY_ROADS_JSON: &str = r#"{"has_meta":false,"classes":["paved","highway","dirt","tunnel","rail"],"lines":{"paved":[],"highway":[],"dirt":[],"tunnel":[],"rail":[]}}"#;
+
+async fn get_map_roads(State(state): State<WebState>) -> impl IntoResponse {
+    let (graph_opt, graph_loading, cache) = {
+        let mgr = state.route_manager.read().await;
+        (
+            mgr.road_graph.clone(),
+            mgr.graph_loading,
+            mgr.roads_json_cache.clone(),
+        )
+    };
+
+    if let Some(cached) = cache.get() {
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, "public, max-age=3600"),
+            ],
+            cached.clone(),
+        )
+            .into_response();
+    }
+
+    let Some(graph) = graph_opt else {
+        let cache_control = if graph_loading {
+            "no-store"
+        } else {
+            "public, max-age=3600"
+        };
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "application/json"),
+                (header::CACHE_CONTROL, cache_control),
+            ],
+            EMPTY_ROADS_JSON.to_string(),
+        )
+            .into_response();
+    };
+
+    let json = tokio::task::spawn_blocking(move || {
+        cache
+            .get_or_init(|| {
+                let overlay = graph.export_road_lines();
+                serde_json::to_string(&overlay).unwrap_or_else(|_| {
+                    serde_json::to_string(&RoadOverlayLines::empty(false))
+                        .unwrap_or_else(|_| EMPTY_ROADS_JSON.to_string())
+                })
+            })
+            .clone()
+    })
+    .await
+    .unwrap_or_else(|_| EMPTY_ROADS_JSON.to_string());
+
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "public, max-age=3600"),
+        ],
+        json,
+    )
+        .into_response()
+}
+
+async fn get_map_basemap(State(state): State<WebState>) -> impl IntoResponse {
+    let map_dir = {
+        let mgr = state.route_manager.read().await;
+        mgr.map_dir.clone()
+    };
+    let path = map_dir.join("leonida-basemap.json");
+    match fs::read(path) {
+        Ok(bytes) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            bytes,
+        )
+            .into_response(),
+        Err(_) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "basemap not available" })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct RouteListResponse {
+    routes: Vec<RouteSummary>,
+    active_id: Option<String>,
+    graph_loaded: bool,
+}
+
+async fn get_routes(State(state): State<WebState>) -> Json<RouteListResponse> {
+    let mgr = state.route_manager.read().await;
+    let routes: Vec<RouteSummary> = mgr.list_routes().iter().map(RouteSummary::from).collect();
+    let active_id = mgr.active.as_ref().map(|a| a.route.id.clone());
+    let graph_loaded = mgr.graph_loaded();
+    Json(RouteListResponse {
+        routes,
+        active_id,
+        graph_loaded,
+    })
+}
+
+async fn get_route_by_id(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let mgr = state.route_manager.read().await;
+    match mgr.load_route(&id) {
+        Ok(route) => (StatusCode::OK, Json(route)).into_response(),
+        Err(err) => (
+            io_error_status(&err),
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SnapRouteBody {
+    anchors: Vec<RouteAnchor>,
+    #[serde(default)]
+    loop_route: bool,
+}
+
+async fn post_snap_route(
+    State(state): State<WebState>,
+    Json(body): Json<SnapRouteBody>,
+) -> impl IntoResponse {
+    let graph = {
+        let mgr = state.route_manager.read().await;
+        mgr.road_graph.clone()
+    };
+    let anchors = body.anchors;
+    let loop_route = body.loop_route;
+    let snapped = tokio::task::spawn_blocking(move || {
+        snap_route_with_graph(graph, &anchors, loop_route)
+    })
+    .await;
+    match snapped {
+        Ok(Ok(res)) => (StatusCode::OK, Json(res)).into_response(),
+        Ok(Err(err)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("snap task failed: {err}") })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct SaveRouteBody {
+    #[serde(default)]
+    id: Option<String>,
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    loop_route: bool,
+    #[serde(default)]
+    reverse: bool,
+    #[serde(default)]
+    anchors: Vec<RouteAnchor>,
+    #[serde(default)]
+    waypoints: Option<Vec<RouteWaypoint>>,
+    #[serde(default)]
+    geometry: Option<Vec<RoutePoint>>,
+    #[serde(default)]
+    surface: Option<SurfaceBreakdown>,
+    #[serde(default)]
+    surface_spans: Option<Vec<SurfaceSpan>>,
+}
+
+async fn post_save_route(
+    State(state): State<WebState>,
+    Json(body): Json<SaveRouteBody>,
+) -> impl IntoResponse {
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "route name is required" })),
+        )
+            .into_response();
+    }
+
+    let explicit_id = body
+        .id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if let Some(ref raw_id) = explicit_id {
+        if let Err(err) = storage::validate_safe_route_id(raw_id) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    }
+
+    let provided_geom = body.geometry.filter(|g| !g.is_empty());
+    let (
+        anchors,
+        geometry,
+        waypoints,
+        total_distance_m,
+        elev_gain_m,
+        profile_samples,
+        surface,
+        surface_spans,
+    ) = if let Some(geom) = provided_geom {
+        let anchors = if body.anchors.is_empty() {
+            anchors_from_geometry(&geom)
+        } else {
+            body.anchors
+        };
+        let wps = body
+            .waypoints
+            .filter(|w| !w.is_empty())
+            .unwrap_or_else(|| decimate_to_waypoints(&geom, 120.0, 180.0, 22.0));
+        let (dist, gain) = compute_path_stats(&geom);
+        let prof = build_profile_samples(&geom, DEFAULT_PROFILE_SAMPLES);
+        let surface = body.surface.unwrap_or_default();
+        let surface_spans = body.surface_spans.unwrap_or_default();
+        (anchors, geom, wps, dist, gain, prof, surface, surface_spans)
+    } else {
+        let graph = {
+            let mgr = state.route_manager.read().await;
+            mgr.road_graph.clone()
+        };
+        let anchors = body.anchors;
+        let loop_route = body.loop_route;
+        let snapped = match tokio::task::spawn_blocking(move || {
+            snap_route_with_graph(graph, &anchors, loop_route)
+        })
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(err)) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": err })),
+                )
+                    .into_response();
+            }
+            Err(err) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("snap task failed: {err}") })),
+                )
+                    .into_response();
+            }
+        };
+        let wps = body
+            .waypoints
+            .filter(|w| !w.is_empty())
+            .unwrap_or(snapped.waypoints);
+        let surface = body
+            .surface
+            .filter(|s| !s.is_empty())
+            .unwrap_or(snapped.surface);
+        let surface_spans = body
+            .surface_spans
+            .filter(|sp| !sp.is_empty())
+            .unwrap_or(snapped.surface_spans);
+        (
+            snapped.anchors,
+            snapped.geometry,
+            wps,
+            snapped.total_distance_m,
+            snapped.elev_gain_m,
+            snapped.profile_samples,
+            surface,
+            surface_spans,
+        )
+    };
+
+    let mut mgr = state.route_manager.write().await;
+    let (id, existing_created_at) = match explicit_id {
+        Some(raw_id) => {
+            let created = mgr.load_route(&raw_id).ok().map(|r| r.created_at_unix_s);
+            (raw_id, created)
+        }
+        None => (mgr.unique_route_id(&name), None),
+    };
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let route = RouteDefinition {
+        id,
+        name,
+        description: body.description.unwrap_or_default(),
+        loop_route: body.loop_route,
+        reverse: body.reverse,
+        anchors,
+        waypoints,
+        geometry,
+        total_distance_m,
+        elev_gain_m,
+        profile_samples,
+        surface,
+        surface_spans,
+        created_at_unix_s: existing_created_at.unwrap_or(now),
+        updated_at_unix_s: now,
+    };
+
+    match mgr.save_route(&route) {
+        Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
+        Err(err) => (
+            io_error_status(&err),
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn delete_route_by_id(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let (res, notify_needed) = {
+        let mut mgr = state.route_manager.write().await;
+        let was_active = mgr.active.as_ref().is_some_and(|a| a.route.id == id);
+        let res = mgr.delete_route(&id);
+        let notify = was_active && res.is_ok();
+        (res, notify)
+    };
+    if notify_needed {
+        state.route_notify.notify_one();
+    }
+    match res {
+        Ok(()) => (StatusCode::OK, Json(serde_json::json!({ "ok": true }))).into_response(),
+        Err(err) => (
+            io_error_status(&err),
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_route_gpx(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<String>,
+) -> impl IntoResponse {
+    let route = {
+        let mgr = state.route_manager.read().await;
+        mgr.load_route(&id)
+    };
+    let route = match route {
+        Ok(r) => r,
+        Err(err) => {
+            return (
+                io_error_status(&err),
+                Json(serde_json::json!({ "error": err.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut pts: Vec<(f32, f32, f32)> = if !route.geometry.is_empty() {
+        route.geometry.iter().map(|p| (p.x, p.y, p.z)).collect()
+    } else {
+        route.waypoints.iter().map(|w| (w.x, w.y, w.z)).collect()
+    };
+    if route.reverse {
+        pts.reverse();
+    }
+    let xml = export_route_gpx(&route.name, &pts);
+    let disp = format!("attachment; filename=\"{}.gpx\"", route.id);
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/gpx+xml".to_string()),
+            (header::CONTENT_DISPOSITION, disp),
+        ],
+        xml,
+    )
+        .into_response()
+}
+
+#[derive(Debug, Deserialize)]
+struct ImportGpxBody {
+    name: String,
+    gpx: String,
+    #[serde(default)]
+    loop_route: bool,
+}
+
+async fn post_import_gpx(
+    State(state): State<WebState>,
+    Json(body): Json<ImportGpxBody>,
+) -> impl IntoResponse {
+    let name = body.name.trim().to_string();
+    if name.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "route name is required" })),
+        )
+            .into_response();
+    }
+    let parsed = match parse_gpx_points(&body.gpx) {
+        Ok(pts) => pts,
+        Err(err) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
+        }
+    };
+    let raw: Vec<(f32, f32, f32)> = parsed
+        .into_iter()
+        .map(|(x, y, z)| (x, y, z.unwrap_or(0.0)))
+        .collect();
+    let geometry = simplify_rdp(&raw, 8.0);
+    let anchors = anchors_from_geometry(&geometry);
+
+    let mut mgr = state.route_manager.write().await;
+    let id = mgr.unique_route_id(&name);
+    let route = mgr.build_route_from_geometry(
+        id,
+        name,
+        "Imported from GPX".to_string(),
+        body.loop_route,
+        false,
+        anchors,
+        geometry,
+        None,
+    );
+    match mgr.save_route(&route) {
+        Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
+        Err(err) => (
+            io_error_status(&err),
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn get_recordings(State(state): State<WebState>) -> Json<serde_json::Value> {
+    let recordings = {
+        let mgr = state.route_manager.read().await;
+        mgr.list_recordings()
+    };
+    Json(serde_json::json!({ "recordings": recordings }))
+}
+
+const MAX_TRAIL_POINTS: usize = 600;
+
+async fn get_ride_trail(State(state): State<WebState>) -> Json<serde_json::Value> {
+    let points = {
+        let mgr = state.route_manager.read().await;
+        downsample_trail(&mgr.live_track, MAX_TRAIL_POINTS)
+    };
+    Json(serde_json::json!({ "points": points }))
+}
+
+#[derive(Debug, Deserialize)]
+struct FromRecordingBody {
+    #[serde(default)]
+    filename: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    loop_route: bool,
+}
+
+async fn post_route_from_recording(
+    State(state): State<WebState>,
+    Json(body): Json<FromRecordingBody>,
+) -> impl IntoResponse {
+    let (raw_points, default_name): (Vec<(f32, f32, f32)>, String) =
+        if let Some(filename) = body.filename.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if let Err(err) = storage::validate_safe_gpx_filename(filename) {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": err.to_string() })),
+                )
+                    .into_response();
+            }
+            let out_dir = {
+                let mgr = state.route_manager.read().await;
+                mgr.out_dir.clone()
+            };
+            let path = out_dir.join(filename);
+            let xml = match fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(err) => {
+                    return (
+                        io_error_status(&err),
+                        Json(serde_json::json!({ "error": err.to_string() })),
+                    )
+                        .into_response();
+                }
+            };
+            let parsed = match parse_gpx_points(&xml) {
+                Ok(pts) => pts,
+                Err(err) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": err })),
+                    )
+                        .into_response();
+                }
+            };
+            let stem = filename
+                .strip_suffix(".gpx")
+                .or_else(|| filename.strip_suffix(".GPX"))
+                .unwrap_or(filename)
+                .to_string();
+            (
+                parsed
+                    .into_iter()
+                    .map(|(x, y, z)| (x, y, z.unwrap_or(0.0)))
+                    .collect(),
+                stem,
+            )
+        } else {
+            let mgr = state.route_manager.read().await;
+            let pts: Vec<(f32, f32, f32)> =
+                mgr.live_track.iter().map(|p| (p.x, p.y, p.z)).collect();
+            (pts, "Live Ride Route".to_string())
+        };
+
+    if raw_points.len() < 2 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "recording needs at least 2 points" })),
+        )
+            .into_response();
+    }
+
+    let name = body
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or(default_name);
+    let geometry = simplify_rdp(&raw_points, 8.0);
+    let anchors = anchors_from_geometry(&geometry);
+
+    let mut mgr = state.route_manager.write().await;
+    let id = mgr.unique_route_id(&name);
+    let route = mgr.build_route_from_geometry(
+        id,
+        name,
+        "Converted from recording".to_string(),
+        body.loop_route,
+        false,
+        anchors,
+        geometry,
+        None,
+    );
+    match mgr.save_route(&route) {
+        Ok(saved) => (StatusCode::OK, Json(saved)).into_response(),
+        Err(err) => (
+            io_error_status(&err),
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ActivateRouteBody {
+    id: String,
+    #[serde(default)]
+    loop_route: Option<bool>,
+    #[serde(default)]
+    reverse: Option<bool>,
+}
+
+async fn post_activate_route(
+    State(state): State<WebState>,
+    Json(body): Json<ActivateRouteBody>,
+) -> impl IntoResponse {
+    let res = {
+        let mut mgr = state.route_manager.write().await;
+        mgr.activate_route(&body.id, body.loop_route, body.reverse)
+    };
+    match res {
+        Ok(summary) => {
+            state.route_notify.notify_one();
+            (StatusCode::OK, Json(summary)).into_response()
+        }
+        Err(err) => (
+            io_error_status(&err),
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_stop_route(State(state): State<WebState>) -> impl IntoResponse {
+    {
+        let mut mgr = state.route_manager.write().await;
+        mgr.stop_route();
+    }
+    state.route_notify.notify_one();
+    (StatusCode::OK, Json(serde_json::json!({ "ok": true })))
 }
 
 async fn get_state(State(state): State<WebState>) -> Json<UiSnapshot> {
@@ -536,6 +1273,7 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routes::SnappedRouteResponse;
 
     fn default_ctrl() -> ControlState {
         ControlState {
@@ -552,6 +1290,7 @@ mod tests {
             mock_grade_pct: 0.0,
             rider_weight_kg: 75.0,
             bike_weight_kg: 7.5,
+            ftp_w: 250.0,
             trainer_difficulty_pct: 100.0,
             slope_scale: 0.5,
             steer_mode: "native".to_string(),
@@ -660,5 +1399,445 @@ mod tests {
         });
         assert_eq!(ctrl.steer_deadband_deg, 15.0);
         assert_eq!(ctrl.steer_scale, 3.0);
+    }
+
+    #[test]
+    fn apply_patch_clamps_and_validates_ftp_w() {
+        let mut ctrl = default_ctrl();
+        assert_eq!(ctrl.ftp_w, 250.0);
+
+        ctrl.apply_patch(ControlPatch {
+            ftp_w: Some(315.0),
+            ..Default::default()
+        });
+        assert_eq!(ctrl.ftp_w, 315.0);
+
+        ctrl.apply_patch(ControlPatch {
+            ftp_w: Some(10.0),
+            ..Default::default()
+        });
+        assert_eq!(ctrl.ftp_w, 50.0);
+
+        ctrl.apply_patch(ControlPatch {
+            ftp_w: Some(2500.0),
+            ..Default::default()
+        });
+        assert_eq!(ctrl.ftp_w, 1000.0);
+
+        // Non-finite values are ignored.
+        ctrl.apply_patch(ControlPatch {
+            ftp_w: Some(f32::NAN),
+            ..Default::default()
+        });
+        assert_eq!(ctrl.ftp_w, 1000.0);
+
+        ctrl.apply_patch(ControlPatch {
+            ftp_w: Some(f32::INFINITY),
+            ..Default::default()
+        });
+        assert_eq!(ctrl.ftp_w, 1000.0);
+    }
+
+    #[test]
+    fn ws_inbound_deserializes_set_hud_mode_action() {
+        let msg: WsInbound = serde_json::from_str(r#"{"type":"action","action":"set_hud_mode","arg":2}"#)
+            .expect("valid set_hud_mode action");
+        match msg {
+            WsInbound::Action { action, arg } => {
+                assert!(matches!(action, ActionKind::SetHudMode));
+                assert_eq!(arg, 2);
+            }
+            other => panic!("expected WsInbound::Action, got {other:?}"),
+        }
+    }
+
+    async fn http_req_with_headers(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = match body {
+            Some(b) => format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                b.len()
+            ),
+            None => format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+            ),
+        };
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8(raw).unwrap();
+        let (head, resp_body) = text.split_once("\r\n\r\n").unwrap();
+        let status: u16 = head
+            .lines()
+            .next()
+            .unwrap()
+            .split_whitespace()
+            .nth(1)
+            .unwrap()
+            .parse()
+            .unwrap();
+        (status, head.to_string(), resp_body.to_string())
+    }
+
+    async fn http_req(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String) {
+        let (status, _, body) = http_req_with_headers(addr, method, path, body).await;
+        (status, body)
+    }
+
+    fn make_test_web_state(map_dir: PathBuf, out_dir: PathBuf) -> WebState {
+        let ctrl = default_ctrl();
+        let (control_tx, _) = watch::channel(ctrl.clone());
+        let snapshot = UiSnapshot {
+            game_state: "WAIT".to_string(),
+            on_bike: false,
+            in_air: false,
+            override_enabled: true,
+            autopilot: false,
+            show_hud: true,
+            hud_mode: "full".to_string(),
+            bike_model: "tribike".to_string(),
+            bike_index: 0,
+            pipe_connected: false,
+            trainer_connected: false,
+            sterzo_connected: false,
+            hr_connected: false,
+            ftms_status: DeviceStatus::default(),
+            hrm_status: DeviceStatus::default(),
+            sterzo_status: DeviceStatus::default(),
+            sim_target: SimTargetSnapshot::default(),
+            web_clients: 0,
+            ble_scan: BleScanSnapshot::default(),
+            recording: false,
+            power_w: 0.0,
+            cadence_rpm: 0.0,
+            heart_rate_bpm: 0.0,
+            target_speed_kmh: 0.0,
+            actual_speed_kmh: 0.0,
+            raw_grade_pct: 0.0,
+            trainer_grade_pct: 0.0,
+            surface_name: "tarmac".to_string(),
+            steer_angle_deg: 0.0,
+            steer_norm: 0.0,
+            distance_m: 0.0,
+            elapsed_s: 0,
+            trackpoints: 0,
+            last_saved_gpx: None,
+            config_path: None,
+            session_resumed: false,
+            pos_x: 0.0,
+            pos_y: 0.0,
+            heading_rad: 0.0,
+            active_route: None,
+            history: vec![],
+            control: ctrl,
+        };
+        let (_, snapshot_rx) = watch::channel(snapshot);
+        let (action_tx, _) = mpsc::channel(8);
+        let (webbt_tx, _) = mpsc::channel(8);
+        let (ble_cmd_tx, _) = mpsc::channel(8);
+        let (notice_tx, _) = broadcast::channel(8);
+        let mut mgr = RouteManager::new(None, map_dir, out_dir);
+        mgr.live_track = vec![
+            RoutePoint { x: 0.0, y: 0.0, z: 2.0 },
+            RoutePoint { x: 250.0, y: 0.0, z: 5.0 },
+        ];
+        WebState {
+            control_tx,
+            snapshot_rx,
+            action_tx,
+            webbt_tx,
+            ble_cmd_tx,
+            notice_tx,
+            ws_clients_count: Arc::new(AtomicUsize::new(0)),
+            route_manager: Arc::new(RwLock::new(mgr)),
+            route_notify: Arc::new(Notify::new()),
+        }
+    }
+
+    #[tokio::test]
+    async fn routes_and_map_rest_endpoints_end_to_end() {
+        let state = make_test_web_state(
+            PathBuf::from("nonexistent-map-dir"),
+            PathBuf::from("nonexistent-out-dir"),
+        );
+        let app = build_router(PathBuf::from("."), state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // GET /api/map/config returns safe v4 defaults without cached files.
+        let (status, body) = http_req(addr, "GET", "/api/map/config", None).await;
+        assert_eq!(status, 200);
+        let cfg: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(cfg["graph_loaded"], false);
+        assert_eq!(cfg["has_basemap"], false);
+        assert_eq!(cfg["has_road_meta"], false);
+        assert_eq!(cfg["tile_versions"]["latest"], "v4");
+
+        // GET /api/map/roads returns empty 5-class payload with Cache-Control when absent.
+        let (status, headers, body) = http_req_with_headers(addr, "GET", "/api/map/roads", None).await;
+        assert_eq!(status, 200);
+        assert!(
+            headers.to_ascii_lowercase().contains("cache-control: public, max-age=3600"),
+            "missing cache-control header: {headers}"
+        );
+        let roads: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(roads["has_meta"], false);
+        assert_eq!(
+            roads["classes"],
+            serde_json::json!(["paved", "highway", "dirt", "tunnel", "rail"])
+        );
+        for cls in ["paved", "highway", "dirt", "tunnel", "rail"] {
+            assert_eq!(roads["lines"][cls].as_array().unwrap().len(), 0);
+        }
+
+        // GET /api/map/basemap returns 404 when absent.
+        let (status, _) = http_req(addr, "GET", "/api/map/basemap", None).await;
+        assert_eq!(status, 404);
+
+        // POST /api/routes/snap chord fallback.
+        let (status, body) = http_req(
+            addr,
+            "POST",
+            "/api/routes/snap",
+            Some(r#"{"anchors":[{"x":0,"y":0,"z":2},{"x":300,"y":0,"z":8}],"loop_route":false}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let snapped: SnappedRouteResponse = serde_json::from_str(&body).unwrap();
+        assert!(!snapped.snapped_to_graph);
+        assert!(snapped.total_distance_m > 300.0);
+
+        // POST /api/routes create.
+        let (status, body) = http_req(
+            addr,
+            "POST",
+            "/api/routes",
+            Some(r#"{"name":"Beach Sprint","anchors":[{"x":0,"y":0,"z":1},{"x":400,"y":0,"z":5}],"loop_route":false,"reverse":false}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let created: RouteDefinition = serde_json::from_str(&body).unwrap();
+        assert_eq!(created.id, "beach-sprint");
+
+        // GET /api/routes list omits dense geometry.
+        let (status, body) = http_req(addr, "GET", "/api/routes", None).await;
+        assert_eq!(status, 200);
+        let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(list["routes"].as_array().unwrap().len(), 1);
+        assert!(list["routes"][0].get("geometry").is_none());
+
+        // GET /api/routes/{id} returns full definition.
+        let (status, body) = http_req(addr, "GET", "/api/routes/beach-sprint", None).await;
+        assert_eq!(status, 200);
+        let loaded: RouteDefinition = serde_json::from_str(&body).unwrap();
+        assert_eq!(loaded.geometry.len(), 2);
+
+        // GET /api/routes/{id}/gpx returns GPX 1.1.
+        let (status, gpx_xml) = http_req(addr, "GET", "/api/routes/beach-sprint/gpx", None).await;
+        assert_eq!(status, 200);
+        assert!(gpx_xml.contains("<gpx"));
+        assert!(gpx_xml.contains("Beach Sprint"));
+
+        // POST /api/routes/import-gpx round-trips exported GPX.
+        let import_body = serde_json::json!({
+            "name": "Imported Copy",
+            "gpx": gpx_xml,
+            "loop_route": true
+        })
+        .to_string();
+        let (status, body) = http_req(addr, "POST", "/api/routes/import-gpx", Some(&import_body)).await;
+        assert_eq!(status, 200);
+        let imported: RouteDefinition = serde_json::from_str(&body).unwrap();
+        assert_eq!(imported.id, "imported-copy");
+        assert!(imported.loop_route);
+
+        // POST /api/routes/from-recording converts live_track.
+        let (status, body) = http_req(
+            addr,
+            "POST",
+            "/api/routes/from-recording",
+            Some(r#"{"name":"Live Snapshot"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let from_live: RouteDefinition = serde_json::from_str(&body).unwrap();
+        assert_eq!(from_live.id, "live-snapshot");
+
+        // GET /api/recordings returns empty list when out_dir absent.
+        let (status, body) = http_req(addr, "GET", "/api/recordings", None).await;
+        assert_eq!(status, 200);
+        let recs: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(recs["recordings"].as_array().unwrap().len(), 0);
+
+        // GET /api/ride/trail returns exact live_track points when <= 600.
+        let (status, body) = http_req(addr, "GET", "/api/ride/trail", None).await;
+        assert_eq!(status, 200);
+        let trail: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let pts = trail["points"].as_array().unwrap();
+        assert_eq!(pts.len(), 2);
+        assert_eq!(pts[0], serde_json::json!([0.0, 0.0]));
+        assert_eq!(pts[1], serde_json::json!([250.0, 0.0]));
+
+        // GET /api/ride/trail downsamples > 600 points to 600 keeping first & last.
+        {
+            let mut mgr = state.route_manager.write().await;
+            mgr.live_track = (0..1500)
+                .map(|i| RoutePoint {
+                    x: i as f32,
+                    y: (i as f32) * 0.5,
+                    z: 0.0,
+                })
+                .collect();
+        }
+        let (status, body) = http_req(addr, "GET", "/api/ride/trail", None).await;
+        assert_eq!(status, 200);
+        let trail: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let pts = trail["points"].as_array().unwrap();
+        assert_eq!(pts.len(), 600);
+        assert_eq!(pts[0], serde_json::json!([0.0, 0.0]));
+        assert_eq!(pts[599], serde_json::json!([1499.0, 749.5]));
+
+        // POST /api/routes/activate & /stop.
+        let (status, body) = http_req(
+            addr,
+            "POST",
+            "/api/routes/activate",
+            Some(r#"{"id":"beach-sprint","reverse":true}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let active: ActiveRouteSummary = serde_json::from_str(&body).unwrap();
+        assert_eq!(active.id, "beach-sprint");
+        assert!(active.reverse);
+        assert!(state.route_manager.read().await.active.is_some());
+
+        let (status, _) = http_req(addr, "POST", "/api/routes/stop", Some("{}")).await;
+        assert_eq!(status, 200);
+        assert!(state.route_manager.read().await.active.is_none());
+
+        // Path traversal rejected.
+        let (status, _) = http_req(addr, "GET", "/api/routes/foo..bar", None).await;
+        assert_eq!(status, 400);
+
+        // DELETE /api/routes/{id}.
+        let (status, _) = http_req(addr, "DELETE", "/api/routes/beach-sprint", None).await;
+        assert_eq!(status, 200);
+        let (status, _) = http_req(addr, "GET", "/api/routes/beach-sprint", None).await;
+        assert_eq!(status, 404);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn map_roads_and_surface_breakdown_roundtrip() {
+        use gtbikevi_physics::{RoadGraph, ROAD_CLASS_DIRT, ROAD_CLASS_HIGHWAY, ROAD_CLASS_PAVED};
+
+        let state = make_test_web_state(
+            PathBuf::from("nonexistent-map-dir"),
+            PathBuf::from("nonexistent-out-dir"),
+        );
+        {
+            let g = RoadGraph::from_raw_nodes(
+                vec![
+                    (0.0, 0.0, 0.0, vec![1 << 1]),
+                    (100.0, 0.0, 0.0, vec![0 << 1, 2 << 1]),
+                    (200.0, 0.0, 0.0, vec![1 << 1]),
+                ],
+                vec![],
+            )
+            .unwrap()
+            .with_node_classes(vec![ROAD_CLASS_HIGHWAY, ROAD_CLASS_HIGHWAY, ROAD_CLASS_DIRT]);
+            let mut mgr = state.route_manager.write().await;
+            mgr.road_graph = Some(Arc::new(g));
+        }
+
+        let app = build_router(PathBuf::from("."), state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // GET /api/map/config reflects graph_has_meta == true.
+        let (status, body) = http_req(addr, "GET", "/api/map/config", None).await;
+        assert_eq!(status, 200);
+        let cfg: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(cfg["graph_loaded"], true);
+        assert_eq!(cfg["has_road_meta"], true);
+
+        // GET /api/map/roads returns polylines grouped by class and caches serialized JSON.
+        let (status, headers, body) = http_req_with_headers(addr, "GET", "/api/map/roads", None).await;
+        assert_eq!(status, 200);
+        assert!(headers.to_ascii_lowercase().contains("cache-control: public, max-age=3600"));
+        let roads: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(roads["has_meta"], true);
+        assert_eq!(roads["lines"]["highway"].as_array().unwrap().len(), 1);
+        assert_eq!(roads["lines"]["dirt"].as_array().unwrap().len(), 1);
+        assert_eq!(roads["lines"]["paved"].as_array().unwrap().len(), 0);
+        assert!(state.route_manager.read().await.roads_json_cache.get().is_some());
+
+        // Second request hits the cache identically.
+        let (status2, _, body2) = http_req_with_headers(addr, "GET", "/api/map/roads", None).await;
+        assert_eq!(status2, 200);
+        assert_eq!(body2, body);
+
+        // POST /api/routes with snapped anchors persists surface & surface_spans.
+        let (status, body) = http_req(
+            addr,
+            "POST",
+            "/api/routes",
+            Some(r#"{"name":"Mixed Surface","anchors":[{"x":0,"y":0},{"x":200,"y":0}],"loop_route":false}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let created: RouteDefinition = serde_json::from_str(&body).unwrap();
+        assert!((created.surface.highway_m - 100.0).abs() < 1e-3);
+        assert!((created.surface.dirt_m - 100.0).abs() < 1e-3);
+        assert_eq!(created.surface_spans.len(), 2);
+
+        // POST /api/routes with explicit geometry preserves caller-provided surface & surface_spans.
+        let (status, body) = http_req(
+            addr,
+            "POST",
+            "/api/routes",
+            Some(
+                r#"{"name":"Custom Surface","geometry":[{"x":0,"y":0,"z":0},{"x":150,"y":0,"z":0}],"surface":{"paved_m":50,"highway_m":0,"dirt_m":100,"tunnel_m":0,"rail_m":0},"surface_spans":[{"start_m":0,"end_m":50,"class":0},{"start_m":50,"end_m":150,"class":2}]}"#,
+            ),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let custom: RouteDefinition = serde_json::from_str(&body).unwrap();
+        assert!((custom.surface.paved_m - 50.0).abs() < 1e-3);
+        assert!((custom.surface.dirt_m - 100.0).abs() < 1e-3);
+        assert_eq!(custom.surface_spans[0].class, ROAD_CLASS_PAVED);
+        assert_eq!(custom.surface_spans[1].class, ROAD_CLASS_DIRT);
+
+        // GET /api/routes returns RouteSummary with surface breakdown populated.
+        let (status, body) = http_req(addr, "GET", "/api/routes", None).await;
+        assert_eq!(status, 200);
+        let list: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let routes = list["routes"].as_array().unwrap();
+        let mixed = routes.iter().find(|r| r["id"] == "mixed-surface").unwrap();
+        assert_eq!(mixed["surface"]["highway_m"], 100.0);
+        assert_eq!(mixed["surface"]["dirt_m"], 100.0);
+        let custom_s = routes.iter().find(|r| r["id"] == "custom-surface").unwrap();
+        assert_eq!(custom_s["surface"]["paved_m"], 50.0);
+        assert_eq!(custom_s["surface"]["dirt_m"], 100.0);
+
+        server.abort();
     }
 }

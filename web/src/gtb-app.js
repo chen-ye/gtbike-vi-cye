@@ -1,5 +1,7 @@
-import { LitElement, html } from 'lit';
+import { LitElement, html, svg } from 'lit';
 import { BridgeClient } from './client.js';
+import './ride-minimap.js';
+import './routes-view.js';
 import { WebBtManager } from './webbt.js';
 
 /**
@@ -8,15 +10,144 @@ import { WebBtManager } from './webbt.js';
  * @typedef {import('./client.js').DeviceStatus} DeviceStatus
  * @typedef {import('./client.js').BleDiscoveredDevice} BleDiscoveredDevice
  * @typedef {import('./client.js').BleScanSnapshot} BleScanSnapshot
+ * @typedef {import('./client.js').HistorySample} HistorySample
+ * @typedef {import('./client.js').ActiveRouteSummary} ActiveRouteSummary
+ * @typedef {import('./client.js').UiSnapshot} UiSnapshot
+ * @typedef {'ride' | 'routes' | 'settings'} NavTab
  */
 
 const KMH_TO_MPH = 0.621371192;
 const M_TO_MI = 1 / 1609.344;
+const M_TO_FT = 3.2808399;
 const KG_TO_LB = 2.20462262;
+const DEFAULT_FTP_W = 250;
+const HISTORY_CAPACITY = 300;
+const RESET_CONFIRM_TIMEOUT_MS = 8000;
+
+/** @type {ReadonlyArray<{ index: number; label: string }>} */
+const BIKE_MODELS = [
+  { index: 0, label: 'Tri-Bike' },
+  { index: 1, label: 'Scorcher (MTB)' },
+  { index: 2, label: 'Erode' },
+  { index: 3, label: 'Cruiser' },
+  { index: 4, label: 'BMX' },
+];
+
+/** @type {ReadonlyArray<{ index: number; id: 'full' | 'compact' | 'minimal' | 'off'; label: string }>} */
+const HUD_MODES = [
+  { index: 0, id: 'full', label: 'Full' },
+  { index: 1, id: 'compact', label: 'Comp' },
+  { index: 2, id: 'minimal', label: 'Min' },
+  { index: 3, id: 'off', label: 'Off' },
+];
+
+/** @type {ReadonlyArray<{ watts: number; cadence: number; label: string }>} */
+const POWER_PRESETS = [
+  { watts: 0, cadence: 0, label: 'Coast 0W' },
+  { watts: 150, cadence: 82, label: '150W' },
+  { watts: 250, cadence: 90, label: '250W' },
+  { watts: 450, cadence: 105, label: 'Sprint 450W' },
+];
+
+/** @type {ReadonlyArray<{ bpm: number; label: string }>} */
+const HR_PRESETS = [
+  { bpm: 110, label: '110 BPM' },
+  { bpm: 145, label: '145 BPM' },
+  { bpm: 175, label: '175 BPM' },
+];
+
+/** @type {ReadonlyArray<{ deg: number; label: string }>} */
+const STEER_PRESETS = [
+  { deg: -18, label: 'Left -18°' },
+  { deg: 0, label: 'Center 0°' },
+  { deg: 18, label: 'Right +18°' },
+];
+
+/** @type {ReadonlyArray<{ grade: number; label: string }>} */
+const GRADE_PRESETS = [
+  { grade: -4, label: '-4%' },
+  { grade: 0, label: '0%' },
+  { grade: 5, label: '+5%' },
+  { grade: 10, label: '+10%' },
+];
 
 /**
- * @param {number} seconds
+ * Exact 7-zone Coggan FTP palette matching `crates/plugin/src/charts.rs`.
+ * @type {ReadonlyArray<{ idx: number; short: string; tag: string; color: string }>}
  */
+const ZONES = [
+  { idx: 0, short: 'Z1', tag: 'Z1 REC', color: '#94a3b8' },
+  { idx: 1, short: 'Z2', tag: 'Z2 END', color: '#38bdf8' },
+  { idx: 2, short: 'Z3', tag: 'Z3 TMP', color: '#22c55e' },
+  { idx: 3, short: 'Z4', tag: 'Z4 THR', color: '#facc15' },
+  { idx: 4, short: 'Z5', tag: 'Z5 VO2', color: '#fb923c' },
+  { idx: 5, short: 'Z6', tag: 'Z6 ANA', color: '#f43f5e' },
+  { idx: 6, short: 'Z7', tag: 'Z7 NEU', color: '#c084fc' },
+];
+
+/** @returns {NavTab} */
+function parseHashTab() {
+  const raw = window.location.hash.replace(/^#\/?/, '').toLowerCase();
+  if (raw === 'routes') return 'routes';
+  if (raw === 'settings' || raw === 'sensors') return 'settings';
+  return 'ride';
+}
+
+/**
+ * Compact distance to next waypoint (e.g. `0.4 mi`, `320 ft`, `420 m`, `1.2 km`).
+ * @param {number} meters
+ * @param {boolean} isImperial
+ */
+function formatNextWpDist(meters, isImperial) {
+  const m = Number.isFinite(meters) ? Math.max(0, meters) : 0;
+  if (isImperial) {
+    const mi = m * M_TO_MI;
+    return mi >= 0.1 ? `${mi.toFixed(1)} mi` : `${Math.round(m * M_TO_FT)} ft`;
+  }
+  return m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${Math.round(m)} m`;
+}
+
+/** @param {string} filePath */
+function basename(filePath) {
+  const parts = filePath.split(/[\\/]/);
+  return parts.at(-1) || filePath;
+}
+
+/** @param {number} ftpW */
+function effectiveFtp(ftpW) {
+  return Number.isFinite(ftpW) && ftpW > 0 ? ftpW : DEFAULT_FTP_W;
+}
+
+/**
+ * @param {number} powerW
+ * @param {number} ftpW
+ */
+function classifyZone(powerW, ftpW) {
+  const ftp = effectiveFtp(ftpW);
+  const p = Number.isFinite(powerW) ? Math.max(0, powerW) : 0;
+  const ratio = p / ftp;
+  if (ratio <= 0.55) return ZONES[0];
+  if (ratio <= 0.75) return ZONES[1];
+  if (ratio <= 0.9) return ZONES[2];
+  if (ratio <= 1.05) return ZONES[3];
+  if (ratio <= 1.2) return ZONES[4];
+  if (ratio <= 1.5) return ZONES[5];
+  return ZONES[6];
+}
+
+/**
+ * Exact slope grade palette matching `crates/plugin/src/charts.rs`.
+ * @param {number} gradePct
+ */
+function gradeColor(gradePct) {
+  if (!Number.isFinite(gradePct)) return '#cbd5e1';
+  if (gradePct >= 8) return '#ef4444';
+  if (gradePct >= 3) return '#f59e0b';
+  if (gradePct <= -1) return '#22c55e';
+  return '#cbd5e1';
+}
+
+/** @param {number} seconds */
 function formatDuration(seconds) {
   const s = Math.max(0, Math.floor(seconds));
   const hrs = Math.floor(s / 3600);
@@ -26,9 +157,7 @@ function formatDuration(seconds) {
   return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 
-/**
- * @param {number} grade
- */
+/** @param {number} grade */
 function gradeClass(grade) {
   if (grade >= 8) return 'grade-steep';
   if (grade >= 3) return 'grade-up';
@@ -37,26 +166,79 @@ function gradeClass(grade) {
 }
 
 /**
+ * Borderless inline sensor source status token for `#sensors`.
  * @param {DeviceStatus | undefined} status
  * @param {boolean} mocked
  */
-function formatSourceBadge(status, mocked) {
+function formatSourceToken(status, mocked) {
   if (mocked || status?.source === 'mock') {
-    return { label: 'MOCK', cls: 'mock' };
+    return { label: 'MOCK', cls: 'is-mock' };
   }
   if (status?.source === 'webbt') {
-    return { label: 'WEBBT', cls: 'ok' };
+    return { label: 'WEBBT', cls: 'is-ok' };
   }
   if (status?.source === 'native') {
-    return { label: 'NATIVE', cls: 'ok' };
+    return { label: 'NATIVE', cls: 'is-ok' };
   }
   if (status?.source === 'ftms') {
-    return { label: 'VIA FTMS', cls: 'ok' };
+    return { label: 'VIA FTMS', cls: 'is-ok' };
   }
   if (status?.native_scanning) {
-    return { label: 'SCANNING', cls: 'warn' };
+    return { label: 'SCANNING', cls: 'is-warn' };
   }
-  return { label: 'IDLE', cls: '' };
+  return { label: 'IDLE', cls: 'is-nominal' };
+}
+
+/**
+ * Quiet-dark HUD sensor status token: returns `null` when nominal live,
+ * and a compact borderless dot + short token ONLY when non-nominal.
+ * @param {DeviceStatus | undefined} status
+ * @param {boolean} mocked
+ * @param {string} sensorName
+ * @param {boolean} [isHrm]
+ */
+function formatHudSensorToken(status, mocked, sensorName, isHrm = false) {
+  if (mocked || status?.source === 'mock') {
+    return { label: 'MOCK', cls: 'is-mock', title: `${sensorName}: simulated — open Settings` };
+  }
+  if (status?.source === 'native' || status?.source === 'webbt') {
+    return null;
+  }
+  if (isHrm && status?.source === 'ftms') {
+    return null;
+  }
+  if (status?.native_scanning) {
+    return { label: 'SCAN', cls: 'is-warn', title: `${sensorName}: scanning — open Settings` };
+  }
+  return { label: 'OFF', cls: 'is-off', title: `${sensorName}: offline — open Settings to pair` };
+}
+
+/**
+ * Quiet-dark HUD steering token: returns `null` when Sterzo is live or Manual is idle,
+ * and a short non-wrapping token when Autosteer, Mock, or Scan is active.
+ * @param {UiSnapshot | null} snap
+ * @param {boolean} mockSterzo
+ */
+function formatSteeringModeToken(snap, mockSterzo) {
+  if (snap?.autopilot) {
+    const modeTag = (snap.control?.autopilot_mode ?? 'native_ai') === 'native_ai' ? 'AI' : 'ROAD';
+    return {
+      label: `AUTO · ${modeTag}`,
+      cls: 'is-warn',
+      title: `Autosteer active (${modeTag === 'AI' ? 'Native AI' : 'Road Follower'}) — open Settings`,
+    };
+  }
+  const status = snap?.sterzo_status;
+  if (mockSterzo || status?.source === 'mock') {
+    return { label: 'MOCK', cls: 'is-mock', title: 'Sterzo simulated — open Settings' };
+  }
+  if (status?.source === 'native' || status?.source === 'webbt') {
+    return null;
+  }
+  if (status?.native_scanning) {
+    return { label: 'SCAN', cls: 'is-warn', title: 'Scanning for Sterzo — open Settings' };
+  }
+  return null;
 }
 
 /** @param {SensorKind} sensor */
@@ -71,25 +253,92 @@ function idleBt() {
   return { status: 'idle', deviceName: null, canReconnect: false, error: null, notice: null };
 }
 
+/**
+ * Groups consecutive line segments by color into seamless area+stroke SVG path descriptors.
+ * @param {Array<{ x: number; y: number }>} pts
+ * @param {(i: number) => string} colorAtSeg
+ * @param {number} yBase
+ * @returns {Array<{ color: string; lineD: string; areaD: string }>}
+ */
+function buildColoredRuns(pts, colorAtSeg, yBase) {
+  const n = pts.length;
+  if (n < 2) return [];
+  /** @type {Array<{ color: string; lineD: string; areaD: string }>} */
+  const runs = [];
+  let start = 0;
+  let curColor = colorAtSeg(0);
+
+  /**
+   * @param {number} s
+   * @param {number} e
+   * @param {string} color
+   */
+  const pushRun = (s, e, color) => {
+    const first = pts[s];
+    const last = pts[e];
+    let lineD = `M ${first.x.toFixed(1)} ${first.y.toFixed(1)}`;
+    for (let k = s + 1; k <= e; k += 1) {
+      lineD += ` L ${pts[k].x.toFixed(1)} ${pts[k].y.toFixed(1)}`;
+    }
+    const areaD = `${lineD} L ${last.x.toFixed(1)} ${yBase.toFixed(1)} L ${first.x.toFixed(1)} ${yBase.toFixed(1)} Z`;
+    runs.push({ color, lineD, areaD });
+  };
+
+  for (let i = 1; i < n - 1; i += 1) {
+    const nextColor = colorAtSeg(i);
+    if (nextColor !== curColor) {
+      pushRun(start, i, curColor);
+      start = i;
+      curColor = nextColor;
+    }
+  }
+  pushRun(start, n - 1, curColor);
+  return runs;
+}
+
 export class GtbApp extends LitElement {
   static properties = {
     connected: { state: true },
     clientId: { state: true },
     snapshot: { state: true },
     webbtStates: { state: true },
+    activeTab: { state: true },
+    resetArmed: { state: true },
+    respawnOpen: { state: true },
+    selectedBikeIndex: { state: true },
+    ridePage: { state: true },
   };
 
   /** @type {string | null} */
   #editingNumberField = null;
   /** @type {Map<string, { value: number; until: number }>} */
   #localSliderOverrides = new Map();
+  /** @type {HistorySample[]} */
+  #localHistory = [];
+  #lastLocalSampleAt = 0;
+  #lastElevTickAt = 0;
+  #localElevM = 0;
+  /** @type {number | null} */
+  #lastElapsedS = null;
+  /** @type {number | null} */
+  #lastServerBikeIndex = null;
+  /** @type {'data' | 'map'} */
+  #prevRidePage = 'data';
+  /** @type {number | null} */
+  #resetTimer = null;
+  /** @type {() => void} */
+  #onBeforeUnload;
+  /** @type {() => void} */
+  #onHashChange;
+  /** @type {(ev: KeyboardEvent) => void} */
+  #onKeyDown;
 
   constructor() {
     super();
     this.connected = false;
     /** @type {number | null} */
     this.clientId = null;
-    /** @type {import('./client.js').UiSnapshot | null} */
+    /** @type {UiSnapshot | null} */
     this.snapshot = null;
     /** @type {Record<SensorKind, WebBtDeviceState>} */
     this.webbtStates = {
@@ -97,6 +346,13 @@ export class GtbApp extends LitElement {
       hrm: idleBt(),
       sterzo: idleBt(),
     };
+    /** @type {NavTab} */
+    this.activeTab = parseHashTab();
+    this.resetArmed = false;
+    this.respawnOpen = false;
+    this.selectedBikeIndex = 0;
+    /** @type {'data' | 'map' | 'pause'} */
+    this.ridePage = 'data';
 
     this.client = new BridgeClient();
     this.webbt = new WebBtManager();
@@ -125,7 +381,12 @@ export class GtbApp extends LitElement {
     });
 
     this.client.addEventListener('snapshot', (ev) => {
-      const snap = /** @type {CustomEvent<import('./client.js').UiSnapshot>} */ (ev).detail;
+      const snap = /** @type {CustomEvent<UiSnapshot>} */ (ev).detail;
+      this.#updateLocalHistory(snap);
+      if (snap.bike_index !== this.#lastServerBikeIndex) {
+        this.#lastServerBikeIndex = snap.bike_index;
+        this.selectedBikeIndex = snap.bike_index;
+      }
       this.snapshot = snap;
       if (snap.sim_target) {
         this.webbt.updateSimTarget(snap.sim_target);
@@ -154,10 +415,25 @@ export class GtbApp extends LitElement {
     this.#onBeforeUnload = () => {
       this.webbt.dispose();
     };
-  }
 
-  /** @type {() => void} */
-  #onBeforeUnload;
+    this.#onHashChange = () => {
+      this.activeTab = parseHashTab();
+      this.respawnOpen = false;
+      this.#disarmReset();
+    };
+
+    this.#onKeyDown = (ev) => {
+      if (ev.key === 'Escape') {
+        if (this.resetArmed) {
+          this.#disarmReset();
+        } else if (this.respawnOpen) {
+          this.respawnOpen = false;
+        } else if (this.activeTab === 'ride' && this.ridePage === 'pause') {
+          this.#resumeFromPause();
+        }
+      }
+    };
+  }
 
   // Render in light DOM so styles.css tokens apply cleanly without duplicating CSS.
   createRenderRoot() {
@@ -166,15 +442,194 @@ export class GtbApp extends LitElement {
 
   connectedCallback() {
     super.connectedCallback();
+    this.activeTab = parseHashTab();
     this.client.connect();
     window.addEventListener('beforeunload', this.#onBeforeUnload);
+    window.addEventListener('hashchange', this.#onHashChange);
+    window.addEventListener('keydown', this.#onKeyDown);
   }
 
   disconnectedCallback() {
     window.removeEventListener('beforeunload', this.#onBeforeUnload);
+    window.removeEventListener('hashchange', this.#onHashChange);
+    window.removeEventListener('keydown', this.#onKeyDown);
+    this.#disarmReset();
     this.webbt.dispose();
     this.client.disconnect();
     super.disconnectedCallback();
+  }
+
+  /**
+   * Navigates via URL hash state (bookmarkable, reload-safe, isolated per tab; no localStorage).
+   * @param {NavTab} tab
+   * @param {Event} [ev]
+   * @param {string} [scrollSelector]
+   */
+  #navigate(tab, ev, scrollSelector) {
+    if (ev) ev.preventDefault();
+    const targetHash = `#${tab}`;
+    if (window.location.hash !== targetHash) {
+      window.location.hash = targetHash;
+    }
+    this.activeTab = tab;
+    this.respawnOpen = false;
+    this.#disarmReset();
+    if (scrollSelector) {
+      void this.updateComplete.then(() => {
+        const el = this.querySelector(scrollSelector);
+        if (el instanceof HTMLElement) {
+          el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      });
+    }
+  }
+
+  #stopActiveRoute() {
+    this.client.stopRoute().catch(() => {});
+  }
+
+  #toggleMapPage() {
+    this.respawnOpen = false;
+    this.#disarmReset();
+    const next = this.ridePage === 'map' ? 'data' : 'map';
+    this.ridePage = next;
+    this.#prevRidePage = next;
+  }
+
+  #togglePausePage() {
+    if (this.ridePage === 'pause') {
+      this.#resumeFromPause();
+      return;
+    }
+    this.#prevRidePage = this.ridePage === 'map' ? 'map' : 'data';
+    this.ridePage = 'pause';
+  }
+
+  #resumeFromPause() {
+    this.ridePage = this.#prevRidePage;
+    this.respawnOpen = false;
+    this.#disarmReset();
+  }
+
+  /** @param {number} index */
+  #selectBike(index) {
+    this.selectedBikeIndex = index;
+    this.client.sendAction('select_bike', index);
+  }
+
+  #confirmRespawn() {
+    this.client.sendAction('spawn_bike', this.selectedBikeIndex);
+    this.respawnOpen = false;
+  }
+
+  #startResetTimer() {
+    this.#pauseResetTimer();
+    this.#resetTimer = window.setTimeout(() => {
+      this.resetArmed = false;
+      this.#resetTimer = null;
+    }, RESET_CONFIRM_TIMEOUT_MS);
+  }
+
+  #pauseResetTimer() {
+    if (this.#resetTimer !== null) {
+      window.clearTimeout(this.#resetTimer);
+      this.#resetTimer = null;
+    }
+  }
+
+  /** @param {FocusEvent} ev */
+  #resumeResetTimerIfLeft(ev) {
+    if (!this.resetArmed) return;
+    const container = /** @type {HTMLElement} */ (ev.currentTarget);
+    const next = ev.relatedTarget;
+    if (!(next instanceof Node) || !container.contains(next)) {
+      this.#startResetTimer();
+    }
+  }
+
+  #armReset() {
+    this.respawnOpen = false;
+    this.resetArmed = true;
+    this.#startResetTimer();
+  }
+
+  #disarmReset() {
+    this.#pauseResetTimer();
+    this.resetArmed = false;
+  }
+
+  #confirmReset() {
+    this.#disarmReset();
+    this.client.sendAction('reset_ride');
+  }
+
+  /**
+   * Maintains a lightweight local ring buffer fallback when `snap.history` is absent/empty.
+   * @param {UiSnapshot} snap
+   */
+  #updateLocalHistory(snap) {
+    const now = performance.now();
+    const prevElapsed = this.#lastElapsedS;
+    const rideReset =
+      prevElapsed !== null &&
+      ((snap.elapsed_s + 5 < prevElapsed && snap.elapsed_s <= 5) ||
+        (snap.distance_m === 0 && prevElapsed > 0 && snap.elapsed_s === 0));
+    this.#lastElapsedS = snap.elapsed_s;
+
+    if (rideReset) {
+      this.#localHistory = [];
+      this.#localElevM = 0;
+      this.#lastLocalSampleAt = 0;
+      this.#lastElevTickAt = now;
+    }
+
+    if (Array.isArray(snap.history) && snap.history.length > 0) {
+      return;
+    }
+
+    if (this.#lastElevTickAt > 0) {
+      const dtS = Math.min(1.5, Math.max(0, (now - this.#lastElevTickAt) / 1000));
+      const speedKmh = snap.on_bike ? snap.actual_speed_kmh : snap.target_speed_kmh;
+      const speedMps = Number.isFinite(speedKmh) ? Math.max(0, speedKmh) / 3.6 : 0;
+      const grade = Number.isFinite(snap.raw_grade_pct) ? snap.raw_grade_pct : 0;
+      this.#localElevM += speedMps * dtS * (grade / 100);
+    }
+    this.#lastElevTickAt = now;
+
+    const prev = this.#localHistory.at(-1);
+    const powerW = Number.isFinite(snap.power_w) ? Math.max(0, snap.power_w) : 0;
+    const hrBpm = Number.isFinite(snap.heart_rate_bpm) ? Math.max(0, snap.heart_rate_bpm) : 0;
+    const gradePct = Number.isFinite(snap.raw_grade_pct) ? snap.raw_grade_pct : 0;
+
+    const elapsedMs = now - this.#lastLocalSampleAt;
+    const significantDelta =
+      prev !== undefined &&
+      elapsedMs >= 120 &&
+      (Math.abs(powerW - prev.power_w) >= 10 ||
+        Math.abs(gradePct - prev.grade_pct) >= 0.5 ||
+        Math.abs(hrBpm - prev.hr_bpm) >= 4);
+
+    if (this.#localHistory.length === 0 || elapsedMs >= 1000 || significantDelta) {
+      this.#localHistory.push({
+        power_w: powerW,
+        hr_bpm: hrBpm,
+        elev_m: this.#localElevM,
+        grade_pct: gradePct,
+      });
+      if (this.#localHistory.length > HISTORY_CAPACITY) {
+        this.#localHistory.shift();
+      }
+      this.#lastLocalSampleAt = now;
+    }
+  }
+
+  /** @returns {HistorySample[]} */
+  #activeHistory() {
+    const serverHistory = this.snapshot?.history;
+    if (Array.isArray(serverHistory) && serverHistory.length > 0) {
+      return serverHistory;
+    }
+    return this.#localHistory;
   }
 
   /** @param {import('./client.js').ControlPatch} patch */
@@ -270,11 +725,6 @@ export class GtbApp extends LitElement {
     return Number(/** @type {HTMLInputElement} */ (event.currentTarget).value);
   }
 
-  /** @param {Event} event */
-  #boolValue(event) {
-    return Boolean(/** @type {HTMLInputElement} */ (event.currentTarget).checked);
-  }
-
   #openHelp() {
     const dialog = this.querySelector('dialog');
     if (dialog instanceof HTMLDialogElement) {
@@ -294,15 +744,381 @@ export class GtbApp extends LitElement {
    * @param {string} deviceName
    */
   #isNativeDeviceConnected(status, deviceName) {
-    return status?.source === 'native' && status.device_name === deviceName;
+    return Boolean(
+      status?.source === 'native' && status.connected && status.device_name === deviceName,
+    );
   }
 
   /**
+   * Quiet-dark aggregate sensor health LED on the Sensors nav tab.
+   * Nominal live sensors stay quiet dark (no dot); only errors, scanning, mock/override, or idle surface a dot.
+   * @param {UiSnapshot | null} snap
+   * @param {boolean} mockFtms
+   * @param {boolean} mockHrm
+   * @param {boolean} mockSterzo
+   * @param {boolean} mockGradeOverride
+   */
+  #aggregateSensorHealth(snap, mockFtms, mockHrm, mockSterzo, mockGradeOverride) {
+    const ftms = snap?.ftms_status;
+    const hrm = snap?.hrm_status;
+    const sterzo = snap?.sterzo_status;
+    const scan = snap?.ble_scan;
+    const hasError = Boolean(
+      this.webbtStates.ftms.error ||
+        this.webbtStates.hrm.error ||
+        this.webbtStates.sterzo.error ||
+        scan?.error,
+    );
+    if (hasError) {
+      return { cls: 'err', state: 'err', title: 'Sensor error — inspect Sensors' };
+    }
+    const isScanning = Boolean(
+      scan?.scanning || ftms?.native_scanning || hrm?.native_scanning || sterzo?.native_scanning,
+    );
+    const hasMock = mockFtms || mockHrm || mockSterzo || mockGradeOverride;
+    if (isScanning || hasMock) {
+      return {
+        cls: 'warn',
+        state: 'warn',
+        title: isScanning ? 'Scanning Bluetooth sensors' : 'Mock or grade override active',
+      };
+    }
+    const isLive = (/** @type {DeviceStatus | undefined} */ s) =>
+      s?.source === 'native' || s?.source === 'webbt' || s?.source === 'ftms';
+    if (isLive(ftms) || isLive(hrm) || isLive(sterzo)) {
+      return { cls: 'nominal', state: 'nominal', title: 'Active sensors connected' };
+    }
+    return { cls: 'idle', state: 'idle', title: 'Sensors idle' };
+  }
+
+  /**
+   * Inline SVG 5-minute Power + HR chart mirroring `crates/plugin/src/charts.rs`.
+   * Right margin is inset to `W - 7` so the live dot never clips or collides with `FTP`.
+   * @param {HistorySample[]} samples
+   * @param {number} ftpW
+   */
+  #renderPowerHrChart(samples, ftpW) {
+    const W = 420;
+    const H = 96;
+    const padTop = 24;
+    const padBot = 6;
+    const padLeft = 4;
+    const padRight = 7;
+    const plotH = H - padTop - padBot;
+    const yBase = H - padBot;
+    const ftp = effectiveFtp(ftpW);
+    const n = samples.length;
+
+    let maxP = ftp * 1.3;
+    let minHr = Number.POSITIVE_INFINITY;
+    let maxHr = Number.NEGATIVE_INFINITY;
+    for (const s of samples) {
+      if (s.power_w * 1.08 > maxP) maxP = s.power_w * 1.08;
+      if (s.hr_bpm > 0) {
+        if (s.hr_bpm < minHr) minHr = s.hr_bpm;
+        if (s.hr_bpm > maxHr) maxHr = s.hr_bpm;
+      }
+    }
+    maxP = Math.max(maxP, ftp * 1.25, 50);
+
+    /** @param {number} p */
+    const yForPower = (p) => padTop + plotH * (1 - Math.max(0, Math.min(1, p / maxP)));
+    const ftpY = yForPower(ftp);
+
+    const windowSlots = Math.min(HISTORY_CAPACITY, Math.max(n, 24));
+    const xStep = (W - padLeft - padRight) / Math.max(1, windowSlots - 1);
+    /** @param {number} i */
+    const xForIdx = (i) => W - padRight - (n - 1 - i) * xStep;
+
+    /** @type {Array<{ x: number; y: number }>} */
+    const pwrPts = [];
+    for (let i = 0; i < n; i += 1) {
+      pwrPts.push({ x: xForIdx(i), y: yForPower(samples[i].power_w) });
+    }
+
+    const runs = buildColoredRuns(
+      pwrPts,
+      (i) => classifyZone((samples[i].power_w + samples[i + 1].power_w) * 0.5, ftp).color,
+      yBase,
+    );
+
+    const singlePwr = n === 1 ? samples[0] : null;
+    const singleZone = singlePwr ? classifyZone(singlePwr.power_w, ftp) : null;
+    const singleY = singlePwr ? yForPower(singlePwr.power_w) : yBase;
+
+    /** @type {string[]} */
+    const hrPaths = [];
+    /** @type {{ x: number; y: number } | null} */
+    let hrLastPt = null;
+    if (Number.isFinite(minHr) && Number.isFinite(maxHr)) {
+      const hrLo = Math.max(30, Math.min(minHr - 10, 100));
+      const hrHi = Math.max(hrLo + 10, Math.max(maxHr + 10, 185));
+      const hrSpan = hrHi - hrLo;
+      /** @param {number} hr */
+      const yForHr = (hr) => padTop + plotH * (1 - Math.max(0, Math.min(1, (hr - hrLo) / hrSpan)));
+
+      if (n === 1 && samples[0].hr_bpm > 0) {
+        const y = yForHr(samples[0].hr_bpm);
+        hrPaths.push(
+          `M ${(W - padRight - 21).toFixed(1)} ${y.toFixed(1)} L ${(W - padRight).toFixed(1)} ${y.toFixed(1)}`,
+        );
+        hrLastPt = { x: W - padRight, y };
+      } else {
+        let cur = '';
+        for (let i = 0; i < n; i += 1) {
+          const hr = samples[i].hr_bpm;
+          if (hr > 0) {
+            const x = xForIdx(i);
+            const y = yForHr(hr);
+            cur +=
+              cur === ''
+                ? `M ${x.toFixed(1)} ${y.toFixed(1)}`
+                : ` L ${x.toFixed(1)} ${y.toFixed(1)}`;
+            hrLastPt = { x, y };
+          } else if (cur !== '') {
+            hrPaths.push(cur);
+            cur = '';
+          }
+        }
+        if (cur !== '') hrPaths.push(cur);
+      }
+    }
+
+    const lastPwrPt = n > 0 ? pwrPts[n - 1] : null;
+    const lastPwrZone = n > 0 ? classifyZone(samples[n - 1].power_w, ftp) : null;
+
+    return html`
+      <div class="chart-well" data-testid="chart-power-hr">
+        <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="5-minute power and heart rate chart">
+          ${[0.25, 0.5, 0.75].map(
+            (frac) => svg`
+              <line
+                class="chart-gridline"
+                x1="0"
+                y1=${(padTop + plotH * frac).toFixed(1)}
+                x2=${W}
+                y2=${(padTop + plotH * frac).toFixed(1)}
+              />
+            `,
+          )}
+          <line
+            class="chart-ftp-line"
+            x1="0"
+            y1=${ftpY.toFixed(1)}
+            x2=${W}
+            y2=${ftpY.toFixed(1)}
+          />
+          ${
+            singlePwr && singleZone
+              ? svg`
+                  <rect
+                    x=${W - padRight - 21}
+                    y=${singleY.toFixed(1)}
+                    width="21"
+                    height=${Math.max(1, yBase - singleY).toFixed(1)}
+                    fill=${singleZone.color}
+                    fill-opacity="0.24"
+                  />
+                  <line
+                    class="chart-stroke"
+                    x1=${W - padRight - 21}
+                    y1=${singleY.toFixed(1)}
+                    x2=${W - padRight}
+                    y2=${singleY.toFixed(1)}
+                    stroke=${singleZone.color}
+                  />
+                `
+              : runs.map(
+                  (run) => svg`
+                    <path d=${run.areaD} fill=${run.color} fill-opacity="0.22" />
+                    <path
+                      class="chart-stroke"
+                      d=${run.lineD}
+                      fill="none"
+                      stroke=${run.color}
+                      stroke-linejoin="round"
+                      stroke-linecap="round"
+                    />
+                  `,
+                )
+          }
+          ${hrPaths.map(
+            (d) => svg`
+              <path
+                class="chart-hr-stroke"
+                d=${d}
+                fill="none"
+                stroke="#fb7185"
+                stroke-opacity="0.92"
+                stroke-linejoin="round"
+                stroke-linecap="round"
+              />
+            `,
+          )}
+        </svg>
+        ${
+          lastPwrPt && lastPwrZone
+            ? html`<span
+                class="chart-dot"
+                style="left: ${((lastPwrPt.x / W) * 100).toFixed(2)}%; top: ${((lastPwrPt.y / H) * 100).toFixed(2)}%; --dot-color: ${lastPwrZone.color}"
+                aria-hidden="true"
+              ></span>`
+            : null
+        }
+        ${
+          hrLastPt
+            ? html`<span
+                class="chart-dot is-hr"
+                style="left: ${((hrLastPt.x / W) * 100).toFixed(2)}%; top: ${((hrLastPt.y / H) * 100).toFixed(2)}%; --dot-color: #fb7185"
+                aria-hidden="true"
+              ></span>`
+            : null
+        }
+        <span class="chart-tag chart-tag-tl">5M PWR / HR</span>
+        <span class="chart-tag chart-tag-tr">FTP ${ftp.toFixed(0)}W</span>
+      </div>
+    `;
+  }
+
+  /**
+   * Inline SVG 5-minute Elevation + Grade profile mirroring `crates/plugin/src/charts.rs`.
+   * @param {HistorySample[]} samples
+   * @param {boolean} isImperial
+   */
+  #renderElevGradeChart(samples, isImperial) {
+    const W = 420;
+    const H = 96;
+    const padTop = 24;
+    const padBot = 6;
+    const padLeft = 4;
+    const padRight = 7;
+    const plotH = H - padTop - padBot;
+    const yBase = H - padBot;
+    const n = samples.length;
+
+    let minE = Number.POSITIVE_INFINITY;
+    let maxE = Number.NEGATIVE_INFINITY;
+    for (const s of samples) {
+      if (s.elev_m < minE) minE = s.elev_m;
+      if (s.elev_m > maxE) maxE = s.elev_m;
+    }
+
+    const hasElev = n > 0 && Number.isFinite(minE) && Number.isFinite(maxE);
+    const rawSpan = hasElev ? maxE - minE : 0;
+    let eLo = -5;
+    let eHi = 5;
+    if (hasElev) {
+      if (rawSpan < 10) {
+        const mid = (minE + maxE) * 0.5;
+        eLo = mid - 5;
+        eHi = mid + 5;
+      } else {
+        const pad = rawSpan * 0.14;
+        eLo = minE - pad;
+        eHi = maxE + pad;
+      }
+    }
+    const eSpan = Math.max(10, eHi - eLo);
+    /** @param {number} e */
+    const yForElev = (e) => padTop + plotH * (1 - Math.max(0, Math.min(1, (e - eLo) / eSpan)));
+
+    const windowSlots = Math.min(HISTORY_CAPACITY, Math.max(n, 24));
+    const xStep = (W - padLeft - padRight) / Math.max(1, windowSlots - 1);
+    /** @param {number} i */
+    const xForIdx = (i) => W - padRight - (n - 1 - i) * xStep;
+
+    /** @type {Array<{ x: number; y: number }>} */
+    const elevPts = [];
+    for (let i = 0; i < n; i += 1) {
+      elevPts.push({ x: xForIdx(i), y: yForElev(samples[i].elev_m) });
+    }
+
+    const runs = buildColoredRuns(
+      elevPts,
+      (i) => gradeColor((samples[i].grade_pct + samples[i + 1].grade_pct) * 0.5),
+      yBase,
+    );
+
+    const single = n === 1 ? samples[0] : null;
+    const singleCol = single ? gradeColor(single.grade_pct) : '#cbd5e1';
+    const singleY = single ? yForElev(single.elev_m) : yBase;
+
+    const lastPt = n > 0 ? elevPts[n - 1] : null;
+    const lastCol = n > 0 ? gradeColor(samples[n - 1].grade_pct) : '#cbd5e1';
+
+    const spanVal = rawSpan * (isImperial ? M_TO_FT : 1);
+    const elevUnit = isImperial ? 'ft' : 'm';
+
+    return html`
+      <div class="chart-well" data-testid="chart-elev-grade">
+        <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="5-minute elevation and slope grade profile">
+          ${[0.25, 0.5, 0.75].map(
+            (frac) => svg`
+              <line
+                class="chart-gridline"
+                x1="0"
+                y1=${(padTop + plotH * frac).toFixed(1)}
+                x2=${W}
+                y2=${(padTop + plotH * frac).toFixed(1)}
+              />
+            `,
+          )}
+          ${
+            single
+              ? svg`
+                  <rect
+                    x=${W - padRight - 21}
+                    y=${singleY.toFixed(1)}
+                    width="21"
+                    height=${Math.max(1, yBase - singleY).toFixed(1)}
+                    fill=${singleCol}
+                    fill-opacity="0.24"
+                  />
+                  <line
+                    class="chart-stroke"
+                    x1=${W - padRight - 21}
+                    y1=${singleY.toFixed(1)}
+                    x2=${W - padRight}
+                    y2=${singleY.toFixed(1)}
+                    stroke=${singleCol}
+                  />
+                `
+              : runs.map(
+                  (run) => svg`
+                    <path d=${run.areaD} fill=${run.color} fill-opacity="0.24" />
+                    <path
+                      class="chart-stroke"
+                      d=${run.lineD}
+                      fill="none"
+                      stroke=${run.color}
+                      stroke-linejoin="round"
+                      stroke-linecap="round"
+                    />
+                  `,
+                )
+          }
+        </svg>
+        ${
+          lastPt
+            ? html`<span
+                class="chart-dot"
+                style="left: ${((lastPt.x / W) * 100).toFixed(2)}%; top: ${((lastPt.y / H) * 100).toFixed(2)}%; --dot-color: ${lastCol}"
+                aria-hidden="true"
+              ></span>`
+            : null
+        }
+        <span class="chart-tag chart-tag-tl">ELEV / GRADE</span>
+        <span class="chart-tag chart-tag-tr">Δ ${spanVal.toFixed(0)} ${elevUnit}</span>
+      </div>
+    `;
+  }
+
+  /**
+   * Hardware-mode pairing/disconnect controls for a sensor row (hidden when Mock is active).
    * @param {SensorKind} sensor
    * @param {DeviceStatus | undefined} status
-   * @param {boolean} mocked
    */
-  #renderSensorActions(sensor, status, mocked) {
+  #renderHardwareActions(sensor, status) {
     const bt = this.webbtStates[sensor];
     const supported = this.webbt.support.supported;
     const busy = bt.status === 'pairing' || bt.status === 'connecting';
@@ -310,101 +1126,124 @@ export class GtbApp extends LitElement {
 
     if (status?.source === 'native') {
       return html`
-        <button
-          type="button"
-          class="compact ghost"
-          data-testid="btn-disconnect-native-${sensor}"
-          @click=${() => this.client.sendNativeDisconnect(sensor)}
-        >
-          Disconnect
-        </button>
+        <div class="sensor-hw-actions">
+          ${
+            nativeAvailable
+              ? html`
+                  <button
+                    type="button"
+                    class="keycap compact"
+                    data-testid="btn-switch-native-${sensor}"
+                    @click=${() => this.client.sendBleScan('start', sensor)}
+                  >
+                    Switch Device
+                  </button>
+                `
+              : null
+          }
+          <button
+            type="button"
+            class="keycap compact"
+            data-testid="btn-disconnect-native-${sensor}"
+            @click=${() => this.client.sendNativeDisconnect(sensor)}
+          >
+            Disconnect
+          </button>
+        </div>
       `;
     }
 
     if (status?.source === 'webbt') {
       const ownedByMe = this.clientId !== null && status.owner_client_id === this.clientId;
-      if (ownedByMe) {
-        return html`
-          <button
-            type="button"
-            class="compact ghost"
-            data-testid="btn-disconnect-${sensor}"
-            @click=${() => this.#disconnectSensor(sensor)}
-          >
-            Disconnect
-          </button>
-        `;
-      }
       return html`
-        <button
-          type="button"
-          class="compact ghost"
-          data-testid="btn-release-webbt-${sensor}"
-          @click=${() => this.client.sendReleaseWebbt(sensor)}
-        >
-          Release
-        </button>
+        <div class="sensor-hw-actions">
+          ${
+            ownedByMe
+              ? html`
+                  <button
+                    type="button"
+                    class="keycap compact"
+                    data-testid="btn-disconnect-${sensor}"
+                    @click=${() => this.#disconnectSensor(sensor)}
+                  >
+                    Disconnect
+                  </button>
+                `
+              : html`
+                  <button
+                    type="button"
+                    class="keycap compact"
+                    data-testid="btn-release-webbt-${sensor}"
+                    @click=${() => this.client.sendReleaseWebbt(sensor)}
+                  >
+                    Release
+                  </button>
+                `
+          }
+        </div>
       `;
     }
 
+    const isInlineFtmsHrm = sensor === 'hrm' && status?.source === 'ftms';
+
     return html`
-      ${
-        !mocked && status?.native_target === 'disconnected' && nativeAvailable
-          ? html`
-              <button
-                type="button"
-                class="compact"
-                data-testid="btn-native-auto-${sensor}"
-                @click=${() => this.client.sendNativeAuto(sensor)}
-              >
-                Auto-Scan
-              </button>
-            `
-          : null
-      }
-      ${
-        nativeAvailable
-          ? html`
-              <button
-                type="button"
-                class="compact ghost"
-                data-testid="btn-scan-${sensor}"
-                @click=${() => this.client.sendBleScan('start', sensor)}
-              >
-                Scan Bridge
-              </button>
-            `
-          : null
-      }
-      ${
-        bt.canReconnect && bt.status === 'disconnected'
-          ? html`
-              <button
-                type="button"
-                class="compact primary"
-                ?disabled=${!supported || busy}
-                @click=${() => this.#reconnectSensor(sensor)}
-              >
-                Reconnect
-              </button>
-            `
-          : null
-      }
-      <button
-        type="button"
-        class="compact ${bt.status === 'disconnected' ? 'ghost' : ''}"
-        data-testid="btn-pair-${sensor}"
-        ?disabled=${!supported || busy}
-        @click=${() => this.#pairSensor(sensor)}
-      >
-        ${busy ? 'Pairing…' : 'Pair WebBT'}
-      </button>
+      <div class="sensor-hw-actions">
+        ${
+          status?.native_target === 'disconnected' && nativeAvailable
+            ? html`
+                <button
+                  type="button"
+                  class="keycap compact"
+                  data-testid="btn-native-auto-${sensor}"
+                  @click=${() => this.client.sendNativeAuto(sensor)}
+                >
+                  Auto-Scan
+                </button>
+              `
+            : null
+        }
+        ${
+          nativeAvailable
+            ? html`
+                <button
+                  type="button"
+                  class="keycap compact"
+                  data-testid="btn-scan-${sensor}"
+                  @click=${() => this.client.sendBleScan('start', sensor)}
+                >
+                  ${isInlineFtmsHrm ? 'Scan Separate HRM' : 'Scan Bridge'}
+                </button>
+              `
+            : null
+        }
+        ${
+          bt.canReconnect && bt.status === 'disconnected'
+            ? html`
+                <button
+                  type="button"
+                  class="keycap compact primary"
+                  ?disabled=${!supported || busy}
+                  @click=${() => this.#reconnectSensor(sensor)}
+                >
+                  Reconnect
+                </button>
+              `
+            : null
+        }
+        <button
+          type="button"
+          class="keycap compact"
+          data-testid="btn-pair-${sensor}"
+          ?disabled=${!supported || busy}
+          @click=${() => this.#pairSensor(sensor)}
+        >
+          ${busy ? 'Pairing…' : isInlineFtmsHrm ? 'Pair Separate HRM' : 'Pair WebBT'}
+        </button>
+      </div>
     `;
   }
 
-  /**
-   * @param {BleScanSnapshot | undefined} scan
-   */
+  /** @param {BleScanSnapshot | undefined} scan */
   #renderBleScanTray(scan) {
     if (!scan) return null;
     if (!scan.scanning && scan.devices.length === 0 && !scan.error) {
@@ -422,7 +1261,7 @@ export class GtbApp extends LitElement {
       <div class="ble-scan-tray" data-testid="ble-scan-tray">
         <div class="ble-scan-head">
           <div class="ble-scan-title">
-            <span class="badge ${scan.scanning ? 'warn' : ''}">
+            <span class="status-token ${scan.scanning ? 'is-warn' : 'is-nominal'}">
               ${scan.scanning ? 'SCANNING' : 'READY'}
             </span>
             <span>
@@ -439,7 +1278,7 @@ export class GtbApp extends LitElement {
                 ? html`
                     <button
                       type="button"
-                      class="compact ghost"
+                      class="keycap compact"
                       @click=${() => this.client.sendBleScan('stop')}
                     >
                       Stop
@@ -448,7 +1287,7 @@ export class GtbApp extends LitElement {
                 : html`
                     <button
                       type="button"
-                      class="compact"
+                      class="keycap compact"
                       @click=${() => this.client.sendBleScan('start', scan.filter)}
                     >
                       Rescan
@@ -457,7 +1296,7 @@ export class GtbApp extends LitElement {
             }
             <button
               type="button"
-              class="compact ghost"
+              class="keycap compact"
               data-testid="btn-clear-scan"
               @click=${() => this.client.sendBleScan('clear')}
             >
@@ -487,7 +1326,7 @@ export class GtbApp extends LitElement {
                             return html`
                               <button
                                 type="button"
-                                class="compact ${isConn ? '' : 'primary'}"
+                                class="keycap compact ${isConn ? '' : 'primary'}"
                                 data-testid="btn-connect-native-${svc}-${dev.id}"
                                 ?disabled=${isConn}
                                 @click=${() => this.client.sendNativeConnect(svc, dev.id, dev.name)}
@@ -515,112 +1354,827 @@ export class GtbApp extends LitElement {
   }
 
   /**
+   * Returns only unique, non-redundant metadata for a sensor row (empty when status token already says it).
+   * @param {SensorKind} sensor
    * @param {DeviceStatus | undefined} status
    * @param {boolean} mocked
-   * @param {string} fallbackIdle
-   * @param {boolean} [isHrm]
+   * @param {string} mockNote
    */
-  #sensorSubtitle(status, mocked, fallbackIdle, isHrm = false) {
+  #sensorSubtitle(sensor, status, mocked, mockNote) {
     if (mocked) {
-      return fallbackIdle;
+      return mockNote;
     }
     if (status?.source === 'webbt') {
       const ownerTag =
         this.clientId !== null && status.owner_client_id === this.clientId
-          ? 'this browser'
-          : 'another client';
+          ? 'this tab'
+          : 'another tab';
       return `${status.device_name ?? 'WebBT sensor'} · ${ownerTag}`;
     }
     if (status?.source === 'native') {
-      return `${status.device_name ?? 'Native BLE sensor'} · bridge`;
+      const name = status.device_name?.trim() ?? '';
+      if (!name) return '';
+      if (sensor === 'sterzo' && /^(elite\s+)?sterzo(\s+smart)?$/i.test(name)) {
+        return '';
+      }
+      return name;
     }
-    if (isHrm && status?.source === 'ftms') {
-      return `From ${status.device_name ?? 'FTMS trainer'}`;
+    if (sensor === 'hrm' && status?.source === 'ftms') {
+      return `Using inline HR from ${status.device_name ?? 'FTMS trainer'} — pair a separate HRM to override`;
     }
     if (status?.native_target === 'disconnected') {
       return 'Native BLE paused';
     }
-    if (status?.native_scanning) {
-      return status.pinned_device_name
-        ? `Waiting for ${status.pinned_device_name}…`
-        : 'Scanning via native BLE…';
+    if (status?.native_scanning && status.pinned_device_name) {
+      return `Waiting for ${status.pinned_device_name}…`;
     }
-    return fallbackIdle;
+    return '';
   }
 
   /**
-   * @param {number} angleDeg
-   * @param {number} steerNorm
+   * Compact contextual subtitle under Heart Rate readout on the Head Unit.
+   * Only returns unique info (connected device name or via FTMS); otherwise empty.
+   * @param {DeviceStatus | undefined} status
+   * @param {boolean} mocked
    */
-  #renderSteerSvg(angleDeg = 0, steerNorm = 0) {
-    const clamped = Math.max(-34, Math.min(34, angleDeg));
-    const signed = (/** @type {number} */ v, d = 1) => `${v >= 0 ? '+' : ''}${v.toFixed(d)}`;
+  #hrHudSubtitle(status, mocked) {
+    if (mocked || status?.source === 'mock') return '';
+    if (status?.source === 'native' || status?.source === 'webbt') {
+      return status.device_name ?? '';
+    }
+    if (status?.source === 'ftms') {
+      return status.device_name ? `Via ${status.device_name}` : 'Via FTMS';
+    }
+    return '';
+  }
+
+  /**
+   * Background SVG elevation & progress sparkline behind the Course-Mode Distance cell.
+   * Brighter sky-cyan on completed `0..progress`, muted slate on remaining `progress..1`.
+   * @param {number[]} samples
+   * @param {number} progress
+   */
+  #renderCourseSparkline(samples, progress) {
+    const W = 240;
+    const H = 64;
+    const yTop = 26;
+    const yBot = 62;
+    const spanY = yBot - yTop;
+    const clampedP = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
+    const splitX = clampedP * W;
+
+    const pts = Array.isArray(samples) && samples.length >= 2 ? samples : [128, 128];
+    const n = pts.length;
+    let lineD = '';
+    for (let i = 0; i < n; i += 1) {
+      const x = (i / (n - 1)) * W;
+      const norm = Math.max(0, Math.min(1, pts[i] / 255));
+      const y = yBot - norm * spanY;
+      lineD += i === 0 ? `M ${x.toFixed(1)} ${y.toFixed(1)}` : ` L ${x.toFixed(1)} ${y.toFixed(1)}`;
+    }
+    const areaD = `${lineD} L ${W} ${H} L 0 ${H} Z`;
+
     return html`
-      <div class="steer-gauge" aria-label="Sterzo steering angle gauge">
-        <svg viewBox="0 0 200 106" role="img" aria-label="Steering angle">
+      <svg
+        class="course-sparkline"
+        data-testid="course-sparkline"
+        viewBox="0 0 ${W} ${H}"
+        preserveAspectRatio="none"
+        aria-hidden="true"
+      >
+        <defs>
+          <clipPath id="course-done-clip">
+            <rect x="0" y="0" width=${splitX.toFixed(1)} height=${H} />
+          </clipPath>
+          <clipPath id="course-rem-clip">
+            <rect x=${splitX.toFixed(1)} y="0" width=${(W - splitX).toFixed(1)} height=${H} />
+          </clipPath>
+        </defs>
+        <g clip-path="url(#course-done-clip)">
+          <path d=${areaD} fill="#38bdf8" fill-opacity="0.22" />
           <path
-            class="gauge-track"
-            d="M 22 92 A 78 78 0 0 1 178 92"
+            d=${lineD}
             fill="none"
-            stroke-width="8"
-            stroke-linecap="round"
+            stroke="#38bdf8"
+            stroke-opacity="0.68"
+            stroke-width="1.75"
+            vector-effect="non-scaling-stroke"
           />
-          <line class="gauge-center" x1="100" y1="6" x2="100" y2="20" stroke-width="2" />
-          <g transform="rotate(${clamped * 1.45} 100 92)">
-            <line
-              class="gauge-needle"
-              x1="100"
-              y1="92"
-              x2="100"
-              y2="24"
-              stroke-width="4"
-              stroke-linecap="round"
-            />
-            <circle class="gauge-hub" cx="100" cy="92" r="7" stroke-width="2.5" />
-          </g>
-        </svg>
-        <span class="gauge-readout">${signed(angleDeg)}° · LX ${signed(steerNorm, 2)}</span>
-      </div>
+        </g>
+        <g clip-path="url(#course-rem-clip)">
+          <path d=${areaD} fill="#64748b" fill-opacity="0.14" />
+          <path
+            d=${lineD}
+            fill="none"
+            stroke="#94a3b8"
+            stroke-opacity="0.34"
+            stroke-width="1.5"
+            vector-effect="non-scaling-stroke"
+          />
+        </g>
+        ${
+          clampedP > 0.01 && clampedP < 0.99
+            ? svg`
+                <line
+                  x1=${splitX.toFixed(1)}
+                  y1=${yTop}
+                  x2=${splitX.toFixed(1)}
+                  y2=${H}
+                  stroke="#7dd3fc"
+                  stroke-opacity="0.52"
+                  stroke-width="1"
+                  vector-effect="non-scaling-stroke"
+                />
+              `
+            : null
+        }
+      </svg>
     `;
   }
 
-  render() {
-    const snap = this.snapshot;
+  /**
+   * @param {UiSnapshot | null} snap
+   * @param {boolean} isImperial
+   */
+  #renderRideView(snap, isImperial) {
     const ctrl = snap?.control;
     const signed = (/** @type {number} */ v, d = 1) => `${v >= 0 ? '+' : ''}${v.toFixed(d)}`;
 
     const mockFtms = ctrl?.mock_ftms ?? false;
     const mockHrm = ctrl?.mock_hrm ?? false;
     const mockSterzo = ctrl?.mock_sterzo ?? false;
+    const mockGradeOverride = ctrl?.mock_grade_override ?? false;
+    const mockBrake = this.#sliderVal('mock_brake', ctrl?.mock_brake ?? 0);
 
-    const ftmsBadge = formatSourceBadge(snap?.ftms_status, mockFtms);
-    const hrmBadge = formatSourceBadge(snap?.hrm_status, mockHrm);
-    const sterzoBadge = formatSourceBadge(snap?.sterzo_status, mockSterzo);
+    const speedFactor = isImperial ? KMH_TO_MPH : 1;
+    const speedUnit = isImperial ? 'mph' : 'km/h';
+    const distVal = isImperial ? (snap?.distance_m ?? 0) * M_TO_MI : (snap?.distance_m ?? 0) / 1000;
+    const distUnit = isImperial ? 'mi' : 'km';
+    const riderWeightKg = ctrl?.rider_weight_kg ?? 75;
+    const ftpW = ctrl?.ftp_w ?? DEFAULT_FTP_W;
+
+    const powerW = snap?.power_w ?? 0;
+    const hasPower = powerW > 0.5;
+    const zone = classifyZone(powerW, ftpW);
+    const activeZoneIdx = hasPower ? zone.idx : -1;
+    const powerWkg = powerW > 0 && riderWeightKg > 0 ? powerW / riderWeightKg : 0;
+    const powerPctFtp = powerW > 0 && ftpW > 0 ? (powerW / ftpW) * 100 : 0;
+    const hrBpm = snap?.heart_rate_bpm ?? 0;
+    const hasHr = hrBpm >= 1;
+    const rawGrade = snap?.raw_grade_pct ?? 0;
+    const hudMode = snap?.hud_mode ?? ((snap?.show_hud ?? true) ? 'full' : 'off');
+    const bikeIndex = this.selectedBikeIndex;
+
+    const history = this.#activeHistory();
+    const latestElevM = history.at(-1)?.elev_m ?? this.#localElevM;
+    const elevDisplay = (latestElevM * (isImperial ? M_TO_FT : 1)).toFixed(0);
+    const elevUnit = isImperial ? 'ft' : 'm';
+
+    const steerDeg = snap?.steer_angle_deg ?? 0;
+    const steerNorm = snap?.steer_norm ?? 0;
+    const braking = mockFtms && mockBrake > 0.05;
+    const steerPct = Math.min(50, Math.abs(steerNorm) * 50);
+
+    // Quiet-dark cockpit sensor tokens: null (silent) when nominal live; compact bare dot + token only when non-nominal.
+    const ftmsToken = formatHudSensorToken(snap?.ftms_status, mockFtms, 'FTMS Trainer');
+    const hrmToken = formatHudSensorToken(snap?.hrm_status, mockHrm, 'Heart Rate Monitor', true);
+    const sterzoToken = formatSteeringModeToken(snap, mockSterzo);
+    const gradeToken = mockGradeOverride
+      ? { label: 'OVERRIDE', cls: 'is-warn', title: 'Road grade overridden — open Settings' }
+      : null;
+
+    const overrideOn = snap?.override_enabled ?? true;
+    const autosteerOn = snap?.autopilot ?? false;
+    const activeRoute = snap?.active_route ?? null;
+    const page = this.ridePage;
+    const speedDisplay = ((snap?.target_speed_kmh ?? 0) * speedFactor).toFixed(1);
+
+    const routeTotalM = Math.max(1, activeRoute?.total_distance_m ?? 0);
+    const routeDoneM = Math.max(0, activeRoute?.distance_done_m ?? 0);
+    const routeRemM = Math.max(0, activeRoute?.distance_remaining_m ?? 0);
+    const routeProgress = activeRoute
+      ? activeRoute.finished
+        ? 1
+        : Math.max(
+            0,
+            Math.min(1, (routeDoneM % routeTotalM) / routeTotalM || (routeDoneM > 0 ? 1 : 0)),
+          )
+      : 0;
+    const routeDoneVal = isImperial ? routeDoneM * M_TO_MI : routeDoneM / 1000;
+    const routeRemVal = isImperial ? routeRemM * M_TO_MI : routeRemM / 1000;
+    const routeTotalWps = activeRoute?.total_wps ?? 0;
+    const routeCurWp =
+      routeTotalWps > 0 ? Math.min(routeTotalWps, (activeRoute?.current_wp ?? 0) + 1) : 0;
+    const routeNextStr = activeRoute
+      ? formatNextWpDist(activeRoute.distance_to_next_m, isImperial)
+      : '';
+
+    const savedGpx = snap?.last_saved_gpx ?? null;
+    const sessionResumed = Boolean(snap?.session_resumed && (snap?.trackpoints ?? 0) > 0);
+    const hrSub = this.#hrHudSubtitle(snap?.hrm_status, mockHrm);
+
+    return html`
+      <section class="head-unit" aria-label="Live bike computer telemetry">
+        <div class="head-unit-brow" aria-label="7-zone Coggan FTP LED bar">
+          ${ZONES.map((z) => {
+            const lit = z.idx <= activeZoneIdx;
+            return html`
+              <div class="led-slot ${lit ? 'is-lit' : ''}" style="--led-color: ${z.color}">
+                <span class="led-bar" aria-hidden="true"></span>
+                <span class="led-label">${z.short}</span>
+              </div>
+            `;
+          })}
+        </div>
+
+        <div class="head-unit-lcd" data-testid="head-unit-lcd" data-page=${page}>
+          <div class="lcd-screen-stage">
+            <div
+              class="lcd-page-data ${page !== 'data' ? 'is-obscured' : ''}"
+              ?inert=${page !== 'data'}
+              aria-hidden=${String(page !== 'data')}
+            >
+              <div class="lcd-bands">
+            <article class="lcd-band">
+              <div class="band-head">
+                <div class="band-primary">
+                  <div class="band-label-row">
+                    <span class="lcd-label">POWER</span>
+                    ${
+                      hasPower
+                        ? html`<span
+                            class="zone-tag"
+                            data-testid="zone-tag"
+                            style="--zone-color: ${zone.color}"
+                          >${zone.tag}</span>`
+                        : null
+                    }
+                    ${
+                      ftmsToken
+                        ? html`
+                            <a
+                              href="#settings"
+                              class="hud-token ${ftmsToken.cls}"
+                              data-testid="hud-sensor-ftms"
+                              title=${ftmsToken.title}
+                              @click=${(/** @type {Event} */ e) => this.#navigate('settings', e, '#sensors-section')}
+                            >${ftmsToken.label}</a>
+                          `
+                        : null
+                    }
+                  </div>
+                  <div class="lcd-hero" data-testid="val-power">
+                    ${powerW.toFixed(0)}<span class="lcd-unit">W</span>
+                  </div>
+                  <span class="lcd-sub" data-testid="val-power-sub">
+                    ${powerWkg.toFixed(2)} W/kg · ${powerPctFtp.toFixed(0)}% FTP
+                  </span>
+                </div>
+
+                <div class="band-secondary">
+                  <div class="band-label-row band-label-right">
+                    <span class="lcd-label">HEART RATE</span>
+                    ${
+                      hrmToken
+                        ? html`
+                            <a
+                              href="#settings"
+                              class="hud-token ${hrmToken.cls}"
+                              data-testid="hud-sensor-hrm"
+                              title=${hrmToken.title}
+                              @click=${(/** @type {Event} */ e) => this.#navigate('settings', e, '#sensors-section')}
+                            >${hrmToken.label}</a>
+                          `
+                        : null
+                    }
+                  </div>
+                  <div class="lcd-hero lcd-hr ${hasHr ? '' : 'is-empty'}" data-testid="val-hr">
+                    ${hasHr ? hrBpm.toFixed(0) : '--'}<span class="lcd-unit">BPM</span>
+                  </div>
+                  ${hrSub ? html`<span class="lcd-sub">${hrSub}</span>` : null}
+                </div>
+              </div>
+
+              ${this.#renderPowerHrChart(history, ftpW)}
+            </article>
+
+            <article class="lcd-band">
+              <div class="band-head">
+                <div class="band-primary">
+                  <div class="band-label-row">
+                    <span class="lcd-label">ROAD GRADE</span>
+                    ${
+                      gradeToken
+                        ? html`
+                            <a
+                              href="#settings"
+                              class="hud-token ${gradeToken.cls}"
+                              data-testid="hud-sensor-grade"
+                              title=${gradeToken.title}
+                              @click=${(/** @type {Event} */ e) => this.#navigate('settings', e, '#sensors-section')}
+                            >${gradeToken.label}</a>
+                          `
+                        : null
+                    }
+                  </div>
+                  <div class="lcd-hero ${gradeClass(rawGrade)}" data-testid="val-grade">
+                    ${signed(rawGrade)}<span class="lcd-unit is-tight">%</span>
+                  </div>
+                  <span class="lcd-sub" data-testid="val-trainer-grade">
+                    Trainer: ${signed(snap?.trainer_grade_pct ?? 0)}%
+                  </span>
+                </div>
+
+                <div class="band-secondary">
+                  <div class="band-label-row band-label-right">
+                    <span class="lcd-label">ELEVATION</span>
+                  </div>
+                  <div class="lcd-hero lcd-elev">
+                    ${elevDisplay}<span class="lcd-unit">${elevUnit}</span>
+                  </div>
+                </div>
+              </div>
+
+              ${this.#renderElevGradeChart(history, isImperial)}
+            </article>
+          </div>
+
+          <div class="lcd-riding-strip">
+            <article class="lcd-cell">
+              <div class="cell-label-row">
+                <span class="lcd-label">VIRTUAL SPEED</span>
+              </div>
+              <div class="lcd-val" data-testid="val-speed">
+                ${((snap?.target_speed_kmh ?? 0) * speedFactor).toFixed(1)}<span class="lcd-unit">${speedUnit}</span>
+              </div>
+              <span class="lcd-sub">
+                In-game: ${((snap?.actual_speed_kmh ?? 0) * speedFactor).toFixed(1)} ${speedUnit}
+              </span>
+            </article>
+
+            <article class="lcd-cell">
+              <div class="cell-label-row">
+                <span class="lcd-label">CADENCE</span>
+              </div>
+              <div class="lcd-val" data-testid="val-cadence">
+                ${(snap?.cadence_rpm ?? 0).toFixed(0)}<span class="lcd-unit">RPM</span>
+              </div>
+            </article>
+
+            ${
+              activeRoute
+                ? html`
+                    <article class="lcd-cell is-course" data-testid="cell-distance">
+                      ${this.#renderCourseSparkline(activeRoute.profile_samples, routeProgress)}
+                      <div class="cell-label-row course-fg">
+                        <a
+                          href="#routes"
+                          class="course-name-link"
+                          data-testid="hud-route-name"
+                          title=${`${activeRoute.name} — open Routes`}
+                          @click=${(/** @type {Event} */ e) => this.#navigate('routes', e)}
+                        >${activeRoute.name}</a>
+                        <button
+                          type="button"
+                          class="hud-route-stop"
+                          data-testid="btn-hud-stop-route"
+                          title="Stop active route"
+                          @click=${() => this.#stopActiveRoute()}
+                        >
+                          STOP
+                        </button>
+                      </div>
+                      <div class="lcd-val lcd-val-course course-fg" data-testid="val-distance">
+                        <span>${routeDoneVal.toFixed(1)}<span class="lcd-unit">${distUnit}</span></span>
+                        <span class="course-rem" data-testid="val-distance-left">
+                          ${activeRoute.finished ? 'DONE' : `${routeRemVal.toFixed(1)} left`}
+                        </span>
+                      </div>
+                      <div class="course-sub-row course-fg">
+                        <span class="lcd-sub course-wp" data-testid="val-route-wp">
+                          ${
+                            routeTotalWps > 0
+                              ? `WP ${routeCurWp}/${routeTotalWps} · ${routeNextStr}${activeRoute.loop_route ? ' · LOOP' : ''}`
+                              : activeRoute.loop_route
+                                ? 'LOOP'
+                                : 'COURSE'
+                          }
+                        </span>
+                        <span class="lcd-sub course-time" data-testid="val-duration">
+                          ${formatDuration(snap?.elapsed_s ?? 0)}
+                        </span>
+                      </div>
+                    </article>
+                  `
+                : html`
+                    <article class="lcd-cell" data-testid="cell-distance">
+                      <div class="cell-label-row">
+                        <span class="lcd-label">RIDE</span>
+                      </div>
+                      <div class="lcd-val" data-testid="val-distance">
+                        ${distVal.toFixed(2)}<span class="lcd-unit">${distUnit}</span>
+                      </div>
+                      <span class="lcd-sub" data-testid="val-duration">
+                        ${formatDuration(snap?.elapsed_s ?? 0)}
+                      </span>
+                    </article>
+                  `
+            }
+
+            <article class="lcd-cell">
+              <div class="cell-label-row">
+                <span class="lcd-label">${braking ? 'BRAKE' : 'STEERING'}</span>
+                ${
+                  sterzoToken
+                    ? html`
+                        <a
+                          href="#settings"
+                          class="hud-token ${sterzoToken.cls}"
+                          data-testid="hud-sensor-sterzo"
+                          title=${sterzoToken.title}
+                          @click=${(/** @type {Event} */ e) => this.#navigate('settings', e, '#sensors-section')}
+                        >${sterzoToken.label}</a>
+                      `
+                    : null
+                }
+              </div>
+              <div
+                class="lcd-val ${braking ? 'grade-steep' : ''}"
+                data-testid="val-steer"
+                data-steer-norm=${steerNorm.toFixed(2)}
+              >
+                ${
+                  braking
+                    ? html`${(mockBrake * 100).toFixed(0)}<span class="lcd-unit is-tight">%</span>`
+                    : html`${signed(steerDeg)}<span class="lcd-unit is-deg">°</span>`
+                }
+              </div>
+              <div class="mini-str-bar" aria-hidden="true">
+                <span class="mini-str-center"></span>
+                ${
+                  braking
+                    ? html`<span class="mini-str-fill is-brake" style="left: ${(50 - mockBrake * 50).toFixed(1)}%; width: ${(mockBrake * 100).toFixed(1)}%"></span>`
+                    : Math.abs(steerNorm) > 0.02
+                      ? html`<span class="mini-str-fill" style="left: ${(steerNorm < 0 ? 50 - steerPct : 50).toFixed(1)}%; width: ${steerPct.toFixed(1)}%"></span>`
+                      : null
+                }
+              </div>
+            </article>
+              </div>
+            </div>
+
+            ${
+              page === 'map'
+                ? html`
+                    <div class="lcd-page-map" data-testid="lcd-map-page">
+                      <gtb-ride-minimap
+                        .client=${this.client}
+                        .snapshot=${snap}
+                        .embedded=${true}
+                      ></gtb-ride-minimap>
+                      <div class="lcd-map-hud-strip" data-testid="lcd-map-hud-strip">
+                        <div class="map-hud-cell">
+                          <span class="map-hud-lbl">PWR</span>
+                          <span class="map-hud-val">${powerW.toFixed(0)}<span class="map-hud-unit">W</span></span>
+                        </div>
+                        <div class="map-hud-cell">
+                          <span class="map-hud-lbl">SPD</span>
+                          <span class="map-hud-val">${speedDisplay}<span class="map-hud-unit">${speedUnit}</span></span>
+                        </div>
+                        <div class="map-hud-cell">
+                          <span class="map-hud-lbl">GRD</span>
+                          <span class="map-hud-val ${gradeClass(rawGrade)}">${signed(rawGrade)}<span class="map-hud-unit">%</span></span>
+                        </div>
+                        ${
+                          activeRoute
+                            ? html`
+                                <div class="map-hud-cell is-route">
+                                  <span class="map-hud-lbl">COURSE</span>
+                                  <span class="map-hud-val">
+                                    ${activeRoute.finished ? 'DONE' : `${routeRemVal.toFixed(1)} ${distUnit}`}
+                                    ${routeTotalWps > 0 ? html`<span class="map-hud-unit">· WP ${routeCurWp}/${routeTotalWps}</span>` : null}
+                                  </span>
+                                </div>
+                              `
+                            : null
+                        }
+                      </div>
+                    </div>
+                  `
+                : null
+            }
+
+            ${
+              page === 'pause'
+                ? html`
+                    <div
+                      class="lcd-page-pause"
+                      data-testid="lcd-pause-menu"
+                      role="region"
+                      aria-label="Ride pause menu"
+                    >
+                      <div class="pause-menu-head">
+                        <div class="pause-head-left">
+                          <span class="status-token is-warn">PAUSED</span>
+                          <span class="pause-head-title">RIDE MENU</span>
+                        </div>
+                        <div class="pause-head-meta">
+                          <span>${distVal.toFixed(2)} ${distUnit} · ${formatDuration(snap?.elapsed_s ?? 0)}</span>
+                          ${activeRoute ? html`<span class="pause-head-route">${activeRoute.name}</span>` : null}
+                        </div>
+                      </div>
+
+                      <div class="pause-menu-list">
+                        <div class="pause-menu-row">
+                          <button
+                            type="button"
+                            class="keycap pause-menu-btn"
+                            data-testid="btn-pause-resume"
+                            @click=${() => this.#resumeFromPause()}
+                          >
+                            Resume Ride
+                          </button>
+                        </div>
+
+                        <div class="pause-menu-row pause-save-row">
+                          <button
+                            type="button"
+                            class="keycap primary pause-menu-btn"
+                            data-testid="btn-save-gpx"
+                            title="Active ride checkpoints automatically to ~/.config/gtbikevi/active-session.jsonl"
+                            @click=${() => this.client.sendAction('save_gpx')}
+                          >
+                            Save GPX
+                          </button>
+                          ${
+                            savedGpx
+                              ? html`
+                                  <span
+                                    class="console-status-note is-saved"
+                                    data-testid="saved-gpx-note"
+                                    title=${savedGpx}
+                                    aria-live="polite"
+                                  >
+                                    Saved ${basename(savedGpx)}
+                                  </span>
+                                `
+                              : sessionResumed
+                                ? html`
+                                    <span
+                                      class="console-status-note is-resumed"
+                                      data-testid="badge-session-resumed"
+                                      title="Restored from active-session.jsonl"
+                                    >
+                                      RESUMED
+                                    </span>
+                                  `
+                                : null
+                          }
+                        </div>
+
+                        <div class="pause-menu-row pause-respawn-row">
+                          ${
+                            this.respawnOpen
+                              ? html`
+                                  <div class="pause-respawn-panel" data-testid="respawn-panel">
+                                    <div class="pause-respawn-head">
+                                      <span class="lcd-label">SELECT BIKE MODEL</span>
+                                    </div>
+                                    <div class="bike-model-grid" role="group" aria-label="Bike model">
+                                      ${BIKE_MODELS.map(
+                                        (m) => html`
+                                          <button
+                                            type="button"
+                                            class="keycap compact ${bikeIndex === m.index ? 'is-selected' : ''}"
+                                            data-bike-model=${String(m.index)}
+                                            aria-pressed=${String(bikeIndex === m.index)}
+                                            @click=${() => this.#selectBike(m.index)}
+                                          >
+                                            ${m.label}
+                                          </button>
+                                        `,
+                                      )}
+                                    </div>
+                                    <div class="pause-inline-confirm">
+                                      <button
+                                        type="button"
+                                        class="keycap compact primary"
+                                        data-testid="btn-spawn-bike-confirm"
+                                        @click=${() => this.#confirmRespawn()}
+                                      >
+                                        Confirm Respawn
+                                      </button>
+                                      <button
+                                        type="button"
+                                        class="keycap compact"
+                                        data-testid="btn-spawn-bike-cancel"
+                                        @click=${() => {
+                                          this.respawnOpen = false;
+                                        }}
+                                      >
+                                        Cancel
+                                      </button>
+                                    </div>
+                                  </div>
+                                `
+                              : html`
+                                  <button
+                                    type="button"
+                                    class="keycap pause-menu-btn"
+                                    data-testid="btn-spawn-bike"
+                                    @click=${() => {
+                                      this.#disarmReset();
+                                      this.respawnOpen = true;
+                                    }}
+                                  >
+                                    Respawn Bike
+                                  </button>
+                                `
+                          }
+                        </div>
+
+                        <div class="pause-menu-row pause-reset-row" data-testid="pause-reset-row">
+                          ${
+                            this.resetArmed
+                              ? html`
+                                  <div
+                                    class="pause-inline-confirm"
+                                    role="group"
+                                    aria-label="Confirm ride reset"
+                                    @focusin=${() => this.#pauseResetTimer()}
+                                    @focusout=${(/** @type {FocusEvent} */ e) => this.#resumeResetTimerIfLeft(e)}
+                                  >
+                                    <button
+                                      type="button"
+                                      class="keycap danger-armed"
+                                      data-testid="btn-reset-ride-confirm"
+                                      @click=${() => this.#confirmReset()}
+                                    >
+                                      Discard ${distVal.toFixed(2)} ${distUnit} · ${formatDuration(snap?.elapsed_s ?? 0)}
+                                    </button>
+                                    <button
+                                      type="button"
+                                      class="keycap"
+                                      data-testid="btn-reset-ride-cancel"
+                                      @click=${() => this.#disarmReset()}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                `
+                              : html`
+                                  <button
+                                    type="button"
+                                    class="keycap danger pause-menu-btn"
+                                    data-testid="btn-reset-ride"
+                                    @click=${() => this.#armReset()}
+                                  >
+                                    Reset Ride
+                                  </button>
+                                `
+                          }
+                        </div>
+
+                        ${
+                          activeRoute
+                            ? html`
+                                <div class="pause-menu-row">
+                                  <button
+                                    type="button"
+                                    class="keycap danger pause-menu-btn"
+                                    data-testid="btn-pause-stop-route"
+                                    @click=${() => this.#stopActiveRoute()}
+                                  >
+                                    Stop Route (${activeRoute.name})
+                                  </button>
+                                </div>
+                              `
+                            : null
+                        }
+                      </div>
+                    </div>
+                  `
+                : null
+            }
+          </div>
+
+          <div class="lcd-status-bar" aria-label="Bike computer status bar">
+            <div class="chin-chips">
+              <span
+                class="chin-chip ${overrideOn ? 'is-nominal' : 'warn'}"
+                data-testid="chin-drive"
+              >
+                ${overrideOn ? 'DRIVE' : 'DRIVE OFF'}
+              </span>
+            </div>
+            <span class="chin-chip is-page" data-testid="chin-page">
+              ${page === 'map' ? 'MAP' : page === 'pause' ? 'PAUSED' : 'DATA'}
+            </span>
+            <div class="chin-chips chin-chips-right">
+              <span
+                class="chin-chip ${snap?.recording ? 'rec' : 'is-nominal'}"
+                data-testid="chin-rec"
+              >
+                ${snap?.recording ? 'REC' : 'IDLE'}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Physical tactile hardware buttons docked onto the outer lower bezel -->
+        <div class="bezel-controls" aria-label="Hardware bike computer controls">
+          <div class="bezel-btn-row" role="group" aria-label="Primary ride switches">
+            <button
+              type="button"
+              class="bezel-btn tone-green"
+              data-testid="btn-toggle-drive"
+              aria-pressed=${String(overrideOn)}
+              @click=${() => this.client.sendAction('toggle_override')}
+            >
+              Drive
+            </button>
+            <button
+              type="button"
+              class="bezel-btn tone-amber"
+              data-testid="btn-toggle-autosteer"
+              aria-pressed=${String(autosteerOn)}
+              @click=${() => this.client.sendAction('toggle_autopilot')}
+            >
+              Autosteer
+            </button>
+            <button
+              type="button"
+              class="bezel-btn tone-sky"
+              data-testid="btn-toggle-page"
+              aria-pressed=${String(page === 'map')}
+              aria-label="Toggle map page"
+              @click=${() => this.#toggleMapPage()}
+            >
+              Map
+            </button>
+            <button
+              type="button"
+              class="bezel-btn tone-amber"
+              data-testid="btn-toggle-pause"
+              aria-pressed=${String(page === 'pause')}
+              @click=${() => this.#togglePausePage()}
+            >
+              Pause
+            </button>
+          </div>
+
+          <div class="bezel-hud-rail">
+            <span class="switch-group-label" id="lbl-hud">In-Game HUD</span>
+            <div class="seg-control" role="group" aria-labelledby="lbl-hud" data-testid="seg-hud">
+              ${HUD_MODES.map(
+                (m) => html`
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    data-hud-mode=${m.id}
+                    aria-pressed=${String(hudMode === m.id)}
+                    @click=${() => this.client.sendAction('set_hud_mode', m.index)}
+                  >
+                    ${m.label}
+                  </button>
+                `,
+              )}
+            </div>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  /** @param {UiSnapshot | null} snap */
+  #renderSensorsCard(snap) {
+    const ctrl = snap?.control;
+    const signed = (/** @type {number} */ v, d = 1) => `${v >= 0 ? '+' : ''}${v.toFixed(d)}`;
+
+    const mockFtms = ctrl?.mock_ftms ?? false;
+    const mockHrm = ctrl?.mock_hrm ?? false;
+    const mockSterzo = ctrl?.mock_sterzo ?? false;
+    const mockGradeOverride = ctrl?.mock_grade_override ?? false;
+
+    const ftmsToken = formatSourceToken(snap?.ftms_status, mockFtms);
+    const hrmToken = formatSourceToken(snap?.hrm_status, mockHrm);
+    const sterzoToken = formatSourceToken(snap?.sterzo_status, mockSterzo);
 
     const ftmsBt = this.webbtStates.ftms;
     const hrmBt = this.webbtStates.hrm;
     const sterzoBt = this.webbtStates.sterzo;
-
-    const wsClass = this.connected ? 'ok' : 'err';
-    const gameClass =
-      snap?.game_state === 'BIKE' ? 'ok' : snap?.game_state === 'FOOT' ? 'warn' : '';
-
     const btSupport = this.webbt.support;
     const scan = snap?.ble_scan;
     const nativeAvailable = scan?.native_ble_available ?? true;
-    const webClients = snap?.web_clients ?? 0;
 
-    const ftmsSubtitle = mockFtms
-      ? 'Simulated output · physical trainer held at 0%'
-      : this.#sensorSubtitle(snap?.ftms_status, false, 'No trainer connected');
-
-    const hrmSubtitle = mockHrm
-      ? 'Simulated heart rate'
-      : this.#sensorSubtitle(snap?.hrm_status, false, 'No HRM connected', true);
-
-    const sterzoSubtitle = mockSterzo
-      ? 'Simulated steering angle'
-      : this.#sensorSubtitle(snap?.sterzo_status, false, 'Keyboard steering active');
+    const ftmsSubtitle = this.#sensorSubtitle(
+      'ftms',
+      snap?.ftms_status,
+      mockFtms,
+      'Trainer held at 0% grade',
+    );
+    const hrmSubtitle = this.#sensorSubtitle('hrm', snap?.hrm_status, mockHrm, '');
+    const sterzoSubtitle = this.#sensorSubtitle('sterzo', snap?.sterzo_status, mockSterzo, '');
 
     const mockWatts = this.#sliderVal('mock_watts', ctrl?.mock_watts ?? 0);
     const mockCadence = this.#sliderVal('mock_cadence', ctrl?.mock_cadence ?? 0);
@@ -630,65 +2184,957 @@ export class GtbApp extends LitElement {
     const steerDeadband = this.#sliderVal('steer_deadband_deg', ctrl?.steer_deadband_deg ?? 1.5);
     const steerScale = this.#sliderVal('steer_scale', ctrl?.steer_scale ?? 1.0);
     const mockGrade = this.#sliderVal('mock_grade_pct', ctrl?.mock_grade_pct ?? 0);
-    const trainerDiff = this.#sliderVal(
-      'trainer_difficulty_pct',
-      ctrl?.trainer_difficulty_pct ?? 100,
-    );
-    const slopeScale = this.#sliderVal('slope_scale', ctrl?.slope_scale ?? 0.5);
-    const isImperial = (ctrl?.units ?? 'metric') === 'imperial';
-    const speedFactor = isImperial ? KMH_TO_MPH : 1;
-    const speedUnit = isImperial ? 'mph' : 'km/h';
-    const distVal = isImperial ? (snap?.distance_m ?? 0) * M_TO_MI : (snap?.distance_m ?? 0) / 1000;
-    const distUnit = isImperial ? 'mi' : 'km';
+    const steerMode = ctrl?.steer_mode ?? 'native';
+    const invertSteer = ctrl?.invert_steer ?? false;
+
+    const powerW = snap?.power_w ?? 0;
+    const cadenceRpm = snap?.cadence_rpm ?? 0;
+    const hrBpm = snap?.heart_rate_bpm ?? 0;
+    const steerDeg = snap?.steer_angle_deg ?? 0;
+    const rawGrade = snap?.raw_grade_pct ?? 0;
+
+    const ftmsLive = powerW > 0.5 || cadenceRpm > 0.5;
+    const hrmLive = hrBpm >= 1;
+    const sterzoPresent = mockSterzo || Boolean(snap?.sterzo_connected) || steerMode !== 'native';
+    const displayedGrade = mockGradeOverride ? mockGrade : rawGrade;
+
+    return html`
+      <section id="sensors-section" class="panel sensors-deck" aria-label="Sensors and signal sources">
+          <div class="deck-header">
+            <div class="panel-header">
+              <div class="panel-title-group">
+                <h2>Sensors &amp; Inputs</h2>
+                <span class="panel-sub">Bridge native BLE, browser Web Bluetooth &amp; simulator inputs</span>
+              </div>
+              <div class="header-actions">
+                <button
+                  type="button"
+                  class="keycap compact ${scan?.scanning ? 'primary' : ''}"
+                  data-testid="btn-scan-ble"
+                  ?disabled=${!nativeAvailable}
+                  @click=${() => this.client.sendBleScan(scan?.scanning ? 'stop' : 'start', null)}
+                >
+                  ${scan?.scanning ? 'Stop Scan' : 'Scan Bridge BLE'}
+                </button>
+                <button
+                  type="button"
+                  class="keycap compact"
+                  data-testid="btn-live-all"
+                  @click=${() =>
+                    this.patchControl({
+                      mock_ftms: false,
+                      mock_hrm: false,
+                      mock_sterzo: false,
+                      mock_grade_override: false,
+                    })}
+                >
+                  Live All
+                </button>
+                <button
+                  type="button"
+                  class="keycap compact"
+                  data-testid="btn-mock-all"
+                  @click=${() =>
+                    this.patchControl({ mock_ftms: true, mock_hrm: true, mock_sterzo: true })}
+                >
+                  Mock All
+                </button>
+              </div>
+            </div>
+            ${
+              !btSupport.supported
+                ? html`
+                    <div class="notice-banner info" data-testid="webbt-notice">
+                      ${btSupport.message}
+                    </div>
+                  `
+                : null
+            }
+          </div>
+
+          ${this.#renderBleScanTray(scan)}
+
+          <!-- 1. FTMS Smart Trainer -->
+          <div class="sensor-row">
+            <div class="sensor-head">
+              <div class="sensor-identity">
+                <div class="sensor-title-line">
+                  <h3>FTMS Smart Trainer</h3>
+                  <span class="status-token ${ftmsToken.cls}" data-testid="source-ftms">
+                    ${ftmsToken.label}
+                  </span>
+                </div>
+                ${ftmsSubtitle ? html`<span class="sensor-meta" data-testid="meta-ftms">${ftmsSubtitle}</span>` : null}
+              </div>
+              <div class="sensor-right-rail">
+                <span class="sensor-live-val ${ftmsLive ? '' : 'is-empty'}">
+                  ${ftmsLive ? `${powerW.toFixed(0)} W · ${cadenceRpm.toFixed(0)} RPM` : '—'}
+                </span>
+                <div
+                  class="seg-control"
+                  role="group"
+                  aria-label="FTMS Smart Trainer input mode"
+                  data-testid="seg-mode-ftms"
+                >
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    aria-pressed=${String(!mockFtms)}
+                    @click=${() => {
+                      if (mockFtms) this.patchControl({ mock_ftms: false });
+                    }}
+                  >
+                    Hardware
+                  </button>
+                  <button
+                    type="button"
+                    class="seg-btn tone-sky"
+                    aria-pressed=${String(mockFtms)}
+                    @click=${() => {
+                      if (!mockFtms) this.patchControl({ mock_ftms: true });
+                    }}
+                  >
+                    Mock
+                  </button>
+                </div>
+              </div>
+            </div>
+            ${ftmsBt.error ? html`<p class="sensor-error" role="alert">${ftmsBt.error}</p>` : null}
+            ${
+              ftmsBt.notice
+                ? html`<p class="sensor-notice" data-testid="notice-ftms">${ftmsBt.notice}</p>`
+                : null
+            }
+            ${
+              mockFtms
+                ? html`
+                    <div class="mock-drawer" data-testid="drawer-mock-ftms">
+                      <div class="control-row">
+                        <div class="control-head">
+                          <label for="mock-watts">Mock Power</label>
+                          <span class="control-readout">${mockWatts.toFixed(0)} W</span>
+                        </div>
+                        <input
+                          id="mock-watts"
+                          type="range"
+                          min="0"
+                          max="800"
+                          step="5"
+                          .value=${String(mockWatts)}
+                          @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_watts', e)}
+                        />
+                        <div class="preset-row">
+                          ${POWER_PRESETS.map((p) => {
+                            const active = Math.abs(mockWatts - p.watts) < 1;
+                            return html`
+                              <button
+                                type="button"
+                                class="keycap compact ${active ? 'is-selected' : ''}"
+                                aria-pressed=${String(active)}
+                                @click=${() =>
+                                  this.patchControl({
+                                    mock_watts: p.watts,
+                                    mock_cadence: p.cadence,
+                                  })}
+                              >
+                                ${p.label}
+                              </button>
+                            `;
+                          })}
+                        </div>
+                      </div>
+
+                      <div class="fields-2col">
+                        <div class="control-row">
+                          <div class="control-head">
+                            <label for="mock-cadence">Cadence</label>
+                            <span class="control-readout">${mockCadence.toFixed(0)} RPM</span>
+                          </div>
+                          <input
+                            id="mock-cadence"
+                            type="range"
+                            min="0"
+                            max="130"
+                            step="1"
+                            .value=${String(mockCadence)}
+                            @input=${(/** @type {Event} */ e) =>
+                              this.#patchSlider('mock_cadence', e)}
+                          />
+                        </div>
+
+                        <div class="control-row">
+                          <div class="control-head">
+                            <label for="mock-brake">Brake</label>
+                            <span class="control-readout">${(mockBrake * 100).toFixed(0)}%</span>
+                          </div>
+                          <input
+                            id="mock-brake"
+                            type="range"
+                            min="0"
+                            max="1"
+                            step="0.05"
+                            .value=${String(mockBrake)}
+                            @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_brake', e)}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  `
+                : this.#renderHardwareActions('ftms', snap?.ftms_status)
+            }
+          </div>
+
+          <!-- 2. Heart Rate Monitor -->
+          <div class="sensor-row">
+            <div class="sensor-head">
+              <div class="sensor-identity">
+                <div class="sensor-title-line">
+                  <h3>Heart Rate Monitor</h3>
+                  <span class="status-token ${hrmToken.cls}" data-testid="source-hrm">
+                    ${hrmToken.label}
+                  </span>
+                </div>
+                ${hrmSubtitle ? html`<span class="sensor-meta" data-testid="meta-hrm">${hrmSubtitle}</span>` : null}
+              </div>
+              <div class="sensor-right-rail">
+                <span class="sensor-live-val ${hrmLive ? 'is-hr' : 'is-empty'}">
+                  ${hrmLive ? `${hrBpm.toFixed(0)} BPM` : '—'}
+                </span>
+                <div
+                  class="seg-control"
+                  role="group"
+                  aria-label="Heart Rate Monitor input mode"
+                  data-testid="seg-mode-hrm"
+                >
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    aria-pressed=${String(!mockHrm)}
+                    @click=${() => {
+                      if (mockHrm) this.patchControl({ mock_hrm: false });
+                    }}
+                  >
+                    Hardware
+                  </button>
+                  <button
+                    type="button"
+                    class="seg-btn tone-sky"
+                    aria-pressed=${String(mockHrm)}
+                    @click=${() => {
+                      if (!mockHrm) this.patchControl({ mock_hrm: true });
+                    }}
+                  >
+                    Mock
+                  </button>
+                </div>
+              </div>
+            </div>
+            ${hrmBt.error ? html`<p class="sensor-error" role="alert">${hrmBt.error}</p>` : null}
+            ${
+              hrmBt.notice
+                ? html`<p class="sensor-notice" data-testid="notice-hrm">${hrmBt.notice}</p>`
+                : null
+            }
+            ${
+              mockHrm
+                ? html`
+                    <div class="mock-drawer" data-testid="drawer-mock-hrm">
+                      <div class="control-row">
+                        <div class="control-head">
+                          <label for="mock-hr">Mock Heart Rate</label>
+                          <span class="control-readout">${mockHr.toFixed(0)} BPM</span>
+                        </div>
+                        <input
+                          id="mock-hr"
+                          type="range"
+                          min="0"
+                          max="210"
+                          step="1"
+                          .value=${String(mockHr)}
+                          @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_hr', e)}
+                        />
+                        <div class="preset-row">
+                          ${HR_PRESETS.map((p) => {
+                            const active = Math.abs(mockHr - p.bpm) < 1;
+                            return html`
+                              <button
+                                type="button"
+                                class="keycap compact ${active ? 'is-selected' : ''}"
+                                aria-pressed=${String(active)}
+                                @click=${() => this.patchControl({ mock_hr: p.bpm })}
+                              >
+                                ${p.label}
+                              </button>
+                            `;
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  `
+                : this.#renderHardwareActions('hrm', snap?.hrm_status)
+            }
+          </div>
+
+          <!-- 3. Elite Sterzo Smart -->
+          <div class="sensor-row">
+            <div class="sensor-head">
+              <div class="sensor-identity">
+                <div class="sensor-title-line">
+                  <h3>Elite Sterzo Smart</h3>
+                  <span class="status-token ${sterzoToken.cls}" data-testid="source-sterzo">
+                    ${sterzoToken.label}
+                  </span>
+                </div>
+                ${sterzoSubtitle ? html`<span class="sensor-meta" data-testid="meta-sterzo">${sterzoSubtitle}</span>` : null}
+              </div>
+              <div class="sensor-right-rail">
+                <span class="sensor-live-val ${mockSterzo || snap?.sterzo_connected ? '' : 'is-empty'}">
+                  ${mockSterzo || snap?.sterzo_connected ? `${signed(steerDeg)}°` : '—'}
+                </span>
+                <div
+                  class="seg-control"
+                  role="group"
+                  aria-label="Elite Sterzo Smart input mode"
+                  data-testid="seg-mode-sterzo"
+                >
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    aria-pressed=${String(!mockSterzo)}
+                    @click=${() => {
+                      if (mockSterzo) this.patchControl({ mock_sterzo: false });
+                    }}
+                  >
+                    Hardware
+                  </button>
+                  <button
+                    type="button"
+                    class="seg-btn tone-sky"
+                    aria-pressed=${String(mockSterzo)}
+                    @click=${() => {
+                      if (!mockSterzo) this.patchControl({ mock_sterzo: true });
+                    }}
+                  >
+                    Mock
+                  </button>
+                </div>
+              </div>
+            </div>
+            ${
+              sterzoBt.error
+                ? html`<p class="sensor-error" role="alert">${sterzoBt.error}</p>`
+                : null
+            }
+            ${
+              sterzoBt.notice
+                ? html`<p class="sensor-notice" data-testid="notice-sterzo">${sterzoBt.notice}</p>`
+                : null
+            }
+            ${
+              mockSterzo
+                ? html`
+                    <div class="mock-drawer" data-testid="drawer-mock-sterzo">
+                      <div class="control-row">
+                        <div class="control-head">
+                          <label for="mock-steer">Mock Steering Angle</label>
+                          <span class="control-readout">${signed(mockSteer)}°</span>
+                        </div>
+                        <input
+                          id="mock-steer"
+                          type="range"
+                          min="-34"
+                          max="34"
+                          step="0.5"
+                          .value=${String(mockSteer)}
+                          @input=${(/** @type {Event} */ e) =>
+                            this.#patchSlider('mock_steer_deg', e)}
+                        />
+                        <div class="preset-row">
+                          ${STEER_PRESETS.map((p) => {
+                            const active = Math.abs(mockSteer - p.deg) < 0.25;
+                            return html`
+                              <button
+                                type="button"
+                                class="keycap compact ${active ? 'is-selected' : ''}"
+                                aria-pressed=${String(active)}
+                                @click=${() => this.patchControl({ mock_steer_deg: p.deg })}
+                              >
+                                ${p.label}
+                              </button>
+                            `;
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  `
+                : this.#renderHardwareActions('sterzo', snap?.sterzo_status)
+            }
+            ${
+              sterzoPresent
+                ? html`
+                    <div class="sterzo-cal-block" data-testid="sterzo-calibration">
+                      <div class="sterzo-cal-top">
+                        <div class="sterzo-cal-group">
+                          <div class="control-head">
+                            <span class="control-label" id="lbl-steer-mode">Steering Method</span>
+                            ${
+                              steerMode !== 'native'
+                                ? html`<span class="sterzo-hint" data-testid="pipe-status">
+                                    Pipe: ${snap?.pipe_connected ? 'Connected' : 'Offline'}
+                                  </span>`
+                                : null
+                            }
+                          </div>
+                          <div
+                            class="seg-control"
+                            role="group"
+                            aria-labelledby="lbl-steer-mode"
+                            data-testid="seg-steer-mode"
+                          >
+                            <button
+                              type="button"
+                              class="seg-btn"
+                              aria-pressed=${String(steerMode === 'native')}
+                              @click=${() => this.patchControl({ steer_mode: 'native' })}
+                            >
+                              Direct
+                            </button>
+                            <button
+                              type="button"
+                              class="seg-btn"
+                              aria-pressed=${String(steerMode === 'pipe')}
+                              @click=${() => this.patchControl({ steer_mode: 'pipe' })}
+                            >
+                              Pipe
+                            </button>
+                            <button
+                              type="button"
+                              class="seg-btn"
+                              aria-pressed=${String(steerMode === 'both')}
+                              @click=${() => this.patchControl({ steer_mode: 'both' })}
+                            >
+                              Both
+                            </button>
+                          </div>
+                        </div>
+
+                        <div class="sterzo-cal-group">
+                          <span class="control-label" id="lbl-steer-invert">Steering Direction</span>
+                          <div
+                            class="seg-control"
+                            role="group"
+                            aria-labelledby="lbl-steer-invert"
+                            data-testid="seg-steer-invert"
+                          >
+                            <button
+                              type="button"
+                              class="seg-btn"
+                              aria-pressed=${String(!invertSteer)}
+                              @click=${() => this.patchControl({ invert_steer: false })}
+                            >
+                              Normal
+                            </button>
+                            <button
+                              type="button"
+                              class="seg-btn"
+                              aria-pressed=${String(invertSteer)}
+                              @click=${() => this.patchControl({ invert_steer: true })}
+                            >
+                              Invert
+                            </button>
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          class="keycap compact"
+                          @click=${() => this.client.sendAction('zero_sterzo')}
+                        >
+                          Zero Center
+                        </button>
+                      </div>
+
+                      <div class="fields-2col">
+                        <div class="control-row">
+                          <div class="control-head">
+                            <label for="steer-deadband">Deadband</label>
+                            <span class="control-readout">${steerDeadband.toFixed(1)}°</span>
+                          </div>
+                          <input
+                            id="steer-deadband"
+                            type="range"
+                            min="0"
+                            max="15"
+                            step="0.5"
+                            .value=${String(steerDeadband)}
+                            @input=${(/** @type {Event} */ e) =>
+                              this.#patchSlider('steer_deadband_deg', e)}
+                          />
+                        </div>
+
+                        <div class="control-row">
+                          <div class="control-head">
+                            <label for="steer-scale">Scale</label>
+                            <span class="control-readout">${steerScale.toFixed(2)}×</span>
+                          </div>
+                          <input
+                            id="steer-scale"
+                            type="range"
+                            min="0.1"
+                            max="3"
+                            step="0.05"
+                            .value=${String(steerScale)}
+                            @input=${(/** @type {Event} */ e) =>
+                              this.#patchSlider('steer_scale', e)}
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  `
+                : null
+            }
+          </div>
+
+          <!-- 4. Road Grade (Live | Override) -->
+          <div class="sensor-row" data-testid="sensor-row-grade">
+            <div class="sensor-head">
+              <div class="sensor-identity">
+                <div class="sensor-title-line">
+                  <h3>Road Grade</h3>
+                </div>
+                ${
+                  mockGradeOverride
+                    ? html`<span class="sensor-meta">Trainer resistance scales by difficulty</span>`
+                    : null
+                }
+              </div>
+              <div class="sensor-right-rail">
+                <span class="sensor-live-val ${gradeClass(displayedGrade)}">
+                  ${signed(displayedGrade)}%
+                </span>
+                <div
+                  class="seg-control"
+                  role="group"
+                  aria-label="Road Grade input mode"
+                  data-testid="seg-grade-mode"
+                >
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    aria-pressed=${String(!mockGradeOverride)}
+                    @click=${() => {
+                      if (mockGradeOverride) this.patchControl({ mock_grade_override: false });
+                    }}
+                  >
+                    Live
+                  </button>
+                  <button
+                    type="button"
+                    class="seg-btn tone-amber"
+                    aria-pressed=${String(mockGradeOverride)}
+                    @click=${() => {
+                      if (!mockGradeOverride) this.patchControl({ mock_grade_override: true });
+                    }}
+                  >
+                    Override
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            ${
+              mockGradeOverride
+                ? html`
+                    <div class="mock-drawer" data-testid="drawer-mock-grade">
+                      <div class="control-row">
+                        <div class="control-head">
+                          <label for="mock-grade">Forced Road Grade</label>
+                          <span class="control-readout ${gradeClass(mockGrade)}">
+                            ${signed(mockGrade)}%
+                          </span>
+                        </div>
+                        <input
+                          id="mock-grade"
+                          type="range"
+                          min="-12"
+                          max="18"
+                          step="0.5"
+                          .value=${String(mockGrade)}
+                          @input=${(/** @type {Event} */ e) =>
+                            this.#patchSlider('mock_grade_pct', e)}
+                        />
+                        <div class="preset-row">
+                          ${GRADE_PRESETS.map((p) => {
+                            const active = Math.abs(mockGrade - p.grade) < 0.25;
+                            return html`
+                              <button
+                                type="button"
+                                class="keycap compact ${active ? 'is-selected' : ''}"
+                                aria-pressed=${String(active)}
+                                @click=${() => this.patchControl({ mock_grade_pct: p.grade })}
+                              >
+                                ${p.label}
+                              </button>
+                            `;
+                          })}
+                        </div>
+                      </div>
+                    </div>
+                  `
+                : null
+            }
+          </div>
+      </section>
+    `;
+  }
+
+  /**
+   * @param {UiSnapshot | null} snap
+   * @param {boolean} isImperial
+   */
+  #renderSettingsView(snap, isImperial) {
+    const ctrl = snap?.control;
     const riderDisplayWeight = isImperial
       ? Number(((ctrl?.rider_weight_kg ?? 75) * KG_TO_LB).toFixed(1))
       : (ctrl?.rider_weight_kg ?? 75);
     const bikeDisplayWeight = isImperial
       ? Number(((ctrl?.bike_weight_kg ?? 7.5) * KG_TO_LB).toFixed(1))
       : (ctrl?.bike_weight_kg ?? 7.5);
+    const riderWeightKg = ctrl?.rider_weight_kg ?? 75;
+    const ftpW = ctrl?.ftp_w ?? DEFAULT_FTP_W;
+    const ftpWkg = riderWeightKg > 0 ? ftpW / riderWeightKg : 0;
+    const trainerDiff = this.#sliderVal(
+      'trainer_difficulty_pct',
+      ctrl?.trainer_difficulty_pct ?? 100,
+    );
+    const slopeScale = this.#sliderVal('slope_scale', ctrl?.slope_scale ?? 0.5);
+    const autosteerMode = ctrl?.autopilot_mode ?? 'native_ai';
 
     return html`
-      <div class="shell">
-        <header class="topbar">
-          <div class="brand">
-            <div class="brand-icon" aria-hidden="true">
-              <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <circle cx="5.5" cy="17.5" r="3.5"></circle>
-                <circle cx="18.5" cy="17.5" r="3.5"></circle>
-                <path d="M15 6a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z"></path>
-                <path d="m12 17.5-3-6.5h6l3.5 6.5"></path>
-                <path d="m15 11-2-4-4 1"></path>
-              </svg>
-            </div>
-            <div>
-              <h1 class="brand-title">GTBikeVI</h1>
-              <p class="brand-sub">Indoor cycling control deck · VODKA / ViceHook</p>
+      <div class="subpage-stack">
+        <div class="settings-layout">
+          ${this.#renderSensorsCard(snap)}
+
+          <div class="settings-side-stack">
+            <section class="panel" aria-label="Physics and trainer settings">
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <h2>Physics &amp; Trainer</h2>
+              <span class="panel-sub">Rider mass, FTP zones, and virtual resistance curve</span>
             </div>
           </div>
 
-          <div class="topbar-status">
-            <span class="badge ${wsClass}" data-testid="ws-status">
-              ${this.connected ? 'CONNECTED' : 'RECONNECTING'}
-            </span>
-            ${
-              webClients > 1
-                ? html`<span class="badge" data-testid="client-count">${webClients} CLIENTS</span>`
-                : null
-            }
-            <span class="badge ${gameClass}" data-testid="game-status">
-              GAME: ${snap?.game_state ?? 'WAIT'}
-            </span>
-            ${snap?.recording ? html`<span class="badge ok">REC</span>` : null}
-            <button
-              type="button"
-              class="compact ghost"
-              data-testid="btn-toggle-units"
-              @click=${() => this.patchControl({ units: isImperial ? 'metric' : 'imperial' })}
-            >
-              ${isImperial ? 'Units: Imperial' : 'Units: Metric'}
-            </button>
-            <button type="button" class="compact ghost" @click=${this.#openHelp}>Hotkeys</button>
+          <div class="fields-2col">
+            <div class="control-row">
+              <label for="rider-weight">Rider (${isImperial ? 'lb' : 'kg'})</label>
+              <input
+                id="rider-weight"
+                type="number"
+                min=${isImperial ? '66' : '30'}
+                max=${isImperial ? '440' : '200'}
+                step="0.5"
+                .value=${this.#numberVal('rider_weight_kg', '#rider-weight', riderDisplayWeight)}
+                @focus=${() => {
+                  this.#editingNumberField = 'rider_weight_kg';
+                }}
+                @blur=${() => {
+                  this.#editingNumberField = null;
+                }}
+                @change=${(/** @type {Event} */ e) =>
+                  this.#commitNumber(
+                    'rider_weight_kg',
+                    ctrl?.rider_weight_kg ?? 75,
+                    e,
+                    isImperial ? 1 / KG_TO_LB : 1,
+                  )}
+              />
+            </div>
+            <div class="control-row">
+              <label for="bike-weight">Bike (${isImperial ? 'lb' : 'kg'})</label>
+              <input
+                id="bike-weight"
+                type="number"
+                min=${isImperial ? '7' : '3'}
+                max=${isImperial ? '88' : '40'}
+                step="0.5"
+                .value=${this.#numberVal('bike_weight_kg', '#bike-weight', bikeDisplayWeight)}
+                @focus=${() => {
+                  this.#editingNumberField = 'bike_weight_kg';
+                }}
+                @blur=${() => {
+                  this.#editingNumberField = null;
+                }}
+                @change=${(/** @type {Event} */ e) =>
+                  this.#commitNumber(
+                    'bike_weight_kg',
+                    ctrl?.bike_weight_kg ?? 7.5,
+                    e,
+                    isImperial ? 1 / KG_TO_LB : 1,
+                  )}
+              />
+            </div>
           </div>
+
+          <div class="control-row">
+            <div class="control-head">
+              <label for="ftp-w">FTP (W)</label>
+              <span class="control-readout muted" data-testid="val-ftp-wkg">
+                ${ftpWkg.toFixed(2)} W/kg
+              </span>
+            </div>
+            <input
+              id="ftp-w"
+              type="number"
+              min="50"
+              max="1000"
+              step="5"
+              .value=${this.#numberVal('ftp_w', '#ftp-w', ftpW)}
+              @focus=${() => {
+                this.#editingNumberField = 'ftp_w';
+              }}
+              @blur=${() => {
+                this.#editingNumberField = null;
+              }}
+              @change=${(/** @type {Event} */ e) =>
+                this.#commitNumber('ftp_w', ctrl?.ftp_w ?? DEFAULT_FTP_W, e)}
+            />
+          </div>
+
+          <div class="control-row">
+            <div class="control-head">
+              <label for="trainer-diff">Trainer Difficulty</label>
+              <span class="control-readout">${trainerDiff.toFixed(0)}%</span>
+            </div>
+            <input
+              id="trainer-diff"
+              type="range"
+              min="0"
+              max="100"
+              step="5"
+              .value=${String(trainerDiff)}
+              @input=${(/** @type {Event} */ e) => this.#patchSlider('trainer_difficulty_pct', e)}
+            />
+            <p class="control-caption">Scales uphill resistance sent to your smart trainer.</p>
+          </div>
+
+          <div class="control-row">
+            <div class="control-head">
+              <label for="slope-scale">Slope Scale</label>
+              <span class="control-readout">${slopeScale.toFixed(2)}×</span>
+            </div>
+            <input
+              id="slope-scale"
+              type="range"
+              min="0.1"
+              max="1.5"
+              step="0.05"
+              .value=${String(slopeScale)}
+              @input=${(/** @type {Event} */ e) => this.#patchSlider('slope_scale', e)}
+            />
+            <p class="control-caption">Scales GTA VI road gradient before physics and resistance.</p>
+          </div>
+        </section>
+
+        <section class="panel" aria-label="Preferences and autosteer settings">
+          <div class="panel-header">
+            <div class="panel-title-group">
+              <h2>Preferences &amp; Autosteer</h2>
+              <span class="panel-sub">Display units and in-game navigation mode</span>
+            </div>
+          </div>
+
+          <div class="control-row">
+            <span class="control-label" id="lbl-units">Display Units</span>
+            <div
+              class="seg-control is-full"
+              role="group"
+              aria-labelledby="lbl-units"
+              data-testid="seg-units"
+            >
+              <button
+                type="button"
+                class="seg-btn"
+                aria-pressed=${String(!isImperial)}
+                @click=${() => this.patchControl({ units: 'metric' })}
+              >
+                Metric
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                aria-pressed=${String(isImperial)}
+                @click=${() => this.patchControl({ units: 'imperial' })}
+              >
+                Imperial
+              </button>
+            </div>
+            <p class="control-caption">Speed, distance, elevation, and rider/bike weights.</p>
+          </div>
+
+          <div class="control-row">
+            <span class="control-label" id="lbl-autosteer-mode">Autosteer Mode</span>
+            <div
+              class="seg-control is-full"
+              role="group"
+              aria-labelledby="lbl-autosteer-mode"
+              data-testid="seg-autosteer-mode"
+            >
+              <button
+                type="button"
+                class="seg-btn"
+                aria-pressed=${String(autosteerMode === 'native_ai')}
+                @click=${() => this.patchControl({ autopilot_mode: 'native_ai' })}
+              >
+                Native AI
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                aria-pressed=${String(autosteerMode === 'road_follower')}
+                @click=${() => this.patchControl({ autopilot_mode: 'road_follower' })}
+              >
+                Road Follower
+              </button>
+            </div>
+            <p class="control-caption">
+              Native AI follows GTA road paths &amp; waypoints; Road Follower applies steer bias directly.
+            </p>
+          </div>
+        </section>
+          </div>
+        </div>
+        ${
+          snap?.config_path
+            ? html`
+                <p class="settings-footer-note" data-testid="config-path">
+                  Config: <code>${snap.config_path}</code>
+                </p>
+              `
+            : null
+        }
+      </div>
+    `;
+  }
+
+  render() {
+    const snap = this.snapshot;
+    const ctrl = snap?.control;
+
+    const mockFtms = ctrl?.mock_ftms ?? false;
+    const mockHrm = ctrl?.mock_hrm ?? false;
+    const mockSterzo = ctrl?.mock_sterzo ?? false;
+    const mockGradeOverride = ctrl?.mock_grade_override ?? false;
+    const isImperial = (ctrl?.units ?? 'metric') === 'imperial';
+
+    const gameState = snap?.game_state ?? 'WAIT';
+    const webClients = snap?.web_clients ?? 0;
+
+    const sensorHealth = this.#aggregateSensorHealth(
+      snap,
+      mockFtms,
+      mockHrm,
+      mockSterzo,
+      mockGradeOverride,
+    );
+
+    return html`
+      <div class="shell ${this.activeTab === 'routes' ? 'is-routes-immersive' : ''}">
+        <header class="topbar">
+          <div class="topbar-row">
+            <a
+              href="#ride"
+              class="brand-title"
+              @click=${(/** @type {Event} */ e) => this.#navigate('ride', e)}
+            >
+              GTBikeVI
+            </a>
+
+            <div class="topbar-status">
+              <span
+                class="status-token ${this.connected ? 'is-nominal sr-only-mobile' : 'is-err'}"
+                data-testid="ws-status"
+              >
+                ${this.connected ? 'CONNECTED' : 'RECONNECTING'}
+              </span>
+              <span
+                class="status-sep ${this.connected ? 'hide-mobile' : ''}"
+                aria-hidden="true"
+              ></span>
+              ${
+                webClients > 1
+                  ? html`<span class="status-token is-nominal" data-testid="client-count">${webClients} CLIENTS</span>
+                      <span class="status-sep" aria-hidden="true"></span>`
+                  : null
+              }
+              <span
+                class="status-token ${gameState === 'FOOT' ? 'is-warn' : 'is-nominal'}"
+                data-testid="game-status"
+                title="In-game state"
+              >
+                ${gameState}
+              </span>
+              ${
+                snap?.recording
+                  ? html`<span class="status-sep" aria-hidden="true"></span>
+                      <span class="status-token is-rec">REC</span>`
+                  : null
+              }
+              <button
+                type="button"
+                class="keycap compact topbar-hotkeys"
+                @click=${this.#openHelp}
+              >
+                Hotkeys
+              </button>
+            </div>
+          </div>
+
+          <nav class="segmented-nav" aria-label="Companion views">
+            <a
+              href="#ride"
+              class="nav-item ${this.activeTab === 'ride' ? 'is-active' : ''}"
+              aria-current=${this.activeTab === 'ride' ? 'page' : 'false'}
+              data-testid="nav-ride"
+              @click=${(/** @type {Event} */ e) => this.#navigate('ride', e)}
+            >
+              Ride
+            </a>
+            <a
+              href="#routes"
+              class="nav-item ${this.activeTab === 'routes' ? 'is-active' : ''}"
+              aria-current=${this.activeTab === 'routes' ? 'page' : 'false'}
+              data-testid="nav-routes"
+              title=${snap?.active_route ? `Active route: ${snap.active_route.name}` : 'Leonida route builder'}
+              @click=${(/** @type {Event} */ e) => this.#navigate('routes', e)}
+            >
+              ${
+                snap?.active_route
+                  ? html`<span
+                      class="nav-led route-active"
+                      data-testid="nav-routes-led"
+                      aria-hidden="true"
+                    ></span>`
+                  : null
+              }
+              Routes
+            </a>
+            <a
+              href="#settings"
+              class="nav-item ${this.activeTab === 'settings' ? 'is-active' : ''}"
+              aria-current=${this.activeTab === 'settings' ? 'page' : 'false'}
+              data-testid="nav-settings"
+              title=${sensorHealth.title}
+              @click=${(/** @type {Event} */ e) => this.#navigate('settings', e)}
+            >
+              <span
+                class="nav-led ${sensorHealth.cls}"
+                data-state=${sensorHealth.state}
+                data-testid="nav-sensors-led"
+                aria-hidden="true"
+              ></span>
+              Settings
+            </a>
+          </nav>
         </header>
 
         ${
@@ -701,772 +3147,38 @@ export class GtbApp extends LitElement {
             : null
         }
 
-        <section class="telemetry-band" aria-label="Live telemetry">
-          <div class="telemetry-primary">
-            <article class="telemetry-cell primary">
-              <span class="metric-label">Power</span>
-              <div class="metric-value" data-testid="val-power">
-                ${(snap?.power_w ?? 0).toFixed(0)}<span class="metric-unit">W</span>
-              </div>
-              <span class="metric-sub">
-                ${(snap?.power_w && ctrl ? snap.power_w / ctrl.rider_weight_kg : 0).toFixed(2)} W/kg
-              </span>
-            </article>
-
-            <article class="telemetry-cell primary">
-              <span class="metric-label">Virtual Speed</span>
-              <div class="metric-value" data-testid="val-speed">
-                ${((snap?.target_speed_kmh ?? 0) * speedFactor).toFixed(1)}<span class="metric-unit">${speedUnit}</span>
-              </div>
-              <span class="metric-sub">
-                In-game: ${((snap?.actual_speed_kmh ?? 0) * speedFactor).toFixed(1)} ${speedUnit}
-              </span>
-            </article>
-          </div>
-
-          <div class="telemetry-secondary">
-            <article class="telemetry-cell">
-              <span class="metric-label">Cadence</span>
-              <div class="metric-value" data-testid="val-cadence">
-                ${(snap?.cadence_rpm ?? 0).toFixed(0)}<span class="metric-unit">RPM</span>
-              </div>
-              <span class="metric-sub">Target drive input</span>
-            </article>
-
-            <article class="telemetry-cell">
-              <span class="metric-label">Heart Rate</span>
-              <div class="metric-value" data-testid="val-hr">
-                ${(snap?.heart_rate_bpm ?? 0) > 0 ? snap?.heart_rate_bpm.toFixed(0) : '--'}<span class="metric-unit">BPM</span>
-              </div>
-              <span class="metric-sub">Source: ${hrmBadge.label}</span>
-            </article>
-
-            <article class="telemetry-cell">
-              <span class="metric-label">Road Grade</span>
-              <div
-                class="metric-value ${gradeClass(snap?.raw_grade_pct ?? 0)}"
-                data-testid="val-grade"
-              >
-                ${signed(snap?.raw_grade_pct ?? 0)}<span class="metric-unit">%</span>
-              </div>
-              <span class="metric-sub" data-testid="val-trainer-grade">
-                Trainer: ${signed(snap?.trainer_grade_pct ?? 0)}%
-              </span>
-            </article>
-
-            <article class="telemetry-cell">
-              <span class="metric-label">Ride</span>
-              <div class="metric-value" data-testid="val-distance">
-                ${distVal.toFixed(2)}<span class="metric-unit">${distUnit}</span>
-              </div>
-              <span class="metric-sub">
-                ${formatDuration(snap?.elapsed_s ?? 0)} · ${snap?.trackpoints ?? 0} pts
-              </span>
-            </article>
-          </div>
-        </section>
-
-        <div class="workspace">
-          <section class="panel sensors-deck" aria-label="Sensors and signal sources">
-            <div class="deck-header">
-              <div class="panel-header">
-                <h2>Sensors</h2>
-                <div class="header-actions">
-                  <button
-                    type="button"
-                    class="compact ${scan?.scanning ? 'primary' : ''}"
-                    data-testid="btn-scan-ble"
-                    ?disabled=${!nativeAvailable}
-                    @click=${() => this.client.sendBleScan(scan?.scanning ? 'stop' : 'start', null)}
-                  >
-                    ${scan?.scanning ? 'Stop Scan' : 'Scan Bridge BLE'}
-                  </button>
-                  <button
-                    type="button"
-                    class="compact ghost"
-                    data-testid="btn-live-all"
-                    @click=${() =>
-                      this.patchControl({ mock_ftms: false, mock_hrm: false, mock_sterzo: false })}
-                  >
-                    Live All
-                  </button>
-                  <button
-                    type="button"
-                    class="compact"
-                    data-testid="btn-mock-all"
-                    @click=${() =>
-                      this.patchControl({ mock_ftms: true, mock_hrm: true, mock_sterzo: true })}
-                  >
-                    Mock All
-                  </button>
-                </div>
-              </div>
-              ${
-                !btSupport.supported
-                  ? html`
-                      <div class="notice-banner info" data-testid="webbt-notice">
-                        ${btSupport.message}
-                      </div>
-                    `
-                  : null
-              }
-            </div>
-
-            ${this.#renderBleScanTray(scan)}
-
-            <!-- FTMS Smart Trainer -->
-            <div class="sensor-row">
-              <div class="sensor-head">
-                <div class="sensor-identity">
-                  <div class="sensor-title-line">
-                    <h3>FTMS Smart Trainer</h3>
-                    <span class="badge ${ftmsBadge.cls}" data-testid="source-ftms">
-                      ${ftmsBadge.label}
-                    </span>
-                  </div>
-                  <span class="sensor-meta" data-testid="meta-ftms">${ftmsSubtitle}</span>
-                </div>
-                <div class="sensor-controls">
-                  ${this.#renderSensorActions('ftms', snap?.ftms_status, mockFtms)}
-                  <label class="switch ${mockFtms ? 'switch-label-active' : ''}">
-                    <input
-                      type="checkbox"
-                      role="switch"
-                      aria-checked=${String(mockFtms)}
-                      data-testid="toggle-mock-ftms"
-                      .checked=${mockFtms}
-                      @change=${(/** @type {Event} */ e) =>
-                        this.patchControl({ mock_ftms: this.#boolValue(e) })}
-                    />
-                    <span>Mock</span>
-                  </label>
-                </div>
-              </div>
-              ${ftmsBt.error ? html`<p class="sensor-error" role="alert">${ftmsBt.error}</p>` : null}
-              ${
-                ftmsBt.notice
-                  ? html`<p class="sensor-notice" data-testid="notice-ftms">${ftmsBt.notice}</p>`
-                  : null
-              }
-              ${
-                mockFtms
-                  ? html`
-                      <div class="mock-drawer" data-testid="drawer-mock-ftms">
-                        <div class="control-row">
-                          <div class="control-head">
-                            <label for="mock-watts">Mock Power</label>
-                            <span class="control-readout">${mockWatts.toFixed(0)} W</span>
-                          </div>
-                          <input
-                            id="mock-watts"
-                            type="range"
-                            min="0"
-                            max="800"
-                            step="5"
-                            .value=${String(mockWatts)}
-                            @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_watts', e)}
-                          />
-                          <div class="preset-row">
-                            <button
-                              type="button"
-                              class="compact"
-                              @click=${() => this.patchControl({ mock_watts: 0, mock_cadence: 0 })}
-                            >
-                              Coast 0W
-                            </button>
-                            <button
-                              type="button"
-                              class="compact"
-                              @click=${() => this.patchControl({ mock_watts: 150, mock_cadence: 82 })}
-                            >
-                              150W
-                            </button>
-                            <button
-                              type="button"
-                              class="compact"
-                              @click=${() => this.patchControl({ mock_watts: 250, mock_cadence: 90 })}
-                            >
-                              250W
-                            </button>
-                            <button
-                              type="button"
-                              class="compact primary"
-                              @click=${() => this.patchControl({ mock_watts: 450, mock_cadence: 105 })}
-                            >
-                              Sprint 450W
-                            </button>
-                          </div>
-                        </div>
-
-                        <div class="fields-2col">
-                          <div class="control-row">
-                            <div class="control-head">
-                              <label for="mock-cadence">Cadence</label>
-                              <span class="control-readout">${mockCadence.toFixed(0)} RPM</span>
-                            </div>
-                            <input
-                              id="mock-cadence"
-                              type="range"
-                              min="0"
-                              max="130"
-                              step="1"
-                              .value=${String(mockCadence)}
-                              @input=${(/** @type {Event} */ e) =>
-                                this.#patchSlider('mock_cadence', e)}
-                            />
-                          </div>
-
-                          <div class="control-row">
-                            <div class="control-head">
-                              <label for="mock-brake">Brake</label>
-                              <span class="control-readout">${(mockBrake * 100).toFixed(0)}%</span>
-                            </div>
-                            <input
-                              id="mock-brake"
-                              type="range"
-                              min="0"
-                              max="1"
-                              step="0.05"
-                              .value=${String(mockBrake)}
-                              @input=${(/** @type {Event} */ e) =>
-                                this.#patchSlider('mock_brake', e)}
-                            />
-                          </div>
-                        </div>
-                      </div>
-                    `
-                  : null
-              }
-            </div>
-
-            <!-- Heart Rate Monitor -->
-            <div class="sensor-row">
-              <div class="sensor-head">
-                <div class="sensor-identity">
-                  <div class="sensor-title-line">
-                    <h3>Heart Rate Monitor</h3>
-                    <span class="badge ${hrmBadge.cls}" data-testid="source-hrm">
-                      ${hrmBadge.label}
-                    </span>
-                  </div>
-                  <span class="sensor-meta" data-testid="meta-hrm">${hrmSubtitle}</span>
-                </div>
-                <div class="sensor-controls">
-                  ${this.#renderSensorActions('hrm', snap?.hrm_status, mockHrm)}
-                  <label class="switch ${mockHrm ? 'switch-label-active' : ''}">
-                    <input
-                      type="checkbox"
-                      role="switch"
-                      aria-checked=${String(mockHrm)}
-                      data-testid="toggle-mock-hrm"
-                      .checked=${mockHrm}
-                      @change=${(/** @type {Event} */ e) =>
-                        this.patchControl({ mock_hrm: this.#boolValue(e) })}
-                    />
-                    <span>Mock</span>
-                  </label>
-                </div>
-              </div>
-              ${hrmBt.error ? html`<p class="sensor-error" role="alert">${hrmBt.error}</p>` : null}
-              ${
-                hrmBt.notice
-                  ? html`<p class="sensor-notice" data-testid="notice-hrm">${hrmBt.notice}</p>`
-                  : null
-              }
-              ${
-                mockHrm
-                  ? html`
-                      <div class="mock-drawer" data-testid="drawer-mock-hrm">
-                        <div class="control-row">
-                          <div class="control-head">
-                            <label for="mock-hr">Mock Heart Rate</label>
-                            <span class="control-readout">${mockHr.toFixed(0)} BPM</span>
-                          </div>
-                          <input
-                            id="mock-hr"
-                            type="range"
-                            min="0"
-                            max="210"
-                            step="1"
-                            .value=${String(mockHr)}
-                            @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_hr', e)}
-                          />
-                          <div class="preset-row">
-                            <button
-                              type="button"
-                              class="compact"
-                              @click=${() => this.patchControl({ mock_hr: 110 })}
-                            >
-                              110 BPM
-                            </button>
-                            <button
-                              type="button"
-                              class="compact"
-                              @click=${() => this.patchControl({ mock_hr: 145 })}
-                            >
-                              145 BPM
-                            </button>
-                            <button
-                              type="button"
-                              class="compact"
-                              @click=${() => this.patchControl({ mock_hr: 175 })}
-                            >
-                              175 BPM
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    `
-                  : null
-              }
-            </div>
-
-            <!-- Elite Sterzo Smart -->
-            <div class="sensor-row">
-              <div class="sensor-head">
-                <div class="sensor-identity">
-                  <div class="sensor-title-line">
-                    <h3>Elite Sterzo Smart</h3>
-                    <span class="badge ${sterzoBadge.cls}" data-testid="source-sterzo">
-                      ${sterzoBadge.label}
-                    </span>
-                  </div>
-                  <span class="sensor-meta" data-testid="meta-sterzo">${sterzoSubtitle}</span>
-                </div>
-                <div class="sensor-controls">
-                  ${this.#renderSensorActions('sterzo', snap?.sterzo_status, mockSterzo)}
-                  <label class="switch ${mockSterzo ? 'switch-label-active' : ''}">
-                    <input
-                      type="checkbox"
-                      role="switch"
-                      aria-checked=${String(mockSterzo)}
-                      data-testid="toggle-mock-sterzo"
-                      .checked=${mockSterzo}
-                      @change=${(/** @type {Event} */ e) =>
-                        this.patchControl({ mock_sterzo: this.#boolValue(e) })}
-                    />
-                    <span>Mock</span>
-                  </label>
-                </div>
-              </div>
-              ${
-                sterzoBt.error
-                  ? html`<p class="sensor-error" role="alert">${sterzoBt.error}</p>`
-                  : null
-              }
-              ${
-                sterzoBt.notice
-                  ? html`<p class="sensor-notice" data-testid="notice-sterzo">${sterzoBt.notice}</p>`
-                  : null
-              }
-
-              <div class="sterzo-live">
-                <div data-testid="val-steer">
-                  ${this.#renderSteerSvg(snap?.steer_angle_deg ?? 0, snap?.steer_norm ?? 0)}
-                </div>
-
-                <div class="sterzo-meta-controls">
-                  <div class="control-row">
-                    <div class="control-head">
-                      <label for="steer-mode">Steering Method</label>
-                      <label class="toggle">
-                        <input
-                          id="invert-steer"
-                          type="checkbox"
-                          .checked=${ctrl?.invert_steer ?? false}
-                          @change=${(/** @type {Event} */ e) =>
-                            this.patchControl({ invert_steer: this.#boolValue(e) })}
-                        />
-                        <span>Invert</span>
-                      </label>
-                    </div>
-                    <select
-                      id="steer-mode"
-                      .value=${ctrl?.steer_mode ?? 'native'}
-                      @change=${(/** @type {Event} */ e) =>
-                        this.patchControl({
-                          steer_mode: /** @type {'native' | 'pipe' | 'both'} */ (
-                            /** @type {HTMLSelectElement} */ (e.currentTarget).value
-                          ),
-                        })}
-                    >
-                      <option value="native">Native Steer Bias</option>
-                      <option value="pipe">ViceHook Pipe (pad LX)</option>
-                      <option value="both">Both</option>
-                    </select>
-                  </div>
-
-                  <div class="btn-row-spread">
-                    <button
-                      type="button"
-                      class="compact"
-                      @click=${() => this.client.sendAction('zero_sterzo')}
-                    >
-                      Zero Center
-                    </button>
-                    <p class="sterzo-hint">
-                      ${
-                        (ctrl?.steer_mode ?? 'native') === 'native'
-                          ? html`<code>SET_VEHICLE_STEER_BIAS</code>`
-                          : html`Pipe: ${snap?.pipe_connected ? 'CONNECTED' : 'OFFLINE'}`
-                      }
-                    </p>
-                  </div>
-                </div>
-              </div>
-
-              <div class="fields-2col">
-                <div class="control-row">
-                  <div class="control-head">
-                    <label for="steer-deadband">Deadband</label>
-                    <span class="control-readout">${steerDeadband.toFixed(1)}°</span>
-                  </div>
-                  <input
-                    id="steer-deadband"
-                    type="range"
-                    min="0"
-                    max="15"
-                    step="0.5"
-                    .value=${String(steerDeadband)}
-                    @input=${(/** @type {Event} */ e) => this.#patchSlider('steer_deadband_deg', e)}
-                  />
-                </div>
-
-                <div class="control-row">
-                  <div class="control-head">
-                    <label for="steer-scale">Scale</label>
-                    <span class="control-readout">${steerScale.toFixed(2)}×</span>
-                  </div>
-                  <input
-                    id="steer-scale"
-                    type="range"
-                    min="0.1"
-                    max="3"
-                    step="0.05"
-                    .value=${String(steerScale)}
-                    @input=${(/** @type {Event} */ e) => this.#patchSlider('steer_scale', e)}
-                  />
-                </div>
-              </div>
-
-              ${
-                mockSterzo
-                  ? html`
-                      <div class="mock-drawer" data-testid="drawer-mock-sterzo">
-                        <div class="control-row">
-                          <div class="control-head">
-                            <label for="mock-steer">Mock Steering Angle</label>
-                            <span class="control-readout">${signed(mockSteer)}°</span>
-                          </div>
-                          <input
-                            id="mock-steer"
-                            type="range"
-                            min="-34"
-                            max="34"
-                            step="0.5"
-                            .value=${String(mockSteer)}
-                            @input=${(/** @type {Event} */ e) =>
-                              this.#patchSlider('mock_steer_deg', e)}
-                          />
-                          <div class="preset-row">
-                            <button
-                              type="button"
-                              class="compact"
-                              @click=${() => this.patchControl({ mock_steer_deg: -18 })}
-                            >
-                              Left -18°
-                            </button>
-                            <button
-                              type="button"
-                              class="compact"
-                              @click=${() => this.patchControl({ mock_steer_deg: 0 })}
-                            >
-                              Center 0°
-                            </button>
-                            <button
-                              type="button"
-                              class="compact"
-                              @click=${() => this.patchControl({ mock_steer_deg: 18 })}
-                            >
-                              Right +18°
-                            </button>
-                          </div>
-                        </div>
-                      </div>
-                    `
-                  : null
-              }
-            </div>
-
-            <!-- Road Grade Override (independent of device mock state) -->
-            <div class="grade-bar">
-              <div class="control-head">
-                <label class="toggle">
-                  <input
-                    id="mock-grade-override"
-                    type="checkbox"
-                    .checked=${ctrl?.mock_grade_override ?? false}
-                    @change=${(/** @type {Event} */ e) =>
-                      this.patchControl({ mock_grade_override: this.#boolValue(e) })}
-                  />
-                  <span>Override Road Grade</span>
-                </label>
-                <span class="control-readout ${ctrl?.mock_grade_override ? '' : 'muted'}">
-                  ${
-                    ctrl?.mock_grade_override
-                      ? `${signed(mockGrade)}% (forced)`
-                      : `Live ${signed(snap?.raw_grade_pct ?? 0)}%`
-                  }
-                </span>
-              </div>
-              <input
-                id="mock-grade"
-                type="range"
-                min="-12"
-                max="18"
-                step="0.5"
-                ?disabled=${!(ctrl?.mock_grade_override ?? false)}
-                .value=${String(mockGrade)}
-                @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_grade_pct', e)}
-              />
-            </div>
-          </section>
-
-          <div class="stack">
-            <section class="panel" aria-label="In-game controls">
-              <div class="panel-header">
-                <h2>In-Game Controls</h2>
-                <span class="badge ${snap?.on_bike ? 'ok' : ''}">
-                  ${snap?.on_bike ? 'ON BIKE' : (snap?.game_state ?? 'WAIT')}
-                </span>
-              </div>
-
-              <div class="btn-row">
-                <button
-                  type="button"
-                  class="primary"
-                  data-testid="btn-spawn-bike"
-                  @click=${() => this.client.sendAction('spawn_bike', snap?.bike_index ?? 0)}
-                >
-                  Spawn Bike (F11)
-                </button>
-                <button
-                  type="button"
-                  data-testid="btn-cycle-bike"
-                  @click=${() => this.client.sendAction('cycle_bike')}
-                >
-                  Cycle ([)
-                </button>
-              </div>
-
-              <div class="control-row">
-                <label for="bike-model">Bike Model</label>
-                <select
-                  id="bike-model"
-                  .value=${String(snap?.bike_index ?? 0)}
-                  @change=${(/** @type {Event} */ e) =>
-                    this.client.sendAction('select_bike', this.#numValue(e))}
-                >
-                  <option value="0">tribike</option>
-                  <option value="1">scorcher</option>
-                  <option value="2">erode</option>
-                  <option value="3">cruiser</option>
-                  <option value="4">bmx</option>
-                </select>
-              </div>
-
-              <div class="control-row">
-                <label for="autopilot-mode">Autopilot Mode</label>
-                <select
-                  id="autopilot-mode"
-                  .value=${ctrl?.autopilot_mode ?? 'native_ai'}
-                  @change=${(/** @type {Event} */ e) =>
-                    this.patchControl({
-                      autopilot_mode: /** @type {'road_follower' | 'native_ai'} */ (
-                        /** @type {HTMLSelectElement} */ (e.currentTarget).value
-                      ),
-                    })}
-                >
-                  <option value="native_ai">Native AI (GTA Drive Task)</option>
-                  <option value="road_follower">Road Follower (Steer Bias)</option>
-                </select>
-              </div>
-
-              <div class="toggle-grid-3">
-                <button
-                  type="button"
-                  class=${(snap?.override_enabled ?? true) ? 'primary' : ''}
-                  data-testid="btn-toggle-override"
-                  @click=${() => this.client.sendAction('toggle_override')}
-                >
-                  Override (F12): ${(snap?.override_enabled ?? true) ? 'ON' : 'OFF'}
-                </button>
-                <button
-                  type="button"
-                  class=${snap?.autopilot ? 'primary' : ''}
-                  data-testid="btn-toggle-autopilot"
-                  @click=${() => this.client.sendAction('toggle_autopilot')}
-                >
-                  Autopilot (]): ${snap?.autopilot ? 'ON' : 'OFF'}
-                </button>
-                <button
-                  type="button"
-                  class=${(snap?.show_hud ?? true) ? 'primary' : ''}
-                  data-testid="btn-toggle-hud"
-                  @click=${() => this.client.sendAction('toggle_hud')}
-                >
-                  HUD (\\): ${(snap?.show_hud ?? true) ? 'ON' : 'OFF'}
-                </button>
-              </div>
-            </section>
-
-            <section class="panel" aria-label="GPX recording">
-              <div class="panel-header">
-                <h2>GPX Recording</h2>
-                <span class="badge ${snap?.recording ? 'ok' : ''}">
-                  ${snap?.recording ? 'RECORDING' : 'IDLE'}
-                </span>
-              </div>
-              <div class="btn-row">
-                <button
-                  type="button"
-                  class="primary"
-                  @click=${() => this.client.sendAction('save_gpx')}
-                >
-                  Save GPX Now
-                </button>
-                <button
-                  type="button"
-                  class="danger"
-                  @click=${() => this.client.sendAction('reset_ride')}
-                >
-                  Reset Ride
-                </button>
-              </div>
-              <div class="saved-slot" aria-live="polite">
-                ${
-                  snap?.last_saved_gpx
-                    ? html`<div class="saved-pill">Saved: ${snap.last_saved_gpx}</div>`
-                    : html`<p class="muted">
-                        Also auto-saves on <code>Ctrl+C</code> in the bridge terminal.
-                      </p>`
-                }
-              </div>
-            </section>
-
-            <details class="panel physics-panel" open>
-              <summary>
-                <span>Physics &amp; Trainer</span>
-                <svg class="summary-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="m6 9 6 6 6-6"></path>
-                </svg>
-              </summary>
-              <div class="physics-body">
-                <div class="fields-2col">
-                  <div class="control-row">
-                    <label for="rider-weight">Rider (${isImperial ? 'lb' : 'kg'})</label>
-                    <input
-                      id="rider-weight"
-                      type="number"
-                      min=${isImperial ? '66' : '30'}
-                      max=${isImperial ? '440' : '200'}
-                      step="0.5"
-                      .value=${this.#numberVal('rider_weight_kg', '#rider-weight', riderDisplayWeight)}
-                      @focus=${() => {
-                        this.#editingNumberField = 'rider_weight_kg';
-                      }}
-                      @blur=${() => {
-                        this.#editingNumberField = null;
-                      }}
-                      @change=${(/** @type {Event} */ e) =>
-                        this.#commitNumber(
-                          'rider_weight_kg',
-                          ctrl?.rider_weight_kg ?? 75,
-                          e,
-                          isImperial ? 1 / KG_TO_LB : 1,
-                        )}
-                    />
-                  </div>
-                  <div class="control-row">
-                    <label for="bike-weight">Bike (${isImperial ? 'lb' : 'kg'})</label>
-                    <input
-                      id="bike-weight"
-                      type="number"
-                      min=${isImperial ? '7' : '3'}
-                      max=${isImperial ? '88' : '40'}
-                      step="0.5"
-                      .value=${this.#numberVal('bike_weight_kg', '#bike-weight', bikeDisplayWeight)}
-                      @focus=${() => {
-                        this.#editingNumberField = 'bike_weight_kg';
-                      }}
-                      @blur=${() => {
-                        this.#editingNumberField = null;
-                      }}
-                      @change=${(/** @type {Event} */ e) =>
-                        this.#commitNumber(
-                          'bike_weight_kg',
-                          ctrl?.bike_weight_kg ?? 7.5,
-                          e,
-                          isImperial ? 1 / KG_TO_LB : 1,
-                        )}
-                    />
-                  </div>
-                </div>
-
-                <div class="control-row">
-                  <div class="control-head">
-                    <label for="trainer-diff">Trainer Difficulty (uphill)</label>
-                    <span class="control-readout">
-                      ${trainerDiff.toFixed(0)}%
-                    </span>
-                  </div>
-                  <input
-                    id="trainer-diff"
-                    type="range"
-                    min="0"
-                    max="100"
-                    step="5"
-                    .value=${String(trainerDiff)}
-                    @input=${(/** @type {Event} */ e) =>
-                      this.#patchSlider('trainer_difficulty_pct', e)}
-                  />
-                </div>
-
-                <div class="control-row">
-                  <div class="control-head">
-                    <label for="slope-scale">Slope Scale</label>
-                    <span class="control-readout">${slopeScale.toFixed(2)}×</span>
-                  </div>
-                  <input
-                    id="slope-scale"
-                    type="range"
-                    min="0.1"
-                    max="1.5"
-                    step="0.05"
-                    .value=${String(slopeScale)}
-                    @input=${(/** @type {Event} */ e) => this.#patchSlider('slope_scale', e)}
-                  />
-                </div>
-              </div>
-            </details>
-          </div>
-        </div>
+        <main class="view-stage">
+          ${
+            this.activeTab === 'routes'
+              ? html`
+                  <gtb-routes-view
+                    .client=${this.client}
+                    .snapshot=${snap}
+                    .isImperial=${isImperial}
+                    .connected=${this.connected}
+                  ></gtb-routes-view>
+                `
+              : this.activeTab === 'settings'
+                ? this.#renderSettingsView(snap, isImperial)
+                : this.#renderRideView(snap, isImperial)
+          }
+        </main>
 
         <dialog aria-labelledby="hotkeys-title">
           <h3 id="hotkeys-title">In-Game Hotkeys (VODKA + ViceHook)</h3>
           <table class="hotkey-table">
             <tbody>
-              <tr><td>F11</td><td>Spawn selected bicycle &amp; mount</td></tr>
-              <tr><td>F12</td><td>Toggle GTBikeVI speed override ON/OFF</td></tr>
-              <tr><td>[</td><td>Cycle model (tribike, scorcher, erode, cruiser, bmx)</td></tr>
-              <tr><td>]</td><td>Toggle autopilot (waypoint or road wander)</td></tr>
-              <tr><td>\\</td><td>Toggle in-game HUD overlay</td></tr>
-              <tr><td>F4</td><td>Open / close ViceMenu</td></tr>
-              <tr><td>Insert</td><td>Hot-reload ViceHook plugins</td></tr>
+              <tr><td><kbd>F11</kbd></td><td>Spawn selected bicycle &amp; mount</td></tr>
+              <tr><td><kbd>F12</kbd></td><td>Toggle GTBikeVI speed override ON/OFF</td></tr>
+              <tr><td><kbd>[</kbd></td><td>Cycle model (Tri-Bike, Scorcher (MTB), Erode, Cruiser, BMX)</td></tr>
+              <tr><td><kbd>]</kbd></td><td>Toggle autosteer (waypoint or road wander)</td></tr>
+              <tr><td><kbd>\\</kbd></td><td>Cycle in-game HUD mode (Full / Compact / Minimal / Off)</td></tr>
+              <tr><td><kbd>F4</kbd></td><td>Open / close ViceMenu</td></tr>
+              <tr><td><kbd>Insert</kbd></td><td>Hot-reload ViceHook plugins</td></tr>
             </tbody>
           </table>
           <div class="dialog-actions">
-            <button type="button" class="primary" @click=${this.#closeHelp}>Close</button>
+            <button type="button" class="keycap primary" @click=${this.#closeHelp}>Close</button>
           </div>
         </dialog>
       </div>

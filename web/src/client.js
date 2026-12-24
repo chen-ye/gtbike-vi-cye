@@ -13,6 +13,7 @@
  * @property {number} mock_grade_pct
  * @property {number} rider_weight_kg
  * @property {number} bike_weight_kg
+ * @property {number} ftp_w
  * @property {number} trainer_difficulty_pct
  * @property {number} slope_scale
  * @property {'native' | 'pipe' | 'both'} steer_mode
@@ -69,6 +70,172 @@
  */
 
 /**
+ * @typedef {Object} HistorySample
+ * @property {number} power_w
+ * @property {number} hr_bpm
+ * @property {number} elev_m
+ * @property {number} grade_pct
+ */
+
+/**
+ * @typedef {Object} RouteAnchor
+ * @property {number} x
+ * @property {number} y
+ * @property {number | null} [z]
+ * @property {string | null} [name]
+ */
+
+/**
+ * @typedef {Object} RoutePoint
+ * @property {number} x
+ * @property {number} y
+ * @property {number} z
+ */
+
+/**
+ * @typedef {Object} RouteWaypoint
+ * @property {number} x
+ * @property {number} y
+ * @property {number} z
+ * @property {number} radius_m
+ */
+
+/**
+ * @typedef {Object} RouteSurface
+ * @property {number} paved_m
+ * @property {number} highway_m
+ * @property {number} dirt_m
+ * @property {number} tunnel_m
+ * @property {number} rail_m
+ */
+
+/**
+ * @typedef {Object} SurfaceSpan
+ * @property {number} start_m
+ * @property {number} end_m
+ * @property {number} class
+ */
+
+/**
+ * @typedef {Object} MapRoadsPayload
+ * @property {boolean} has_meta
+ * @property {string[]} classes
+ * @property {Record<string, number[][]>} lines
+ */
+
+/**
+ * @typedef {Object} RouteSummary
+ * @property {string} id
+ * @property {string} name
+ * @property {string} description
+ * @property {boolean} loop_route
+ * @property {boolean} reverse
+ * @property {number} waypoint_count
+ * @property {number} anchor_count
+ * @property {number} total_distance_m
+ * @property {number} elev_gain_m
+ * @property {number[]} profile_samples
+ * @property {Array<[number, number]>} [shape_preview]
+ * @property {RouteSurface | null} [surface]
+ * @property {number} updated_at_unix_s
+ */
+
+/**
+ * @typedef {Object} RouteDefinition
+ * @property {string} id
+ * @property {string} name
+ * @property {string} description
+ * @property {boolean} loop_route
+ * @property {boolean} reverse
+ * @property {RouteAnchor[]} anchors
+ * @property {RouteWaypoint[]} waypoints
+ * @property {RoutePoint[]} geometry
+ * @property {number} total_distance_m
+ * @property {number} elev_gain_m
+ * @property {number[]} profile_samples
+ * @property {RouteSurface | null} [surface]
+ * @property {SurfaceSpan[]} [surface_spans]
+ * @property {number} created_at_unix_s
+ * @property {number} updated_at_unix_s
+ */
+
+/**
+ * @typedef {Object} SnappedRoute
+ * @property {RouteAnchor[]} anchors
+ * @property {RouteWaypoint[]} waypoints
+ * @property {RoutePoint[]} geometry
+ * @property {number} total_distance_m
+ * @property {number} elev_gain_m
+ * @property {number[]} profile_samples
+ * @property {RouteSurface | null} [surface]
+ * @property {SurfaceSpan[]} [surface_spans]
+ * @property {boolean} [snapped_to_graph]
+ */
+
+/**
+ * @typedef {Object} ActiveRouteSummary
+ * @property {string} id
+ * @property {string} name
+ * @property {number} current_wp
+ * @property {number} total_wps
+ * @property {number} distance_done_m
+ * @property {number} distance_remaining_m
+ * @property {number} total_distance_m
+ * @property {number} distance_to_next_m
+ * @property {boolean} loop_route
+ * @property {boolean} reverse
+ * @property {boolean} finished
+ * @property {number[]} profile_samples
+ */
+
+/**
+ * @typedef {Object} MapConfig
+ * @property {boolean} graph_loaded
+ * @property {number} graph_nodes
+ * @property {boolean} has_basemap
+ * @property {boolean} [has_road_meta]
+ * @property {Record<string, string>} [tile_versions]
+ * @property {Array<{ name?: string; x?: number; y?: number }>} [regions]
+ */
+
+/**
+ * @typedef {Object} BasemapFeature
+ * @property {string} name
+ * @property {string} [level]
+ * @property {Array<Array<[number, number]>>} rings
+ */
+
+/**
+ * @typedef {Object} BasemapPlace
+ * @property {string} name
+ * @property {string} kind
+ * @property {number} x
+ * @property {number} y
+ */
+
+/**
+ * @typedef {Object} BasemapData
+ * @property {{ min_x: number; max_x: number; min_y: number; max_y: number }} bounds
+ * @property {BasemapFeature[]} water
+ * @property {BasemapFeature[]} land_regions
+ * @property {BasemapPlace[]} places
+ */
+
+/**
+ * @typedef {Object} RecordingInfo
+ * @property {string} filename
+ * @property {number} size_bytes
+ * @property {number} modified_unix_s
+ */
+
+/**
+ * @typedef {Object} RouteListResponse
+ * @property {RouteSummary[]} routes
+ * @property {string | null} active_id
+ * @property {boolean} graph_loaded
+ */
+
+/**
  * @typedef {Object} UiSnapshot
  * @property {string} game_state
  * @property {boolean} on_bike
@@ -76,6 +243,7 @@
  * @property {boolean} override_enabled
  * @property {boolean} autopilot
  * @property {boolean} show_hud
+ * @property {'full' | 'compact' | 'minimal' | 'off'} hud_mode
  * @property {string} bike_model
  * @property {number} bike_index
  * @property {boolean} pipe_connected
@@ -96,17 +264,25 @@
  * @property {number} actual_speed_kmh
  * @property {number} raw_grade_pct
  * @property {number} trainer_grade_pct
+ * @property {string} [surface_name]
  * @property {number} steer_angle_deg
  * @property {number} steer_norm
  * @property {number} distance_m
  * @property {number} elapsed_s
  * @property {number} trackpoints
  * @property {string | null} last_saved_gpx
+ * @property {number} [pos_x]
+ * @property {number} [pos_y]
+ * @property {number} [heading_rad]
+ * @property {ActiveRouteSummary | null} [active_route]
+ * @property {HistorySample[]} [history]
+ * @property {string | null} [config_path]
+ * @property {boolean} [session_resumed]
  * @property {ControlState} control
  */
 
 /**
- * @typedef {'save_gpx' | 'reset_ride' | 'zero_sterzo' | 'spawn_bike' | 'cycle_bike' | 'select_bike' | 'toggle_override' | 'toggle_autopilot' | 'toggle_hud'} BridgeAction
+ * @typedef {'save_gpx' | 'reset_ride' | 'zero_sterzo' | 'spawn_bike' | 'cycle_bike' | 'select_bike' | 'toggle_override' | 'toggle_autopilot' | 'toggle_hud' | 'set_hud_mode'} BridgeAction
  */
 
 export class BridgeClient extends EventTarget {
@@ -118,6 +294,8 @@ export class BridgeClient extends EventTarget {
   #timer = null;
   /** @type {number | null} */
   clientId = null;
+  /** @type {Promise<MapRoadsPayload> | null} */
+  #mapRoadsPromise = null;
 
   connect() {
     this.#closed = false;
@@ -249,6 +427,177 @@ export class BridgeClient extends EventTarget {
     if (this.#ws?.readyState === WebSocket.OPEN) {
       this.#ws.send(JSON.stringify({ type: 'release_webbt', sensor }));
     }
+  }
+
+  /**
+   * @template T
+   * @param {string} url
+   * @param {RequestInit} [init]
+   * @returns {Promise<T>}
+   */
+  async #requestJson(url, init) {
+    const res = await fetch(url, init);
+    const text = await res.text();
+    /** @type {any} */
+    let data = null;
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = null;
+      }
+    }
+    if (!res.ok) {
+      const msg =
+        (data && typeof data.error === 'string' && data.error) || `Request failed (${res.status})`;
+      throw new Error(msg);
+    }
+    return /** @type {T} */ (data);
+  }
+
+  /** @returns {Promise<MapConfig>} */
+  getMapConfig() {
+    return this.#requestJson('/api/map/config');
+  }
+
+  /** @returns {Promise<BasemapData>} */
+  getBasemap() {
+    return this.#requestJson('/api/map/basemap');
+  }
+
+  /** @returns {Promise<MapRoadsPayload>} */
+  getMapRoads() {
+    if (!this.#mapRoadsPromise) {
+      this.#mapRoadsPromise = this.#requestJson('/api/map/roads').catch((err) => {
+        this.#mapRoadsPromise = null;
+        throw err;
+      });
+    }
+    return this.#mapRoadsPromise;
+  }
+
+  /** @returns {Promise<RouteListResponse>} */
+  listRoutes() {
+    return this.#requestJson('/api/routes');
+  }
+
+  /**
+   * @param {string} id
+   * @returns {Promise<RouteDefinition>}
+   */
+  getRoute(id) {
+    return this.#requestJson(`/api/routes/${encodeURIComponent(id)}`);
+  }
+
+  /**
+   * @param {RouteAnchor[]} anchors
+   * @param {boolean} loopRoute
+   * @returns {Promise<SnappedRoute>}
+   */
+  snapRoute(anchors, loopRoute) {
+    return this.#requestJson('/api/routes/snap', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ anchors, loop_route: loopRoute }),
+    });
+  }
+
+  /**
+   * @param {{
+   *   id?: string | null;
+   *   name: string;
+   *   description?: string;
+   *   loop_route: boolean;
+   *   reverse: boolean;
+   *   anchors: RouteAnchor[];
+   *   waypoints?: RouteWaypoint[];
+   *   geometry?: RoutePoint[];
+   *   surface?: RouteSurface | null;
+   *   surface_spans?: SurfaceSpan[];
+   * }} payload
+   * @returns {Promise<RouteDefinition>}
+   */
+  saveRoute(payload) {
+    return this.#requestJson('/api/routes', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /**
+   * @param {string} id
+   * @returns {Promise<{ ok: boolean }>}
+   */
+  deleteRoute(id) {
+    return this.#requestJson(`/api/routes/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  /**
+   * @param {string} name
+   * @param {string} gpx
+   * @param {boolean} loopRoute
+   * @returns {Promise<RouteDefinition>}
+   */
+  importGpx(name, gpx, loopRoute) {
+    return this.#requestJson('/api/routes/import-gpx', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name, gpx, loop_route: loopRoute }),
+    });
+  }
+
+  /** @returns {Promise<{ points: RoutePoint[] }>} */
+  getRideTrail() {
+    return this.#requestJson('/api/ride/trail');
+  }
+
+  /** @returns {Promise<{ recordings: RecordingInfo[] }>} */
+  listRecordings() {
+    return this.#requestJson('/api/recordings');
+  }
+
+  /**
+   * @param {{ filename?: string; name?: string; loop_route?: boolean }} payload
+   * @returns {Promise<RouteDefinition>}
+   */
+  routeFromRecording(payload) {
+    return this.#requestJson('/api/routes/from-recording', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(payload),
+    });
+  }
+
+  /**
+   * @param {string} id
+   * @param {{ loop_route?: boolean; reverse?: boolean }} [opts]
+   * @returns {Promise<ActiveRouteSummary>}
+   */
+  activateRoute(id, opts = {}) {
+    return this.#requestJson('/api/routes/activate', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        id,
+        ...(opts.loop_route !== undefined ? { loop_route: opts.loop_route } : {}),
+        ...(opts.reverse !== undefined ? { reverse: opts.reverse } : {}),
+      }),
+    });
+  }
+
+  /** @returns {Promise<{ ok: boolean }>} */
+  stopRoute() {
+    return this.#requestJson('/api/routes/stop', {
+      method: 'POST',
+    });
+  }
+
+  /** @param {string} id */
+  exportGpxUrl(id) {
+    return `/api/routes/${encodeURIComponent(id)}/gpx`;
   }
 
   #openSocket() {

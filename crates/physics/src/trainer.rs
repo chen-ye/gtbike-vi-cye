@@ -40,7 +40,7 @@ impl Default for TrainerConfig {
             slope_scale: 0.5,
             trainer_difficulty: 1.0,
             max_speed_mps: 25.0,
-            auto_brake_timeout_s: 10.0,
+            auto_brake_timeout_s: 3.0,
         }
     }
 }
@@ -184,7 +184,7 @@ impl VirtualTrainer {
         }
     }
 
-    /// Advance the virtual bike state by `dt_s` seconds and return the new speed (m/s).
+    /// Advance the virtual bike state by `dt_s` seconds using `self.cfg.crr` and return the new speed (m/s).
     pub fn step(
         &mut self,
         dt_s: f32,
@@ -194,10 +194,45 @@ impl VirtualTrainer {
         wind_mps: f32,
         brake: f32,
     ) -> f32 {
+        self.step_with_crr(
+            dt_s,
+            power_w,
+            cadence_rpm,
+            raw_grade_pct,
+            wind_mps,
+            self.cfg.crr,
+            brake,
+        )
+    }
+
+    /// Advance the virtual bike state by `dt_s` seconds with an explicit surface `Crr`.
+    ///
+    /// Positive `wind_mps` is a headwind opposing forward travel; negative is a tailwind.
+    /// `surface_crr` is clamped to `0.001..=0.050` (falling back to `self.cfg.crr` if non-finite).
+    #[allow(clippy::too_many_arguments)]
+    pub fn step_with_crr(
+        &mut self,
+        dt_s: f32,
+        power_w: f32,
+        cadence_rpm: f32,
+        raw_grade_pct: f32,
+        wind_mps: f32,
+        surface_crr: f32,
+        brake: f32,
+    ) -> f32 {
         let dt = (dt_s as f64).clamp(0.0, 0.5);
         let power = (power_w.max(0.0)) as f64;
         let cadence = (cadence_rpm.max(0.0)) as f64;
-        let wind = wind_mps as f64;
+        let wind = if wind_mps.is_finite() {
+            wind_mps as f64
+        } else {
+            0.0
+        };
+        let base_crr = if surface_crr.is_finite() {
+            surface_crr.clamp(0.001, 0.050) as f64
+        } else {
+            (self.cfg.crr as f64).clamp(0.001, 0.050)
+        };
         let slope = self.cfg.scaled_slope(raw_grade_pct);
         let brake = brake.clamp(0.0, 1.0) as f64;
 
@@ -209,11 +244,11 @@ impl VirtualTrainer {
 
         let auto_brake = self.zero_effort_elapsed_s >= self.cfg.auto_brake_timeout_s as f64;
         let crr = if brake > 0.0 {
-            self.cfg.crr as f64 + BRAKING_CRR_SCALE * 10.0 * brake
+            base_crr + BRAKING_CRR_SCALE * 10.0 * brake
         } else if auto_brake {
             AUTO_BRAKE_CRR
         } else {
-            self.cfg.crr as f64
+            base_crr
         };
 
         let target = self.solve_equilibrium_speed(power, slope, crr, wind);

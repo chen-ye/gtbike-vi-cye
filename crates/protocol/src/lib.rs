@@ -1,7 +1,10 @@
-//! Shared little-endian UDP wire protocol between `gtbikevi-bridge` and `GTBikeVI.asi`.
+//! Shared versioned `postcard` UDP wire protocol between `gtbikevi-bridge` and `GTBikeVI.asi`.
+
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub const MAGIC: u32 = 0x4754_4236; // "GTB6"
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 4;
+const HEADER_SIZE: usize = 6;
 
 pub const PLUGIN_UDP_ADDR: &str = "127.0.0.1:47610";
 pub const BRIDGE_UDP_ADDR: &str = "127.0.0.1:47611";
@@ -28,6 +31,131 @@ pub mod plugin_action {
     pub const TOGGLE_AUTOPILOT: u8 = 4;
     pub const TOGGLE_HUD: u8 = 5;
     pub const SELECT_BIKE: u8 = 6;
+    pub const SET_HUD_MODE: u8 = 7;
+}
+
+pub mod hud_mode {
+    pub const FULL: u8 = 0;
+    pub const COMPACT: u8 = 1;
+    pub const MINIMAL: u8 = 2;
+    pub const OFF: u8 = 3;
+
+    pub fn next(mode: u8) -> u8 {
+        match mode {
+            FULL => COMPACT,
+            COMPACT => MINIMAL,
+            MINIMAL => OFF,
+            _ => FULL,
+        }
+    }
+
+    pub fn as_str(mode: u8) -> &'static str {
+        match mode {
+            COMPACT => "compact",
+            MINIMAL => "minimal",
+            OFF => "off",
+            _ => "full",
+        }
+    }
+}
+
+pub mod surface {
+    pub const SMOOTH_PAVED: u8 = 0;
+    pub const TARMAC: u8 = 1;
+    pub const ROUGH_PAVED: u8 = 2;
+    pub const HARDPACK: u8 = 3;
+    pub const GRASS: u8 = 4;
+    pub const GRAVEL: u8 = 5;
+    pub const MUD: u8 = 6;
+    pub const SAND: u8 = 7;
+
+    pub fn crr(tier: u8) -> f32 {
+        match tier {
+            SMOOTH_PAVED => 0.0030,
+            TARMAC => 0.0040,
+            ROUGH_PAVED => 0.0060,
+            HARDPACK => 0.0090,
+            GRASS => 0.0100,
+            GRAVEL => 0.0120,
+            MUD => 0.0160,
+            SAND => 0.0200,
+            _ => 0.0040,
+        }
+    }
+
+    pub fn as_str(tier: u8) -> &'static str {
+        match tier {
+            SMOOTH_PAVED => "concrete",
+            TARMAC => "tarmac",
+            ROUGH_PAVED => "rough_paved",
+            HARDPACK => "hardpack",
+            GRASS => "grass",
+            GRAVEL => "gravel",
+            MUD => "mud",
+            SAND => "sand",
+            _ => "tarmac",
+        }
+    }
+
+    /// Classify a GTA VI / RAGE material name (e.g. `ROAD_TARMAC_NEW`) into a surface tier.
+    pub fn classify_material_name(name: &str) -> u8 {
+        let up = name.trim().to_ascii_uppercase();
+        if up.is_empty() || up == "DEFAULT" {
+            return TARMAC;
+        }
+        // Specific road/terrain prefixes first so compound names (e.g. ROAD_SAND_TRACK) map cleanly.
+        if up.starts_with("ROAD_CONCRETE") {
+            return SMOOTH_PAVED;
+        }
+        if up == "ROAD_SAND_TRACK" || up.contains("SAND_TRACK") || up.contains("SAND_COMPACT") {
+            return HARDPACK;
+        }
+        if up.starts_with("ROAD_TARMAC") {
+            return if up.contains("POTHOLE")
+                || up.contains("CRACK")
+                || up.contains("ROUGH")
+                || up.contains("DAMAGED")
+                || up.contains("GRAVEL")
+            {
+                ROUGH_PAVED
+            } else {
+                TARMAC
+            };
+        }
+        if up.starts_with("TERRAIN_GRAVEL") || up.contains("GRAVEL") {
+            return GRAVEL;
+        }
+        if up.starts_with("TERRAIN_MUD")
+            || up.contains("MUD")
+            || up.contains("MARSH")
+            || up.contains("SWAMP")
+        {
+            return MUD;
+        }
+        if up.starts_with("TERRAIN_SAND") || (up.contains("SAND") && !up.contains("SANDSTONE")) {
+            return SAND;
+        }
+        if up.starts_with("TERRAIN_GRASS") || up.contains("GRASS") {
+            return GRASS;
+        }
+        if up.contains("COBBLE")
+            || up.contains("BRICK")
+            || up.contains("WOOD")
+            || up.contains("SANDSTONE")
+        {
+            return ROUGH_PAVED;
+        }
+        if up.contains("HARDPACK") || up.contains("DIRT") || up.contains("SOIL") {
+            return HARDPACK;
+        }
+        if up.contains("CONCRETE") || up.contains("PAVEMENT") {
+            return SMOOTH_PAVED;
+        }
+        if up.contains("TARMAC") || up.contains("ASPHALT") {
+            return TARMAC;
+        }
+        TARMAC
+    }
 }
 
 pub mod tel_flags {
@@ -38,8 +166,14 @@ pub mod tel_flags {
     pub const AUTOPILOT_ON: u16 = 1 << 4;
     pub const HUD_ON: u16 = 1 << 5;
     pub const AI_SLOWING: u16 = 1 << 6;
+    pub const SURFACE_TIER_BIT0: u16 = 1 << 7;
     pub const BIKE_IDX_SHIFT: u16 = 8;
     pub const BIKE_IDX_MASK: u16 = 0x0F00;
+    pub const HUD_MODE_SHIFT: u16 = 12;
+    pub const HUD_MODE_MASK: u16 = 0x3000;
+    pub const SURFACE_TIER_HI_SHIFT: u16 = 14;
+    pub const SURFACE_TIER_HI_MASK: u16 = 0xC000;
+    pub const SURFACE_TIER_MASK: u16 = SURFACE_TIER_BIT0 | SURFACE_TIER_HI_MASK;
 
     pub fn encode_bike_idx(idx: usize) -> u16 {
         ((idx.min(super::BIKE_MODELS.len().saturating_sub(1)) as u16) << BIKE_IDX_SHIFT)
@@ -50,10 +184,33 @@ pub mod tel_flags {
         let raw = ((flags & BIKE_IDX_MASK) >> BIKE_IDX_SHIFT) as usize;
         raw.min(super::BIKE_MODELS.len().saturating_sub(1))
     }
+
+    pub fn encode_hud_mode(mode: u8) -> u16 {
+        ((mode.min(super::hud_mode::OFF) as u16) << HUD_MODE_SHIFT) & HUD_MODE_MASK
+    }
+
+    pub fn decode_hud_mode(flags: u16) -> u8 {
+        ((flags & HUD_MODE_MASK) >> HUD_MODE_SHIFT) as u8
+    }
+
+    /// Encode a 3-bit surface tier (`0..=7`) into bit `7` (LSB) and bits `14..=15` (MSBs).
+    pub fn encode_surface_tier(tier: u8) -> u16 {
+        let t = tier.min(super::surface::SAND) as u16;
+        let lo = (t & 0x01) << 7;
+        let hi = ((t >> 1) & 0x03) << SURFACE_TIER_HI_SHIFT;
+        lo | hi
+    }
+
+    /// Decode the 3-bit surface tier (`0..=7`) from bit `7` (LSB) and bits `14..=15` (MSBs).
+    pub fn decode_surface_tier(flags: u16) -> u8 {
+        let lo = (flags >> 7) & 0x01;
+        let hi = (flags & SURFACE_TIER_HI_MASK) >> (SURFACE_TIER_HI_SHIFT - 1);
+        (lo | hi) as u8
+    }
 }
 
-/// Fixed 56-byte little-endian packet sent from `gtbikevi-bridge` -> `GTBikeVI.asi`.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// Command payload sent from `gtbikevi-bridge` -> `GTBikeVI.asi` inside [`BridgeToPlugin::Command`].
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct CommandPacket {
     pub seq: u32,
     pub flags: u16,
@@ -69,67 +226,39 @@ pub struct CommandPacket {
     pub action_seq: u32,
     pub action_code: u8,
     pub action_arg: u8,
+    pub rider_weight_kg: f32,
+    pub ftp_w: f32,
 }
 
-impl CommandPacket {
-    pub const SIZE: usize = 56;
-
-    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
-        let mut buf = [0u8; Self::SIZE];
-        buf[0..4].copy_from_slice(&MAGIC.to_le_bytes());
-        buf[4..6].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
-        buf[6..8].copy_from_slice(&self.flags.to_le_bytes());
-        buf[8..12].copy_from_slice(&self.seq.to_le_bytes());
-        buf[12..16].copy_from_slice(&self.target_speed_mps.to_le_bytes());
-        buf[16..20].copy_from_slice(&self.power_w.to_le_bytes());
-        buf[20..24].copy_from_slice(&self.cadence_rpm.to_le_bytes());
-        buf[24..28].copy_from_slice(&self.heart_rate_bpm.to_le_bytes());
-        buf[28..32].copy_from_slice(&self.steer_norm.to_le_bytes());
-        buf[32..36].copy_from_slice(&self.steer_angle_deg.to_le_bytes());
-        buf[36..40].copy_from_slice(&self.brake.to_le_bytes());
-        buf[40..44].copy_from_slice(&self.distance_m.to_le_bytes());
-        buf[44..48].copy_from_slice(&self.elapsed_s.to_le_bytes());
-        buf[48..52].copy_from_slice(&self.action_seq.to_le_bytes());
-        buf[52] = self.action_code;
-        buf[53] = self.action_arg;
-        buf
-    }
-
-    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
-        if buf.len() < Self::SIZE {
-            return None;
-        }
-        let magic = u32::from_le_bytes(buf[0..4].try_into().ok()?);
-        let version = u16::from_le_bytes(buf[4..6].try_into().ok()?);
-        if magic != MAGIC || version != PROTOCOL_VERSION {
-            return None;
-        }
-        Some(Self {
-            flags: u16::from_le_bytes(buf[6..8].try_into().ok()?),
-            seq: u32::from_le_bytes(buf[8..12].try_into().ok()?),
-            target_speed_mps: f32::from_le_bytes(buf[12..16].try_into().ok()?),
-            power_w: f32::from_le_bytes(buf[16..20].try_into().ok()?),
-            cadence_rpm: f32::from_le_bytes(buf[20..24].try_into().ok()?),
-            heart_rate_bpm: f32::from_le_bytes(buf[24..28].try_into().ok()?),
-            steer_norm: f32::from_le_bytes(buf[28..32].try_into().ok()?),
-            steer_angle_deg: f32::from_le_bytes(buf[32..36].try_into().ok()?),
-            brake: f32::from_le_bytes(buf[36..40].try_into().ok()?),
-            distance_m: f32::from_le_bytes(buf[40..44].try_into().ok()?),
-            elapsed_s: u32::from_le_bytes(buf[44..48].try_into().ok()?),
-            action_seq: u32::from_le_bytes(buf[48..52].try_into().ok()?),
-            action_code: buf[52],
-            action_arg: buf[53],
-        })
-    }
+/// Active route target and progress sent from `gtbikevi-bridge` -> `GTBikeVI.asi`
+/// inside [`BridgeToPlugin::Route`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct RouteTarget {
+    pub active: bool,
+    pub is_final: bool,
+    pub loop_route: bool,
+    pub wp_index: u16,             // 0-based current waypoint index
+    pub wp_total: u16,             // total waypoints in route
+    pub target_x: f32,
+    pub target_y: f32,
+    pub target_z: f32,
+    pub distance_done_m: f32,      // course distance completed so far
+    pub distance_remaining_m: f32, // course distance left
+    pub distance_to_next_m: f32,   // distance to current target waypoint
+    pub total_distance_m: f32,
+    /// Optional compact 24-point normalized elevation profile [0..=255] along the course
+    /// for rendering the background progress sparkline inside the Distance cell.
+    pub profile_samples: Vec<u8>,
 }
 
-/// Fixed 40-byte little-endian packet sent from `GTBikeVI.asi` -> `gtbikevi-bridge`.
-#[derive(Debug, Clone, Copy, PartialEq, Default)]
+/// Telemetry payload sent from `GTBikeVI.asi` -> `gtbikevi-bridge` inside [`PluginToBridge::Telemetry`].
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 pub struct TelemetryPacket {
     pub seq: u32,
     pub flags: u16,
     pub grade_pct: f32,
     pub actual_speed_mps: f32,
+    /// Signed headwind in m/s (`+` = headwind opposing forward travel, `-` = tailwind assisting forward travel).
     pub wind_speed_mps: f32,
     pub pos_x: f32,
     pub pos_y: f32,
@@ -137,46 +266,62 @@ pub struct TelemetryPacket {
     pub heading_rad: f32,
 }
 
-impl TelemetryPacket {
-    pub const SIZE: usize = 40;
+/// Envelope sent from `gtbikevi-bridge` -> `GTBikeVI.asi`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum BridgeToPlugin {
+    Command(CommandPacket),
+    Route(RouteTarget),
+}
 
-    pub fn to_bytes(&self) -> [u8; Self::SIZE] {
-        let mut buf = [0u8; Self::SIZE];
-        buf[0..4].copy_from_slice(&MAGIC.to_le_bytes());
-        buf[4..6].copy_from_slice(&PROTOCOL_VERSION.to_le_bytes());
-        buf[6..8].copy_from_slice(&self.flags.to_le_bytes());
-        buf[8..12].copy_from_slice(&self.seq.to_le_bytes());
-        buf[12..16].copy_from_slice(&self.grade_pct.to_le_bytes());
-        buf[16..20].copy_from_slice(&self.actual_speed_mps.to_le_bytes());
-        buf[20..24].copy_from_slice(&self.wind_speed_mps.to_le_bytes());
-        buf[24..28].copy_from_slice(&self.pos_x.to_le_bytes());
-        buf[28..32].copy_from_slice(&self.pos_y.to_le_bytes());
-        buf[32..36].copy_from_slice(&self.pos_z.to_le_bytes());
-        buf[36..40].copy_from_slice(&self.heading_rad.to_le_bytes());
-        buf
+impl BridgeToPlugin {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        encode_frame(self)
     }
 
     pub fn from_bytes(buf: &[u8]) -> Option<Self> {
-        if buf.len() < Self::SIZE {
-            return None;
-        }
-        let magic = u32::from_le_bytes(buf[0..4].try_into().ok()?);
-        let version = u16::from_le_bytes(buf[4..6].try_into().ok()?);
-        if magic != MAGIC || version != PROTOCOL_VERSION {
-            return None;
-        }
-        Some(Self {
-            flags: u16::from_le_bytes(buf[6..8].try_into().ok()?),
-            seq: u32::from_le_bytes(buf[8..12].try_into().ok()?),
-            grade_pct: f32::from_le_bytes(buf[12..16].try_into().ok()?),
-            actual_speed_mps: f32::from_le_bytes(buf[16..20].try_into().ok()?),
-            wind_speed_mps: f32::from_le_bytes(buf[20..24].try_into().ok()?),
-            pos_x: f32::from_le_bytes(buf[24..28].try_into().ok()?),
-            pos_y: f32::from_le_bytes(buf[28..32].try_into().ok()?),
-            pos_z: f32::from_le_bytes(buf[32..36].try_into().ok()?),
-            heading_rad: f32::from_le_bytes(buf[36..40].try_into().ok()?),
-        })
+        decode_frame(buf)
     }
+}
+
+/// Envelope sent from `GTBikeVI.asi` -> `gtbikevi-bridge`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum PluginToBridge {
+    Telemetry(TelemetryPacket),
+}
+
+impl PluginToBridge {
+    pub fn to_bytes(&self) -> Vec<u8> {
+        encode_frame(self)
+    }
+
+    pub fn from_bytes(buf: &[u8]) -> Option<Self> {
+        decode_frame(buf)
+    }
+}
+
+fn encode_frame<T: Serialize>(msg: &T) -> Vec<u8> {
+    let payload = postcard::to_allocvec(msg).expect("postcard serialization failed");
+    let mut buf = Vec::with_capacity(HEADER_SIZE + payload.len());
+    buf.extend_from_slice(&MAGIC.to_le_bytes());
+    buf.extend_from_slice(&PROTOCOL_VERSION.to_le_bytes());
+    buf.extend_from_slice(&payload);
+    buf
+}
+
+fn decode_frame<T: DeserializeOwned>(buf: &[u8]) -> Option<T> {
+    if buf.len() < HEADER_SIZE {
+        return None;
+    }
+    let magic = u32::from_le_bytes(buf[0..4].try_into().ok()?);
+    let version = u16::from_le_bytes(buf[4..6].try_into().ok()?);
+    if magic != MAGIC || version != PROTOCOL_VERSION {
+        return None;
+    }
+    let (msg, rest) = postcard::take_from_bytes(&buf[HEADER_SIZE..]).ok()?;
+    if !rest.is_empty() {
+        return None;
+    }
+    Some(msg)
 }
 
 #[cfg(test)]
@@ -184,7 +329,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn command_packet_roundtrip() {
+    fn command_envelope_roundtrip() {
         let pkt = CommandPacket {
             seq: 42,
             flags: cmd_flags::ACTIVE
@@ -205,20 +350,58 @@ mod tests {
             action_seq: 9,
             action_code: plugin_action::SPAWN_BIKE,
             action_arg: 3,
+            rider_weight_kg: 76.5,
+            ftp_w: 265.0,
         };
-        let bytes = pkt.to_bytes();
-        assert_eq!(bytes.len(), 56);
-        assert_eq!(CommandPacket::SIZE, 56);
-        assert_eq!(CommandPacket::from_bytes(&bytes), Some(pkt));
+        let env = BridgeToPlugin::Command(pkt);
+        let bytes = env.to_bytes();
+        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(&bytes[0..4], &MAGIC.to_le_bytes());
+        assert_eq!(&bytes[4..6], &PROTOCOL_VERSION.to_le_bytes());
+        assert!(bytes.len() < 128, "command envelope too large: {}", bytes.len());
+        assert_eq!(BridgeToPlugin::from_bytes(&bytes), Some(env));
+        assert!(PluginToBridge::from_bytes(&bytes).is_none());
     }
 
     #[test]
-    fn telemetry_packet_roundtrip() {
+    fn route_envelope_roundtrip() {
+        let route = RouteTarget {
+            active: true,
+            is_final: false,
+            loop_route: true,
+            wp_index: 2,
+            wp_total: 8,
+            target_x: -120.5,
+            target_y: 842.25,
+            target_z: 34.75,
+            distance_done_m: 1450.0,
+            distance_remaining_m: 6550.0,
+            distance_to_next_m: 412.5,
+            total_distance_m: 8000.0,
+            profile_samples: (0u8..24).map(|i| i.saturating_mul(11)).collect(),
+        };
+        let env = BridgeToPlugin::Route(route);
+        let bytes = env.to_bytes();
+        assert_eq!(&bytes[0..4], &MAGIC.to_le_bytes());
+        assert_eq!(&bytes[4..6], &PROTOCOL_VERSION.to_le_bytes());
+        assert!(bytes.len() < 256, "route envelope too large: {}", bytes.len());
+        assert_eq!(BridgeToPlugin::from_bytes(&bytes), Some(env));
+        assert!(PluginToBridge::from_bytes(&bytes).is_none());
+
+        let empty_env = BridgeToPlugin::Route(RouteTarget::default());
+        let empty_bytes = empty_env.to_bytes();
+        assert!(empty_bytes.len() < 64, "default route envelope too large: {}", empty_bytes.len());
+        assert_eq!(BridgeToPlugin::from_bytes(&empty_bytes), Some(empty_env));
+    }
+
+    #[test]
+    fn telemetry_envelope_roundtrip() {
         let flags = tel_flags::ON_BIKE
             | tel_flags::OVERRIDE_ON
             | tel_flags::AUTOPILOT_ON
             | tel_flags::HUD_ON
-            | tel_flags::encode_bike_idx(2);
+            | tel_flags::encode_bike_idx(2)
+            | tel_flags::encode_hud_mode(hud_mode::COMPACT);
         let pkt = TelemetryPacket {
             seq: 7,
             flags,
@@ -230,13 +413,20 @@ mod tests {
             pos_z: 18.75,
             heading_rad: 1.57,
         };
-        let bytes = pkt.to_bytes();
-        assert_eq!(bytes.len(), 40);
-        let decoded = CommandPacket::from_bytes(&bytes);
-        assert!(decoded.is_none());
-        let decoded_tel = TelemetryPacket::from_bytes(&bytes).expect("telemetry decode");
-        assert_eq!(decoded_tel, pkt);
+        let env = PluginToBridge::Telemetry(pkt);
+        let bytes = env.to_bytes();
+        assert_eq!(&bytes[0..4], &MAGIC.to_le_bytes());
+        assert_eq!(&bytes[4..6], &PROTOCOL_VERSION.to_le_bytes());
+        assert!(bytes.len() < 128, "telemetry envelope too large: {}", bytes.len());
+        assert!(BridgeToPlugin::from_bytes(&bytes).is_none());
+        let decoded = PluginToBridge::from_bytes(&bytes).expect("telemetry decode");
+        assert_eq!(decoded, env);
+        let PluginToBridge::Telemetry(decoded_tel) = decoded;
         assert_eq!(tel_flags::decode_bike_idx(decoded_tel.flags), 2);
+        assert_eq!(
+            tel_flags::decode_hud_mode(decoded_tel.flags),
+            hud_mode::COMPACT
+        );
         assert!((decoded_tel.flags & tel_flags::OVERRIDE_ON) != 0);
         assert!((decoded_tel.flags & tel_flags::AUTOPILOT_ON) != 0);
         assert!((decoded_tel.flags & tel_flags::HUD_ON) != 0);
@@ -259,15 +449,193 @@ mod tests {
     }
 
     #[test]
-    fn rejects_bad_magic_version_and_truncated() {
-        let mut bytes = CommandPacket::default().to_bytes();
-        assert!(CommandPacket::from_bytes(&bytes[..20]).is_none());
+    fn hud_mode_encoding_clamps_and_helpers() {
+        assert_eq!(tel_flags::HUD_MODE_SHIFT, 12);
+        assert_eq!(tel_flags::HUD_MODE_MASK, 0x3000);
+        assert_eq!(tel_flags::HUD_MODE_MASK & tel_flags::BIKE_IDX_MASK, 0);
+        assert_eq!(tel_flags::HUD_MODE_MASK & tel_flags::HUD_ON, 0);
 
-        bytes[0] = 0xFF;
-        assert!(CommandPacket::from_bytes(&bytes).is_none());
+        let expected = [
+            (hud_mode::FULL, 0, "full", hud_mode::COMPACT),
+            (hud_mode::COMPACT, 1, "compact", hud_mode::MINIMAL),
+            (hud_mode::MINIMAL, 2, "minimal", hud_mode::OFF),
+            (hud_mode::OFF, 3, "off", hud_mode::FULL),
+        ];
 
-        let mut bytes = TelemetryPacket::default().to_bytes();
-        bytes[4] = 99;
-        assert!(TelemetryPacket::from_bytes(&bytes).is_none());
+        for (mode, val, label, next_mode) in expected {
+            assert_eq!(mode, val);
+            assert_eq!(hud_mode::as_str(mode), label);
+            assert_eq!(hud_mode::next(mode), next_mode);
+            let encoded = tel_flags::encode_hud_mode(mode);
+            assert_eq!(encoded & !tel_flags::HUD_MODE_MASK, 0);
+            assert_eq!(tel_flags::decode_hud_mode(encoded), mode);
+            // Decoding preserves unrelated flags and ignores bits outside HUD_MODE_MASK.
+            let mixed = tel_flags::HUD_ON | tel_flags::encode_bike_idx(4) | encoded | 0xC000;
+            assert_eq!(tel_flags::decode_hud_mode(mixed), mode);
+            assert_eq!(tel_flags::decode_bike_idx(mixed), 4);
+            assert!((mixed & tel_flags::HUD_ON) != 0);
+        }
+
+        assert_eq!(
+            tel_flags::decode_hud_mode(tel_flags::encode_hud_mode(99)),
+            hud_mode::OFF
+        );
+        assert_eq!(tel_flags::decode_hud_mode(0xFFFF), hud_mode::OFF);
+        assert_eq!(hud_mode::next(99), hud_mode::FULL);
+        assert_eq!(hud_mode::as_str(99), "full");
+    }
+
+    #[test]
+    fn surface_tier_encoding_exhaustive_zero_collision() {
+        assert_eq!(tel_flags::SURFACE_TIER_BIT0, 1 << 7);
+        assert_eq!(tel_flags::SURFACE_TIER_HI_MASK, 0xC000);
+        assert_eq!(tel_flags::SURFACE_TIER_MASK, 0xC080);
+
+        let all_other_mask: u16 = 0x007F | tel_flags::BIKE_IDX_MASK | tel_flags::HUD_MODE_MASK;
+        assert_eq!(tel_flags::SURFACE_TIER_MASK & all_other_mask, 0);
+        assert_eq!(tel_flags::SURFACE_TIER_MASK | all_other_mask, 0xFFFF);
+
+        for tier in 0..=surface::SAND {
+            let enc = tel_flags::encode_surface_tier(tier);
+            assert_eq!(enc & !tel_flags::SURFACE_TIER_MASK, 0);
+            for bike_idx in 0..BIKE_MODELS.len() {
+                for mode in 0..=hud_mode::OFF {
+                    for bools in 0u16..=0x7F {
+                        let flags = bools
+                            | tel_flags::encode_bike_idx(bike_idx)
+                            | tel_flags::encode_hud_mode(mode)
+                            | enc;
+                        assert_eq!(tel_flags::decode_surface_tier(flags), tier);
+                        assert_eq!(tel_flags::decode_bike_idx(flags), bike_idx);
+                        assert_eq!(tel_flags::decode_hud_mode(flags), mode);
+                        assert_eq!(flags & 0x007F, bools);
+                    }
+                }
+            }
+        }
+
+        // Clamping above max tier (7).
+        assert_eq!(
+            tel_flags::decode_surface_tier(tel_flags::encode_surface_tier(42)),
+            surface::SAND
+        );
+    }
+
+    #[test]
+    fn surface_crr_labels_and_material_classifier() {
+        let expected = [
+            (surface::SMOOTH_PAVED, "concrete", 0.0030),
+            (surface::TARMAC, "tarmac", 0.0040),
+            (surface::ROUGH_PAVED, "rough_paved", 0.0060),
+            (surface::HARDPACK, "hardpack", 0.0090),
+            (surface::GRASS, "grass", 0.0100),
+            (surface::GRAVEL, "gravel", 0.0120),
+            (surface::MUD, "mud", 0.0160),
+            (surface::SAND, "sand", 0.0200),
+        ];
+        for (tier, label, crr) in expected {
+            assert_eq!(surface::as_str(tier), label);
+            assert!((surface::crr(tier) - crr).abs() < 1e-6);
+        }
+        assert_eq!(surface::as_str(99), "tarmac");
+        assert!((surface::crr(99) - 0.0040).abs() < 1e-6);
+
+        let cases = [
+            ("ROAD_CONCRETE", surface::SMOOTH_PAVED),
+            ("road_concrete_smooth", surface::SMOOTH_PAVED),
+            ("CONCRETE", surface::SMOOTH_PAVED),
+            ("PAVEMENT", surface::SMOOTH_PAVED),
+            ("ROAD_TARMAC_NEW", surface::TARMAC),
+            ("ROAD_TARMAC_OLD", surface::TARMAC),
+            ("ROAD_TARMAC_POTHOLE", surface::ROUGH_PAVED),
+            ("TARMAC", surface::TARMAC),
+            ("COBBLESTONE", surface::ROUGH_PAVED),
+            ("BRICK", surface::ROUGH_PAVED),
+            ("WOOD_BOARDWALK", surface::ROUGH_PAVED),
+            ("SANDSTONE", surface::ROUGH_PAVED),
+            ("ROAD_SAND_TRACK", surface::HARDPACK),
+            ("DIRT_TRACK", surface::HARDPACK),
+            ("SOIL", surface::HARDPACK),
+            ("TERRAIN_GRASS", surface::GRASS),
+            ("terrain_grass_short", surface::GRASS),
+            ("TERRAIN_GRAVEL_SMALL", surface::GRAVEL),
+            ("TERRAIN_GRAVEL_DEEP", surface::GRAVEL),
+            ("TERRAIN_MUD_SOFT", surface::MUD),
+            ("MARSH", surface::MUD),
+            ("SWAMP", surface::MUD),
+            ("TERRAIN_SAND_WET", surface::SAND),
+            ("TERRAIN_SAND_LOOSE", surface::SAND),
+            ("DEFAULT", surface::TARMAC),
+            ("", surface::TARMAC),
+        ];
+        for (name, expected_tier) in cases {
+            assert_eq!(
+                surface::classify_material_name(name),
+                expected_tier,
+                "material {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_bad_magic_version_truncated_and_corrupted() {
+        // Empty and truncated headers.
+        assert!(BridgeToPlugin::from_bytes(&[]).is_none());
+        assert!(BridgeToPlugin::from_bytes(&[0u8; 5]).is_none());
+        assert!(PluginToBridge::from_bytes(&[]).is_none());
+        assert!(PluginToBridge::from_bytes(&[0u8; 5]).is_none());
+
+        // BridgeToPlugin::Command header and payload errors.
+        let mut cmd_bytes = BridgeToPlugin::Command(CommandPacket::default()).to_bytes();
+        assert!(BridgeToPlugin::from_bytes(&cmd_bytes[..HEADER_SIZE]).is_none());
+        assert!(BridgeToPlugin::from_bytes(&cmd_bytes[..cmd_bytes.len() - 1]).is_none());
+        cmd_bytes.push(0x00); // trailing garbage
+        assert!(BridgeToPlugin::from_bytes(&cmd_bytes).is_none());
+
+        let mut cmd_bytes = BridgeToPlugin::Command(CommandPacket::default()).to_bytes();
+        cmd_bytes[4..6].copy_from_slice(&3u16.to_le_bytes()); // old v3
+        assert!(BridgeToPlugin::from_bytes(&cmd_bytes).is_none());
+
+        let mut cmd_bytes = BridgeToPlugin::Command(CommandPacket::default()).to_bytes();
+        cmd_bytes[0] = 0xFF; // bad magic
+        assert!(BridgeToPlugin::from_bytes(&cmd_bytes).is_none());
+
+        let mut cmd_bytes = BridgeToPlugin::Command(CommandPacket::default()).to_bytes();
+        cmd_bytes[HEADER_SIZE] = 9; // invalid enum variant
+        assert!(BridgeToPlugin::from_bytes(&cmd_bytes).is_none());
+
+        // BridgeToPlugin::Route corrupted payload (invalid bool byte and truncated vec).
+        let mut route_bytes = BridgeToPlugin::Route(RouteTarget {
+            active: true,
+            profile_samples: vec![10, 20, 30],
+            ..RouteTarget::default()
+        })
+        .to_bytes();
+        assert!(BridgeToPlugin::from_bytes(&route_bytes[..route_bytes.len() - 1]).is_none());
+        route_bytes[HEADER_SIZE + 1] = 2; // invalid bool encoding for `active`
+        assert!(BridgeToPlugin::from_bytes(&route_bytes).is_none());
+
+        // PluginToBridge::Telemetry header and payload errors.
+        let mut tel_bytes = PluginToBridge::Telemetry(TelemetryPacket::default()).to_bytes();
+        assert!(PluginToBridge::from_bytes(&tel_bytes[..HEADER_SIZE]).is_none());
+        assert!(PluginToBridge::from_bytes(&tel_bytes[..tel_bytes.len() - 1]).is_none());
+        tel_bytes.push(0x42); // trailing garbage
+        assert!(PluginToBridge::from_bytes(&tel_bytes).is_none());
+
+        let mut tel_bytes = PluginToBridge::Telemetry(TelemetryPacket::default()).to_bytes();
+        tel_bytes[4..6].copy_from_slice(&3u16.to_le_bytes()); // old v3
+        assert!(PluginToBridge::from_bytes(&tel_bytes).is_none());
+
+        let mut tel_bytes = PluginToBridge::Telemetry(TelemetryPacket::default()).to_bytes();
+        tel_bytes[4] = 99;
+        assert!(PluginToBridge::from_bytes(&tel_bytes).is_none());
+
+        let mut tel_bytes = PluginToBridge::Telemetry(TelemetryPacket::default()).to_bytes();
+        tel_bytes[0] = 0xFF;
+        assert!(PluginToBridge::from_bytes(&tel_bytes).is_none());
+
+        let mut tel_bytes = PluginToBridge::Telemetry(TelemetryPacket::default()).to_bytes();
+        tel_bytes[HEADER_SIZE] = 1; // invalid enum variant for PluginToBridge
+        assert!(PluginToBridge::from_bytes(&tel_bytes).is_none());
     }
 }

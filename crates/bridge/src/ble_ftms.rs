@@ -129,6 +129,12 @@ pub fn encode_sim_params(wind_mps: f32, grade_pct: f32, crr: f32, cw: f32) -> [u
     [0x11, w[0], w[1], g[0], g[1], crr_u8, cw_u8]
 }
 
+fn should_send_sim_update(target: SimTarget, last_sim: SimTarget) -> bool {
+    (target.grade_pct - last_sim.grade_pct).abs() >= 0.1
+        || (target.crr - last_sim.crr).abs() >= 0.001
+        || (target.wind_mps - last_sim.wind_mps).abs() >= 0.5
+}
+
 /// Parse BLE Heart Rate Measurement (`0x2A37`).
 pub fn parse_heart_rate(data: &[u8]) -> Option<f32> {
     if data.len() < 2 {
@@ -395,10 +401,10 @@ async fn run_ftms_session(
             _ = write_tick.tick() => {
                 if let Some(cp) = &control_pt {
                     let target = *sim_rx.borrow();
-                    let grade_delta = (target.grade_pct - last_sim.grade_pct).abs();
                     let elapsed = last_write.elapsed();
                     if elapsed >= MIN_SIM_WRITE_INTERVAL
-                        && (grade_delta >= 0.1 || elapsed >= SIM_KEEPALIVE_INTERVAL)
+                        && (should_send_sim_update(target, last_sim)
+                            || elapsed >= SIM_KEEPALIVE_INTERVAL)
                     {
                         let frame = encode_sim_params(
                             target.wind_mps,
@@ -601,6 +607,68 @@ mod tests {
         assert_eq!(i16::from_le_bytes([frame[3], frame[4]]), 525);
         assert_eq!(frame[5], 40);
         assert_eq!(frame[6], 49);
+    }
+
+    #[test]
+    fn encodes_signed_wind_and_surface_crr_in_sim_params() {
+        let headwind_sand = encode_sim_params(5.0, 0.0, 0.020, 0.49);
+        assert_eq!(i16::from_le_bytes([headwind_sand[1], headwind_sand[2]]), 5000);
+        assert_eq!(headwind_sand[5], 200);
+
+        let tailwind_gravel = encode_sim_params(-5.0, -2.5, 0.012, 0.49);
+        assert_eq!(
+            i16::from_le_bytes([tailwind_gravel[1], tailwind_gravel[2]]),
+            -5000
+        );
+        assert_eq!(
+            i16::from_le_bytes([tailwind_gravel[3], tailwind_gravel[4]]),
+            -250
+        );
+        assert_eq!(tailwind_gravel[5], 120);
+
+        let concrete = encode_sim_params(0.0, 0.0, 0.003, 0.49);
+        assert_eq!(concrete[5], 30);
+    }
+
+    #[test]
+    fn sim_update_trigger_thresholds() {
+        let base = SimTarget {
+            wind_mps: 1.0,
+            grade_pct: 2.0,
+            crr: 0.004,
+            cw: 0.49,
+        };
+        assert!(!should_send_sim_update(base, base));
+        assert!(!should_send_sim_update(
+            SimTarget {
+                wind_mps: 1.4,
+                grade_pct: 2.05,
+                crr: 0.0045,
+                cw: 0.49,
+            },
+            base,
+        ));
+        assert!(should_send_sim_update(
+            SimTarget {
+                grade_pct: 2.11,
+                ..base
+            },
+            base,
+        ));
+        assert!(should_send_sim_update(
+            SimTarget {
+                crr: 0.006,
+                ..base
+            },
+            base,
+        ));
+        assert!(should_send_sim_update(
+            SimTarget {
+                wind_mps: 1.5,
+                ..base
+            },
+            base,
+        ));
     }
 
     #[test]

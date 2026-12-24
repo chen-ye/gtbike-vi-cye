@@ -1,37 +1,61 @@
 mod ble_ftms;
 mod ble_manager;
 mod ble_sterzo;
+mod routes;
 mod sensors;
+mod service;
+mod storage;
 mod vicehook_pipe;
 mod web;
 
+use std::collections::VecDeque;
 use std::io::Write;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{Local, Utc};
-use clap::Parser;
-use gtbikevi_physics::{GpxRecorder, SterzoCalibration, TrainerConfig, VirtualTrainer};
+use clap::{Parser, Subcommand};
+use gtbikevi_physics::{
+    gpx, wgs84_to_world, GpxRecorder, RoadGraph, RoutePoint, SterzoCalibration, TrainerConfig,
+    VirtualTrainer,
+};
 use gtbikevi_protocol::{
-    cmd_flags, plugin_action, tel_flags, CommandPacket, TelemetryPacket, BIKE_MODELS,
-    BRIDGE_UDP_ADDR, PLUGIN_UDP_ADDR,
+    cmd_flags, hud_mode, plugin_action, surface, tel_flags, BridgeToPlugin, CommandPacket,
+    PluginToBridge, TelemetryPacket, BIKE_MODELS, BRIDGE_UDP_ADDR, PLUGIN_UDP_ADDR,
 };
 use tokio::net::UdpSocket;
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
 
 use ble_ftms::{FtmsReading, HrReading, SimTarget};
 use ble_manager::{BleScanCommand, SharedBle};
 use ble_sterzo::SterzoReading;
+use routes::{ActiveRouteRunner, RouteManager};
 use sensors::{
     physical_trainer_grade_pct, resolve_sensors, BleScanAction, BleScanSnapshot, DeviceStatus,
     NativeBleAction, NativeTargetConfig, SensorKind, ServerClientNotice, SimTargetSnapshot,
     WebBtRegistry, WebBtSensorEvent,
 };
+use storage::{CliConfigOverrides, PersistedActiveRoute, PersistedConfig, SessionRecord};
 use vicehook_pipe::SteerPipeCommand;
-use web::{ActionKind, BridgeAction, ControlState, UiSnapshot, WebState};
+use web::{ActionKind, BridgeAction, ControlState, UiHistoryPoint, UiSnapshot, WebState};
+
+const MAX_HISTORY_POINTS: usize = 150; // 2s cadence = 5-minute rolling window
+const HISTORY_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+const SESSION_CHECKPOINT_INTERVAL: Duration = Duration::from_secs(5);
+const CONFIG_SAVE_DEBOUNCE: Duration = Duration::from_millis(300);
+const ROUTE_SEND_INTERVAL: Duration = Duration::from_millis(200); // ~5 Hz
+
+#[derive(Subcommand, Debug)]
+enum BridgeCommand {
+    /// Install, uninstall, or inspect the GTBikeVI-Bridge Windows user service
+    Service {
+        #[command(subcommand)]
+        action: service::ServiceAction,
+    },
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -39,6 +63,19 @@ use web::{ActionKind, BridgeAction, ControlState, UiSnapshot, WebState};
     about = "BLE FTMS + Sterzo Smart companion daemon and Web UI for GTBikeVI"
 )]
 struct Args {
+    #[command(subcommand)]
+    command: Option<BridgeCommand>,
+
+    /// Path to persistent config.toml (defaults to ~/.config/gtbikevi/config.toml)
+    #[arg(long)]
+    config: Option<PathBuf>,
+    /// Disable reading/writing config.toml and active-session.jsonl
+    #[arg(long)]
+    no_config: bool,
+    /// Skip resuming active-session.jsonl on startup
+    #[arg(long)]
+    no_resume: bool,
+
     /// Start with mock inputs enabled for all devices (can be toggled per device in the Web UI)
     #[arg(long)]
     mock: bool,
@@ -82,25 +119,28 @@ struct Args {
     #[arg(long)]
     no_pipe_steer: bool,
 
-    /// Rider weight in kg
-    #[arg(long, default_value_t = 75.0)]
-    weight: f32,
-    /// Bike weight in kg
-    #[arg(long, default_value_t = 7.5)]
-    bike_weight: f32,
-    /// Trainer difficulty percentage (0..100, scales uphill grade only)
-    #[arg(long, default_value_t = 100.0)]
-    difficulty: f32,
-    /// Multiplier applied to GTA VI road grade (0.5 matches GTBikeV)
-    #[arg(long, default_value_t = 0.5)]
-    slope_scale: f32,
+    /// Rider weight in kg (overrides config.toml)
+    #[arg(long)]
+    weight: Option<f32>,
+    /// Bike weight in kg (overrides config.toml)
+    #[arg(long)]
+    bike_weight: Option<f32>,
+    /// Functional Threshold Power in watts (50..1000, overrides config.toml)
+    #[arg(long)]
+    ftp: Option<f32>,
+    /// Trainer difficulty percentage (0..100, scales uphill grade only, overrides config.toml)
+    #[arg(long)]
+    difficulty: Option<f32>,
+    /// Multiplier applied to GTA VI road grade (0.5 matches GTBikeV, overrides config.toml)
+    #[arg(long)]
+    slope_scale: Option<f32>,
 
-    /// Directory where GPX ride recordings are saved
-    #[arg(long, default_value = "recordings")]
-    out_dir: PathBuf,
-    /// Minimum recorded distance (meters) required to auto-save GPX on exit
-    #[arg(long, default_value_t = 50.0)]
-    min_distance: f32,
+    /// Directory where GPX ride recordings are saved (overrides config.toml)
+    #[arg(long)]
+    out_dir: Option<PathBuf>,
+    /// Minimum recorded distance (meters) required to auto-save GPX on exit (overrides config.toml)
+    #[arg(long)]
+    min_distance: Option<f32>,
 
     /// Local UDP bind address for incoming telemetry from GTBikeVI.asi
     #[arg(long, default_value = BRIDGE_UDP_ADDR)]
@@ -109,24 +149,24 @@ struct Args {
     #[arg(long, default_value = PLUGIN_UDP_ADDR)]
     plugin_addr: String,
 
-    /// Local HTTP/WebSocket address for the companion Web UI
-    #[arg(long, default_value = "0.0.0.0:47612")]
-    web_addr: String,
+    /// Local HTTP/WebSocket address for the companion Web UI (overrides config.toml)
+    #[arg(long)]
+    web_addr: Option<String>,
     /// Optional path to the `web/` static UI directory
     #[arg(long)]
     web_dir: Option<PathBuf>,
     /// Disable the companion Web UI HTTP/WebSocket server
     #[arg(long)]
     no_web: bool,
-    /// Display speed, distance, and weight in imperial units (mph, mi, lb)
+    /// Display speed, distance, and weight in imperial units (mph, mi, lb; overrides config.toml)
     #[arg(long)]
     imperial: bool,
-    /// Sterzo steering deadband in degrees (0..15)
-    #[arg(long, default_value_t = 1.5)]
-    steer_deadband: f32,
-    /// Sterzo steering output scaling multiplier (0.1..3.0)
-    #[arg(long, default_value_t = 1.0)]
-    steer_scale: f32,
+    /// Sterzo steering deadband in degrees (0..15, overrides config.toml)
+    #[arg(long)]
+    steer_deadband: Option<f32>,
+    /// Sterzo steering output scaling multiplier (0.1..3.0, overrides config.toml)
+    #[arg(long)]
+    steer_scale: Option<f32>,
 }
 
 fn resolve_web_dir(explicit: Option<PathBuf>) -> PathBuf {
@@ -154,7 +194,7 @@ fn resolve_web_dir(explicit: Option<PathBuf>) -> PathBuf {
 
 fn save_gpx_now(
     recorder: &GpxRecorder,
-    out_dir: &PathBuf,
+    out_dir: &Path,
     min_distance: f32,
 ) -> anyhow::Result<Option<String>> {
     if recorder.point_count() == 0 || recorder.total_distance_m < min_distance {
@@ -173,9 +213,158 @@ fn save_gpx_now(
     Ok(Some(filename))
 }
 
+fn make_history_point(power_w: f32, hr_bpm: f32, elev_m: f32, grade_pct: f32) -> UiHistoryPoint {
+    UiHistoryPoint {
+        power_w: power_w.max(0.0).round(),
+        hr_bpm: hr_bpm.max(0.0).round(),
+        elev_m: (elev_m * 10.0).round() / 10.0,
+        grade_pct: (grade_pct * 10.0).round() / 10.0,
+    }
+}
+
+fn seed_history_from_recorder(recorder: &GpxRecorder) -> VecDeque<UiHistoryPoint> {
+    let mut history = VecDeque::with_capacity(MAX_HISTORY_POINTS);
+    let mut last_ts: Option<chrono::DateTime<Utc>> = None;
+    let mut bucketed = Vec::new();
+    for pt in recorder.points() {
+        let take = match last_ts {
+            None => true,
+            Some(prev) => (pt.time_utc - prev).num_milliseconds() >= 1900,
+        };
+        if take {
+            bucketed.push(make_history_point(
+                pt.power_w,
+                pt.heart_rate_bpm,
+                pt.ele_m,
+                pt.grade_pct,
+            ));
+            last_ts = Some(pt.time_utc);
+        }
+    }
+    let skip = bucketed.len().saturating_sub(MAX_HISTORY_POINTS);
+    for item in bucketed.into_iter().skip(skip) {
+        history.push_back(item);
+    }
+    history
+}
+
+fn make_meta_record(sterzo_center_deg: f32, last_saved_gpx: &Option<String>) -> SessionRecord {
+    SessionRecord::Meta {
+        saved_at_unix_s: Utc::now().timestamp().max(0) as u64,
+        sterzo_center_deg,
+        last_saved_gpx: last_saved_gpx.clone(),
+    }
+}
+
+fn flush_session_records(session_path: Option<&Path>, pending: &mut Vec<SessionRecord>) {
+    if pending.is_empty() {
+        return;
+    }
+    let Some(path) = session_path else {
+        pending.clear();
+        return;
+    };
+    match storage::append_session_records(path, pending) {
+        Ok(()) => pending.clear(),
+        Err(err) => {
+            eprintln!(
+                "\n[BRIDGE] Failed to append active session ({}): {err}",
+                storage::contract_tilde(path)
+            );
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+
+    if let Some(BridgeCommand::Service { action }) = args.command {
+        return service::run_service_command(action);
+    }
+
+    // E2E/simulated BLE runs stay strictly in-memory so they never read or mutate user files.
+    let persist_enabled = !args.no_config && !args.sim_native_ble;
+    let config_path = if persist_enabled {
+        args.config
+            .as_deref()
+            .map(|p| storage::expand_tilde(&p.to_string_lossy()))
+            .or_else(storage::default_config_path)
+    } else {
+        None
+    };
+    let session_path = if persist_enabled {
+        config_path
+            .as_deref()
+            .map(storage::session_path_for_config)
+            .or_else(storage::default_session_path)
+    } else {
+        None
+    };
+    let routes_dir = if persist_enabled {
+        config_path
+            .as_deref()
+            .map(storage::routes_dir_for_config)
+            .or_else(storage::default_routes_dir)
+    } else {
+        None
+    };
+    let map_dir = if persist_enabled {
+        config_path
+            .as_deref()
+            .map(storage::map_dir_for_config)
+            .or_else(storage::default_map_dir)
+            .unwrap_or_else(|| PathBuf::from("leonida-map"))
+    } else {
+        PathBuf::from("leonida-map")
+    };
+    let display_config_path = config_path.as_deref().map(storage::contract_tilde);
+
+    let mut disk_cfg = if let Some(ref cfg_path) = config_path {
+        match storage::load_config(cfg_path) {
+            Ok(Some(loaded)) => {
+                eprintln!(
+                    "[BRIDGE] Loaded config from {}",
+                    storage::contract_tilde(cfg_path)
+                );
+                loaded
+            }
+            Ok(None) => PersistedConfig::default(),
+            Err(err) => {
+                eprintln!(
+                    "[BRIDGE] Warning: failed to parse config {} ({err}); using defaults",
+                    storage::contract_tilde(cfg_path)
+                );
+                PersistedConfig::default()
+            }
+        }
+    } else {
+        PersistedConfig::default()
+    };
+
+    // Keep disk_cfg free of one-off CLI overrides so Web UI edits never persist transient flags.
+    let mut effective_cfg = disk_cfg.clone();
+    effective_cfg.merge_cli_overrides(CliConfigOverrides {
+        weight: args.weight,
+        bike_weight: args.bike_weight,
+        ftp: args.ftp,
+        difficulty: args.difficulty,
+        slope_scale: args.slope_scale,
+        imperial: args.imperial,
+        steer_deadband: args.steer_deadband,
+        steer_scale: args.steer_scale,
+        trainer: args.trainer.clone(),
+        sterzo: args.sterzo.clone(),
+        out_dir: args.out_dir.clone(),
+        min_distance: args.min_distance,
+        web_addr: args.web_addr.clone(),
+    });
+
+    let out_dir = storage::expand_tilde(&effective_cfg.out_dir);
+    let min_distance = effective_cfg.min_distance_m;
+    let web_addr_str = effective_cfg.web_addr.clone();
+    let trainer_filter_cfg = effective_cfg.trainer_filter.clone();
+    let sterzo_filter_cfg = effective_cfg.sterzo_filter.clone();
 
     let mock_ftms = args.mock || args.mock_ftms;
     let mock_hrm = args.mock || args.mock_hrm;
@@ -193,20 +382,17 @@ async fn main() -> anyhow::Result<()> {
         mock_brake: 0.0,
         mock_grade_override: false,
         mock_grade_pct: 0.0,
-        rider_weight_kg: args.weight,
-        bike_weight_kg: args.bike_weight,
-        trainer_difficulty_pct: args.difficulty.clamp(0.0, 100.0),
-        slope_scale: args.slope_scale,
-        steer_mode: "native".to_string(),
-        invert_steer: false,
-        steer_deadband_deg: args.steer_deadband.clamp(0.0, 15.0),
-        steer_scale: args.steer_scale.clamp(0.1, 3.0),
-        autopilot_mode: "native_ai".to_string(),
-        units: if args.imperial {
-            "imperial".to_string()
-        } else {
-            "metric".to_string()
-        },
+        rider_weight_kg: effective_cfg.rider_weight_kg,
+        bike_weight_kg: effective_cfg.bike_weight_kg,
+        ftp_w: effective_cfg.ftp_w,
+        trainer_difficulty_pct: effective_cfg.trainer_difficulty_pct,
+        slope_scale: effective_cfg.slope_scale,
+        steer_mode: effective_cfg.steer_mode.clone(),
+        invert_steer: effective_cfg.invert_steer,
+        steer_deadband_deg: effective_cfg.steer_deadband_deg,
+        steer_scale: effective_cfg.steer_scale,
+        autopilot_mode: effective_cfg.autopilot_mode.clone(),
+        units: effective_cfg.units.clone(),
     };
 
     let trainer_cfg = TrainerConfig {
@@ -217,8 +403,130 @@ async fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     let mut trainer = VirtualTrainer::new(trainer_cfg);
-    let mut sterzo_cal = SterzoCalibration::default();
+    let mut sterzo_cal = SterzoCalibration {
+        center_deg: effective_cfg.sterzo_center_deg,
+        ..Default::default()
+    };
     let mut recorder = GpxRecorder::default();
+    let mut last_saved_gpx: Option<String> = None;
+    let mut resumed_active_route: Option<PersistedActiveRoute> = None;
+    let mut session_resumed = false;
+
+    if !args.no_resume {
+        if let Some(ref sess_path) = session_path {
+            match storage::load_active_session(sess_path) {
+                Ok(Some(session)) => {
+                    last_saved_gpx = session.last_saved_gpx;
+                    resumed_active_route = session.active_route;
+                    recorder = GpxRecorder::from_snapshot(session.recorder);
+                    let pts = recorder.point_count();
+                    if pts > 0 || recorder.total_distance_m > 0.0 {
+                        session_resumed = true;
+                        let secs = recorder.moving_time_s as u64;
+                        eprintln!(
+                            "[BRIDGE] Resumed active session: {:.2} km, {:02}:{:02} ({} trackpoints)",
+                            recorder.total_distance_m / 1000.0,
+                            secs / 60,
+                            secs % 60,
+                            pts,
+                        );
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    eprintln!(
+                        "[BRIDGE] Warning: failed to load active session {} ({err}); starting fresh",
+                        storage::contract_tilde(sess_path)
+                    );
+                }
+            }
+        }
+    }
+
+    let mut initial_route_mgr = RouteManager::new(routes_dir, map_dir.clone(), out_dir.clone());
+    if !recorder.points().is_empty() {
+        initial_route_mgr.live_track = recorder
+            .points()
+            .iter()
+            .map(|pt| {
+                let (x, y) =
+                    wgs84_to_world(gpx::DEFAULT_ORIGIN_LAT, gpx::DEFAULT_ORIGIN_LON, pt.lat, pt.lon);
+                RoutePoint {
+                    x,
+                    y,
+                    z: pt.ele_m,
+                }
+            })
+            .collect();
+    }
+    if let Some(ar) = resumed_active_route {
+        match initial_route_mgr.load_route(&ar.route_id) {
+            Ok(route) => {
+                let runner = ActiveRouteRunner::restore(
+                    route,
+                    ar.current_index,
+                    ar.visited_count,
+                    ar.loop_route,
+                    ar.reverse,
+                );
+                eprintln!(
+                    "[ROUTE] Resumed active route '{}' (wp {}/{}, loop={}, rev={})",
+                    runner.route.name,
+                    runner.current_index + 1,
+                    runner.route.waypoints.len(),
+                    runner.loop_route,
+                    runner.reverse,
+                );
+                initial_route_mgr.active = Some(runner);
+                initial_route_mgr.mark_udp_send_needed();
+            }
+            Err(err) => {
+                eprintln!(
+                    "[ROUTE] Warning: failed to resume route '{}' ({err})",
+                    ar.route_id
+                );
+            }
+        }
+    }
+    let initial_active_route = initial_route_mgr.active_summary();
+    let should_load_graph = persist_enabled && map_dir.join("road-graph.json").is_file();
+    if should_load_graph {
+        initial_route_mgr.graph_loading = true;
+    }
+    let route_manager = Arc::new(RwLock::new(initial_route_mgr));
+    let route_notify = Arc::new(Notify::new());
+
+    if should_load_graph {
+        let rm = route_manager.clone();
+        let g_dir = map_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let t0 = Instant::now();
+            match RoadGraph::load_from_dir(&g_dir) {
+                Ok(graph) => {
+                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let nodes = graph.node_count();
+                    let edges = graph.edge_count();
+                    let shapes = graph.shape_count();
+                    let has_meta = graph.has_meta();
+                    let mut mgr = rm.blocking_write();
+                    mgr.road_graph = Some(Arc::new(graph));
+                    mgr.graph_loading = false;
+                    eprintln!(
+                        "[ROUTE] Loaded Leonida road graph in {ms:.0} ms ({nodes} nodes, {edges} edges, {shapes} shapes, meta={has_meta})"
+                    );
+                }
+                Err(err) => {
+                    let mut mgr = rm.blocking_write();
+                    mgr.graph_loading = false;
+                    eprintln!("[ROUTE] Failed to load Leonida road graph: {err}");
+                }
+            }
+        });
+    }
+
+    let mut live_history = seed_history_from_recorder(&recorder);
+    let mut last_elev_m = recorder.points().last().map(|p| p.ele_m).unwrap_or(0.0);
+    let mut pending_session_records: Vec<SessionRecord> = Vec::new();
 
     let socket = UdpSocket::bind(&args.bind).await?;
     let plugin_addr: SocketAddr = args.plugin_addr.parse()?;
@@ -262,6 +570,7 @@ async fn main() -> anyhow::Result<()> {
         ble_scan_tx,
     ));
 
+    let mut prev_ctrl = initial_control.clone();
     let (control_tx, mut control_rx) = watch::channel(initial_control.clone());
     let (action_tx, mut action_rx) = mpsc::channel::<BridgeAction>(16);
     let (webbt_tx, mut webbt_rx) = mpsc::channel::<WebBtSensorEvent>(64);
@@ -276,6 +585,7 @@ async fn main() -> anyhow::Result<()> {
         override_enabled: true,
         autopilot: false,
         show_hud: true,
+        hud_mode: "full".to_string(),
         bike_model: BIKE_MODELS[0].to_string(),
         bike_index: 0,
         pipe_connected: false,
@@ -296,18 +606,26 @@ async fn main() -> anyhow::Result<()> {
         actual_speed_kmh: 0.0,
         raw_grade_pct: 0.0,
         trainer_grade_pct: 0.0,
+        surface_name: surface::as_str(surface::TARMAC).to_string(),
         steer_angle_deg: 0.0,
         steer_norm: 0.0,
-        distance_m: 0.0,
-        elapsed_s: 0,
-        trackpoints: 0,
-        last_saved_gpx: None,
+        distance_m: recorder.total_distance_m,
+        elapsed_s: recorder.moving_time_s as u32,
+        trackpoints: recorder.point_count(),
+        last_saved_gpx: last_saved_gpx.clone(),
+        config_path: display_config_path.clone(),
+        session_resumed,
+        pos_x: 0.0,
+        pos_y: 0.0,
+        heading_rad: 0.0,
+        active_route: initial_active_route,
+        history: live_history.iter().copied().collect(),
         control: initial_control,
     };
     let (snapshot_tx, snapshot_rx) = watch::channel(initial_snapshot);
 
     if !args.no_native_ble {
-        let trainer_filter = args.trainer.clone();
+        let trainer_filter = trainer_filter_cfg.clone();
         tokio::spawn(ble_ftms::run_ftms_task(
             shared_ble.clone(),
             trainer_filter,
@@ -325,7 +643,7 @@ async fn main() -> anyhow::Result<()> {
             ));
         }
         if !args.no_sterzo {
-            let sterzo_filter = args.sterzo.clone();
+            let sterzo_filter = sterzo_filter_cfg.clone();
             tokio::spawn(ble_sterzo::run_sterzo_task(
                 shared_ble.clone(),
                 sterzo_filter,
@@ -341,7 +659,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     if !args.no_web {
-        let web_addr: SocketAddr = args.web_addr.parse()?;
+        let web_addr: SocketAddr = web_addr_str.parse()?;
         let web_dir = resolve_web_dir(args.web_dir.clone());
         let web_state = WebState {
             control_tx: control_tx.clone(),
@@ -351,6 +669,8 @@ async fn main() -> anyhow::Result<()> {
             ble_cmd_tx,
             notice_tx: notice_tx.clone(),
             ws_clients_count: ws_clients_count.clone(),
+            route_manager: route_manager.clone(),
+            route_notify: route_notify.clone(),
         };
         tokio::spawn(async move {
             if let Err(err) = web::run_web_server(web_addr, web_dir, web_state).await {
@@ -361,15 +681,18 @@ async fn main() -> anyhow::Result<()> {
 
     let mut latest_tel: Option<(TelemetryPacket, Instant)> = None;
     let mut active_plugin_addr = plugin_addr;
-    let mut last_saved_gpx: Option<String> = None;
     let mut seq = 0u32;
     let mut plugin_action_seq = 0u32;
     let mut plugin_action_code = plugin_action::NONE;
     let mut plugin_action_arg = 0u8;
-    let mut recv_buf = [0u8; 128];
+    let mut recv_buf = [0u8; 512];
     let mut last_tick = Instant::now();
     let mut last_print = Instant::now();
     let mut last_ui_push = Instant::now() - Duration::from_millis(200);
+    let mut last_route_send = Instant::now() - ROUTE_SEND_INTERVAL;
+    let mut last_history_sample = Instant::now() - HISTORY_SAMPLE_INTERVAL;
+    let mut last_session_checkpoint = Instant::now();
+    let mut config_save_due: Option<Instant> = None;
     let mut ui_dirty = false;
     let mut loop_tick = tokio::time::interval(Duration::from_millis(33)); // ~30 Hz
 
@@ -383,9 +706,37 @@ async fn main() -> anyhow::Result<()> {
                 break;
             }
             Ok(()) = control_rx.changed() => {
+                let updated_ctrl = control_rx.borrow().clone();
+                if disk_cfg.apply_control_diff(&prev_ctrl, &updated_ctrl) && config_path.is_some() {
+                    config_save_due = Some(Instant::now() + CONFIG_SAVE_DEBOUNCE);
+                }
+                prev_ctrl = updated_ctrl;
                 ui_dirty = true;
             }
             Ok(()) = ble_scan_rx.changed() => {
+                ui_dirty = true;
+            }
+            _ = route_notify.notified() => {
+                let (send_now, route_target, route_records) = {
+                    let mut mgr = route_manager.write().await;
+                    let send_now = mgr.take_udp_send_needed();
+                    let target = mgr.active_protocol_target();
+                    let records = mgr.take_pending_session_records();
+                    (send_now, target, records)
+                };
+                if send_now {
+                    let bytes = BridgeToPlugin::Route(route_target).to_bytes();
+                    let _ = socket.send_to(&bytes, active_plugin_addr).await;
+                    last_route_send = Instant::now();
+                }
+                if !route_records.is_empty() {
+                    pending_session_records.extend(route_records);
+                    flush_session_records(
+                        session_path.as_deref(),
+                        &mut pending_session_records,
+                    );
+                    last_session_checkpoint = Instant::now();
+                }
                 ui_dirty = true;
             }
             Some(ev) = webbt_rx.recv() => {
@@ -469,14 +820,50 @@ async fn main() -> anyhow::Result<()> {
                 };
                 match action.kind {
                     ActionKind::SaveGpx => {
-                        match save_gpx_now(&recorder, &args.out_dir, 0.0) {
-                            Ok(name) => last_saved_gpx = name,
+                        match save_gpx_now(&recorder, &out_dir, 0.0) {
+                            Ok(name) => {
+                                last_saved_gpx = name;
+                                if session_path.is_some() {
+                                    pending_session_records.push(make_meta_record(
+                                        sterzo_cal.center_deg,
+                                        &last_saved_gpx,
+                                    ));
+                                }
+                                flush_session_records(
+                                    session_path.as_deref(),
+                                    &mut pending_session_records,
+                                );
+                                last_session_checkpoint = Instant::now();
+                            }
                             Err(err) => eprintln!("\n[GPX] Save failed: {err}"),
                         }
                     }
                     ActionKind::ResetRide => {
                         recorder = GpxRecorder::default();
                         trainer.reset();
+                        last_saved_gpx = None;
+                        pending_session_records.clear();
+                        session_resumed = false;
+                        live_history.clear();
+                        let reset_target = {
+                            let mut mgr = route_manager.write().await;
+                            mgr.live_track.clear();
+                            mgr.stop_route();
+                            let _ = mgr.take_udp_send_needed();
+                            let _ = mgr.take_pending_session_records();
+                            mgr.active_protocol_target()
+                        };
+                        let bytes = BridgeToPlugin::Route(reset_target).to_bytes();
+                        let _ = socket.send_to(&bytes, active_plugin_addr).await;
+                        last_route_send = Instant::now();
+                        if let Some(ref sess_path) = session_path {
+                            if let Err(err) = storage::clear_active_session(sess_path) {
+                                eprintln!(
+                                    "\n[BRIDGE] Failed to clear active session ({}): {err}",
+                                    storage::contract_tilde(sess_path)
+                                );
+                            }
+                        }
                         eprintln!("\n[BRIDGE] Ride reset.");
                     }
                     ActionKind::ZeroSterzo => {
@@ -494,7 +881,32 @@ async fn main() -> anyhow::Result<()> {
                                 let s = sterzo_rx.borrow().clone();
                                 if s.connected { s.angle_deg } else { 0.0 }
                             };
-                            sterzo_cal.center_deg = angle;
+                            sterzo_cal.center_deg = if angle.is_finite() {
+                                angle.clamp(-45.0, 45.0)
+                            } else {
+                                0.0
+                            };
+                            disk_cfg.sterzo_center_deg = sterzo_cal.center_deg;
+                            if let Some(ref cfg_path) = config_path {
+                                config_save_due = None;
+                                if let Err(err) = storage::save_config(cfg_path, &disk_cfg) {
+                                    eprintln!(
+                                        "\n[BRIDGE] Failed to save config ({}): {err}",
+                                        storage::contract_tilde(cfg_path)
+                                    );
+                                }
+                            }
+                            if session_path.is_some() {
+                                pending_session_records.push(make_meta_record(
+                                    sterzo_cal.center_deg,
+                                    &last_saved_gpx,
+                                ));
+                            }
+                            flush_session_records(
+                                session_path.as_deref(),
+                                &mut pending_session_records,
+                            );
+                            last_session_checkpoint = Instant::now();
                             eprintln!("\n[STERZO] Zeroed center to {:.1}°", sterzo_cal.center_deg);
                         }
                     }
@@ -516,12 +928,17 @@ async fn main() -> anyhow::Result<()> {
                     ActionKind::ToggleHud => {
                         enqueue_plugin(plugin_action::TOGGLE_HUD, 0);
                     }
+                    ActionKind::SetHudMode => {
+                        enqueue_plugin(plugin_action::SET_HUD_MODE, action.arg.min(hud_mode::OFF));
+                    }
                 }
             }
             _ = loop_tick.tick() => {
                 // Drain all pending telemetry packets (keep newest).
                 while let Ok((n, src)) = socket.try_recv_from(&mut recv_buf) {
-                    if let Some(pkt) = TelemetryPacket::from_bytes(&recv_buf[..n]) {
+                    if let Some(PluginToBridge::Telemetry(pkt)) =
+                        PluginToBridge::from_bytes(&recv_buf[..n])
+                    {
                         if active_plugin_addr != src {
                             active_plugin_addr = src;
                             eprintln!("\n[BRIDGE] Plugin telemetry from {src}");
@@ -563,6 +980,9 @@ async fn main() -> anyhow::Result<()> {
                 let show_hud = tel_fresh
                     .map(|t| (t.flags & tel_flags::HUD_ON) != 0)
                     .unwrap_or(true);
+                let hud_mode_str = tel_fresh
+                    .map(|t| hud_mode::as_str(tel_flags::decode_hud_mode(t.flags)))
+                    .unwrap_or("full");
                 let ai_slowing = tel_fresh
                     .map(|t| (t.flags & tel_flags::AI_SLOWING) != 0)
                     .unwrap_or(false);
@@ -576,7 +996,21 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     game_grade_pct
                 };
-                let wind_mps = tel_fresh.map(|t| t.wind_speed_mps).unwrap_or(0.0);
+                let wind_mps = tel_fresh
+                    .map(|t| {
+                        if t.wind_speed_mps.is_finite() {
+                            t.wind_speed_mps
+                        } else {
+                            0.0
+                        }
+                    })
+                    .unwrap_or(0.0);
+                let surface_tier = tel_fresh
+                    .filter(|_| on_bike)
+                    .map(|t| tel_flags::decode_surface_tier(t.flags))
+                    .unwrap_or(surface::TARMAC);
+                let surface_crr = surface::crr(surface_tier);
+                let surface_name = surface::as_str(surface_tier);
                 let actual_speed_mps = tel_fresh.map(|t| t.actual_speed_mps).unwrap_or(0.0);
 
                 let ftms_target = target_ftms_tx.borrow().clone();
@@ -652,12 +1086,13 @@ async fn main() -> anyhow::Result<()> {
                 };
 
                 let use_native_ai = ctrl.autopilot_mode == "native_ai";
-                let mut target_speed_mps = trainer.step(
+                let mut target_speed_mps = trainer.step_with_crr(
                     dt_s,
                     power_w,
                     cadence_rpm,
                     effective_grade_for_physics,
                     wind_mps,
+                    surface_crr,
                     brake,
                 );
                 let ai_decel_active = on_bike
@@ -683,13 +1118,13 @@ async fn main() -> anyhow::Result<()> {
                 let _ = sim_tx.send(SimTarget {
                     wind_mps,
                     grade_pct: phys_trainer_grade,
-                    crr: trainer.cfg.crr,
+                    crr: surface_crr,
                     cw,
                 });
                 let sim_target_snapshot = SimTargetSnapshot {
                     wind_mps,
                     grade_pct: phys_trainer_grade,
-                    crr: trainer.cfg.crr,
+                    crr: surface_crr,
                     cw,
                 };
 
@@ -716,21 +1151,84 @@ async fn main() -> anyhow::Result<()> {
                     steer_norm,
                 });
 
+                if let Some(tel) = tel_fresh {
+                    last_elev_m = tel.pos_z;
+                }
+
                 // Record 1 Hz GPX trackpoint when on bike and moving.
                 let mut recording = false;
                 if let Some(tel) = tel_fresh {
                     let move_speed = tel.actual_speed_mps.max(target_speed_mps);
                     if on_bike && move_speed > 0.1 {
-                        recorder.record_sample(
+                        let sample_pos = [tel.pos_x, tel.pos_y, tel.pos_z];
+                        if recorder.record_sample_with_grade(
                             Utc::now(),
-                            [tel.pos_x, tel.pos_y, tel.pos_z],
+                            sample_pos,
                             move_speed,
                             power_w,
                             cadence_rpm,
                             hr_bpm,
-                        );
+                            grade_pct,
+                        ) {
+                            {
+                                let mut mgr = route_manager.write().await;
+                                mgr.live_track.push(RoutePoint {
+                                    x: sample_pos[0],
+                                    y: sample_pos[1],
+                                    z: sample_pos[2],
+                                });
+                            }
+                            if session_path.is_some() {
+                                if let Some(&point) = recorder.points().last() {
+                                    pending_session_records.push(SessionRecord::Point {
+                                        point,
+                                        last_pos: Some((sample_pos[0], sample_pos[1], sample_pos[2])),
+                                        total_distance_m: recorder.total_distance_m,
+                                        moving_time_s: recorder.moving_time_s,
+                                    });
+                                }
+                            }
+                        }
                         recording = true;
                     }
+                }
+
+                // Maintain rolling 2s-cadence history (150 pts = 5 min window) for Web UI graphs.
+                if now.duration_since(last_history_sample) >= HISTORY_SAMPLE_INTERVAL {
+                    last_history_sample = now;
+                    if live_history.len() >= MAX_HISTORY_POINTS {
+                        live_history.pop_front();
+                    }
+                    live_history.push_back(make_history_point(
+                        power_w,
+                        hr_bpm,
+                        last_elev_m,
+                        grade_pct,
+                    ));
+                }
+
+                // Debounced persistence of config.toml after Web UI edits to persistent fields.
+                if let Some(due) = config_save_due {
+                    if now >= due {
+                        config_save_due = None;
+                        if let Some(ref cfg_path) = config_path {
+                            if let Err(err) = storage::save_config(cfg_path, &disk_cfg) {
+                                eprintln!(
+                                    "\n[BRIDGE] Failed to save config ({}): {err}",
+                                    storage::contract_tilde(cfg_path)
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Periodic O(1) append-only flush of newly recorded active-session.jsonl entries.
+                if now.duration_since(last_session_checkpoint) >= SESSION_CHECKPOINT_INTERVAL {
+                    last_session_checkpoint = now;
+                    flush_session_records(
+                        session_path.as_deref(),
+                        &mut pending_session_records,
+                    );
                 }
 
                 let imperial_units = ctrl.units == "imperial";
@@ -773,8 +1271,41 @@ async fn main() -> anyhow::Result<()> {
                     action_seq: plugin_action_seq,
                     action_code: plugin_action_code,
                     action_arg: plugin_action_arg,
+                    rider_weight_kg: ctrl.rider_weight_kg,
+                    ftp_w: ctrl.ftp_w,
                 };
-                let _ = socket.send_to(&cmd.to_bytes(), active_plugin_addr).await;
+                let cmd_bytes = BridgeToPlugin::Command(cmd).to_bytes();
+                let _ = socket.send_to(&cmd_bytes, active_plugin_addr).await;
+
+                // Update active route progression & send RouteTarget immediately on change or at ~5 Hz.
+                let (route_changed, send_route_now, route_target, route_records, active_route_summary) = {
+                    let mut mgr = route_manager.write().await;
+                    let changed = if let Some(tel) = tel_fresh {
+                        if on_bike {
+                            mgr.update_active(tel.pos_x, tel.pos_y, tel.actual_speed_mps)
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    let send_now = changed || mgr.take_udp_send_needed();
+                    let records = mgr.take_pending_session_records();
+                    let target = mgr.active_protocol_target();
+                    let summary = mgr.active_summary();
+                    (changed, send_now, target, records, summary)
+                };
+                if route_changed {
+                    ui_dirty = true;
+                }
+                if !route_records.is_empty() {
+                    pending_session_records.extend(route_records);
+                }
+                if send_route_now || now.duration_since(last_route_send) >= ROUTE_SEND_INTERVAL {
+                    let route_bytes = BridgeToPlugin::Route(route_target).to_bytes();
+                    let _ = socket.send_to(&route_bytes, active_plugin_addr).await;
+                    last_route_send = now;
+                }
 
                 let game_state = match tel_fresh {
                     Some(_) if on_bike => "BIKE",
@@ -787,6 +1318,9 @@ async fn main() -> anyhow::Result<()> {
                     last_ui_push = now;
                     let ble_scan = ble_scan_rx.borrow().clone();
                     let web_clients = ws_clients_count.load(Ordering::Relaxed);
+                    let (pos_x, pos_y, heading_rad) = tel_fresh
+                        .map(|t| (t.pos_x, t.pos_y, t.heading_rad))
+                        .unwrap_or((0.0, 0.0, 0.0));
                     let _ = snapshot_tx.send(UiSnapshot {
                         game_state: game_state.to_string(),
                         on_bike,
@@ -794,6 +1328,7 @@ async fn main() -> anyhow::Result<()> {
                         override_enabled,
                         autopilot,
                         show_hud,
+                        hud_mode: hud_mode_str.to_string(),
                         bike_model: BIKE_MODELS[bike_index].to_string(),
                         bike_index,
                         pipe_connected,
@@ -814,12 +1349,20 @@ async fn main() -> anyhow::Result<()> {
                         actual_speed_kmh: actual_speed_mps * 3.6,
                         raw_grade_pct: grade_pct,
                         trainer_grade_pct: display_trainer_grade,
+                        surface_name: surface_name.to_string(),
                         steer_angle_deg,
                         steer_norm,
                         distance_m: recorder.total_distance_m,
                         elapsed_s: recorder.moving_time_s as u32,
                         trackpoints: recorder.point_count(),
                         last_saved_gpx: last_saved_gpx.clone(),
+                        config_path: display_config_path.clone(),
+                        session_resumed,
+                        pos_x,
+                        pos_y,
+                        heading_rad,
+                        active_route: active_route_summary,
+                        history: live_history.iter().copied().collect(),
                         control: ctrl,
                     });
                 }
@@ -866,14 +1409,41 @@ async fn main() -> anyhow::Result<()> {
     let _ = sim_tx.send(SimTarget::default());
     tokio::time::sleep(Duration::from_millis(100)).await;
 
-    if save_gpx_now(&recorder, &args.out_dir, args.min_distance)?.is_none() {
-        eprintln!(
-            "[GPX] Skipped save ({} pts, {:.1} m < min {:.1} m)",
-            recorder.point_count(),
-            recorder.total_distance_m,
-            args.min_distance,
-        );
+    if config_save_due.is_some() {
+        if let Some(ref cfg_path) = config_path {
+            if let Err(err) = storage::save_config(cfg_path, &disk_cfg) {
+                eprintln!(
+                    "[BRIDGE] Failed to save config ({}): {err}",
+                    storage::contract_tilde(cfg_path)
+                );
+            }
+        }
     }
+
+    match save_gpx_now(&recorder, &out_dir, min_distance) {
+        Ok(Some(saved)) => {
+            last_saved_gpx = Some(saved);
+            if session_path.is_some() {
+                pending_session_records.push(make_meta_record(
+                    sterzo_cal.center_deg,
+                    &last_saved_gpx,
+                ));
+            }
+        }
+        Ok(None) => {
+            eprintln!(
+                "[GPX] Skipped save ({} pts, {:.1} m < min {:.1} m)",
+                recorder.point_count(),
+                recorder.total_distance_m,
+                min_distance,
+            );
+        }
+        Err(err) => {
+            eprintln!("[GPX] Save failed on shutdown: {err}");
+        }
+    }
+
+    flush_session_records(session_path.as_deref(), &mut pending_session_records);
 
     Ok(())
 }

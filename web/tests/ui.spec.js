@@ -1,29 +1,126 @@
 import { expect, test } from '@playwright/test';
 
-const SCREENSHOT_DIR =
-  'C:\\Users\\Chen Ye\\.gemini\\antigravity\\brain\\4fc406a3-d068-4005-9bf8-2282ff92af89\\scratch';
+const SCREENSHOT_DIR = 'test-results/screenshots';
 
-test('granular mock controls drive telemetry, grade override, Sterzo, and hotkeys dialog', async ({
+test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, settings, and hotkeys', async ({
   page,
 }) => {
   /** @type {string[]} */
   const errors = [];
+  /** @type {Array<{ type?: string; action?: string; arg?: number }>} */
+  const sentActions = [];
+
   page.on('pageerror', (err) => errors.push(err.message));
   page.on('console', (msg) => {
     if (msg.type() === 'error') {
       errors.push(msg.text());
     }
   });
+  page.on('websocket', (ws) => {
+    ws.on('framesent', (frame) => {
+      try {
+        const parsed = JSON.parse(String(frame.payload));
+        if (parsed?.type === 'action') {
+          sentActions.push(parsed);
+        }
+      } catch {
+        // Ignore non-JSON frames.
+      }
+    });
+  });
+
+  await page.addInitScript(() => {
+    // Use deterministic SVG minimap fallback in headless E2E so toggling Map has zero external tile flakiness.
+    // @ts-ignore
+    window.__forceSvgMap = true;
+  });
 
   await page.goto('/');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+
+  // Clean copy & branding invariants: no WAHUU, no Autopilot, no separate ride-deck card, no holdover clutter.
+  await expect(page).toHaveTitle('GTBikeVI');
+  await expect(page.locator('.ride-deck')).toHaveCount(0);
+  await expect(page.locator('body')).not.toContainText('WAHUU');
+  await expect(page.locator('body')).not.toContainText('Autopilot');
+  await expect(page.locator('body')).not.toContainText('Ctrl+C');
+  await expect(page.locator('body')).not.toContainText('Target drive input');
+  await expect(page.locator('body')).not.toContainText('Active ride checkpoints automatically');
+  await expect(page.locator('body')).not.toContainText('Simulated HR');
+  await expect(page.getByTestId('val-duration')).not.toContainText('pts');
+
+  // Quiet-dark borderless HUD tokens & in-LCD status bar.
+  await expect(page.getByTestId('hud-sensor-ftms')).toHaveText('MOCK');
+  await expect(page.getByTestId('hud-sensor-hrm')).toHaveText('MOCK');
+  await expect(page.getByTestId('hud-sensor-sterzo')).toHaveText('MOCK');
+  await expect(page.getByTestId('hud-sensor-grade')).toBeHidden();
+  await expect(page.getByTestId('zone-tag')).toHaveText('Z3 TMP');
+  await expect(page.getByTestId('chin-drive')).toHaveText('DRIVE');
+  await expect(page.getByTestId('chin-page')).toHaveText('DATA');
+  await expect(page.getByTestId('chin-rec')).toHaveText('IDLE');
+
+  // Outer lower-bezel physical hardware toggle buttons + In-Game HUD rail.
+  const btnDrive = page.getByTestId('btn-toggle-drive');
+  const btnAutosteer = page.getByTestId('btn-toggle-autosteer');
+  const btnPage = page.getByTestId('btn-toggle-page');
+  const btnPause = page.getByTestId('btn-toggle-pause');
+  const segHud = page.getByTestId('seg-hud');
+  await expect(btnDrive).toHaveAttribute('aria-pressed', 'true');
+  await expect(btnAutosteer).toHaveAttribute('aria-pressed', 'false');
+  await expect(btnPage).toHaveAttribute('aria-pressed', 'false');
+  await expect(btnPause).toHaveAttribute('aria-pressed', 'false');
+  await expect(segHud.getByRole('button', { name: 'Full' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+
+  // Clicking Comp on In-Game HUD sends direct set_hud_mode action with arg=1.
+  await segHud.getByRole('button', { name: 'Comp' }).click();
+  await expect
+    .poll(() => sentActions.some((a) => a.action === 'set_hud_mode' && a.arg === 1))
+    .toBe(true);
+  await segHud.getByRole('button', { name: 'Full' }).click();
+
+  // Clicking a non-nominal HUD token jumps straight to #settings via URL hash (combined Sensors + Settings).
+  await page.getByTestId('hud-sensor-ftms').click();
+  await expect.poll(() => page.evaluate(() => window.location.hash)).toBe('#settings');
   await expect(page.getByTestId('source-ftms')).toHaveText('MOCK');
   await expect(page.getByTestId('source-hrm')).toHaveText('MOCK');
   await expect(page.getByTestId('source-sterzo')).toHaveText('MOCK');
+  await expect(page.getByTestId('source-grade')).toHaveCount(0);
 
-  // Sprint preset drives power to 450 W and builds speed.
-  await page.getByRole('button', { name: 'Sprint 450W' }).click();
+  // Hardware pairing buttons are hidden while Mock is active (mutually exclusive Hardware | Mock).
+  await expect(page.getByTestId('btn-pair-ftms')).toBeHidden();
+  await expect(page.getByTestId('drawer-mock-ftms')).toBeVisible();
+
+  // Presets dynamically highlight whichever value matches (Sprint 450W is NOT hardcoded selected at 200W).
+  const sprintBtn = page.getByRole('button', { name: 'Sprint 450W' });
+  const coastBtn = page.getByRole('button', { name: 'Coast 0W' });
+  await expect(coastBtn).toHaveAttribute('aria-pressed', 'false');
+  await expect(sprintBtn).toHaveAttribute('aria-pressed', 'false');
+
+  // Sprint preset drives power to 450 W, grade override sets +8%, and steering sets +18°.
+  await sprintBtn.click();
+  await expect(sprintBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect(coastBtn).toHaveAttribute('aria-pressed', 'false');
+
+  await page.getByTestId('seg-grade-mode').getByRole('button', { name: 'Override' }).click();
+  await expect(page.getByTestId('drawer-mock-grade')).toBeVisible();
+  await page.locator('#mock-grade').fill('8');
+  await page.locator('#mock-grade').dispatchEvent('input');
+  await page.locator('#mock-steer').fill('18');
+  await page.locator('#mock-steer').dispatchEvent('input');
+
+  // Switch back to #ride and verify live Head Unit telemetry, active bare zone tag, and speed buildup.
+  await page.getByTestId('nav-ride').click();
+  await expect.poll(() => page.evaluate(() => window.location.hash)).toBe('#ride');
   await expect(page.getByTestId('val-power')).toContainText('450');
+  await expect(page.getByTestId('zone-tag')).toHaveText('Z7 NEU');
+  await expect(page.getByTestId('val-power-sub')).toContainText('180% FTP');
+  await expect(page.getByTestId('val-grade')).toContainText('+8.0');
+  await expect(page.getByTestId('val-trainer-grade')).toContainText('+4.0%');
+  await expect(page.getByTestId('hud-sensor-grade')).toHaveText('OVERRIDE');
+  await expect(page.getByTestId('val-steer')).toContainText('+18.0');
   await expect
     .poll(async () => {
       const text = await page.getByTestId('val-speed').innerText();
@@ -31,111 +128,279 @@ test('granular mock controls drive telemetry, grade override, Sterzo, and hotkey
     })
     .toBeGreaterThan(5);
 
-  // Enable grade override and set to +8%.
-  await page.locator('#mock-grade-override').check();
-  await page.locator('#mock-grade').fill('8');
-  await page.locator('#mock-grade').dispatchEvent('input');
-  await expect(page.getByTestId('val-grade')).toContainText('+8.0');
-  await expect(page.getByTestId('val-trainer-grade')).toContainText('+4.0%');
+  // LCD Map Page toggles cleanly with 0px CLS via outer bezel Map button.
+  const lcdHeightData = await page
+    .getByTestId('head-unit-lcd')
+    .evaluate((el) => el.getBoundingClientRect().height);
+  await expect(page.getByTestId('ride-minimap')).toBeHidden();
+  await page.getByTestId('btn-toggle-page').click();
+  await expect(page.getByTestId('btn-toggle-page')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('chin-page')).toHaveText('MAP');
+  await expect(page.getByTestId('ride-minimap')).toBeVisible();
+  await expect(page.getByTestId('lcd-map-hud-strip')).toBeVisible();
+  const lcdHeightMap = await page
+    .getByTestId('head-unit-lcd')
+    .evaluate((el) => el.getBoundingClientRect().height);
+  expect(Math.abs(lcdHeightMap - lcdHeightData)).toBeLessThanOrEqual(0.5);
+  await page.getByTestId('btn-toggle-page').click();
+  await expect(page.getByTestId('chin-page')).toHaveText('DATA');
+  await expect(page.getByTestId('ride-minimap')).toBeHidden();
 
-  // Steering slider + center button.
-  await page.locator('#mock-steer').fill('18');
-  await page.locator('#mock-steer').dispatchEvent('input');
-  await expect(page.getByTestId('val-steer')).toContainText('+18.0');
+  // Configurable Sterzo deadband, scaling factor, Steering Method & Direction on #settings.
+  await page.getByTestId('nav-settings').click();
+  await expect(page.getByTestId('sterzo-calibration')).not.toContainText('SET_VEHICLE_STEER_BIAS');
+  await expect(page.getByTestId('sterzo-calibration')).not.toContainText('pad LX');
+  await expect(page.getByTestId('pipe-status')).toBeHidden();
 
-  // Configurable Sterzo deadband & scaling factor affect live LX output.
   await page.locator('#mock-steer').fill('6');
   await page.locator('#mock-steer').dispatchEvent('input');
   await page.locator('#steer-deadband').fill('8');
   await page.locator('#steer-deadband').dispatchEvent('input');
-  await expect(page.getByTestId('val-steer')).toContainText('LX +0.00');
+  await page.getByTestId('nav-ride').click();
+  await expect(page.getByTestId('val-steer')).toHaveAttribute('data-steer-norm', '0.00');
+
+  await page.getByTestId('nav-settings').click();
   await page.locator('#steer-deadband').fill('1.5');
   await page.locator('#steer-deadband').dispatchEvent('input');
   await page.locator('#mock-steer').fill('18');
   await page.locator('#mock-steer').dispatchEvent('input');
   await page.locator('#steer-scale').fill('2');
   await page.locator('#steer-scale').dispatchEvent('input');
-  await expect(page.getByTestId('val-steer')).toContainText('LX +1.00');
+  await page.getByTestId('nav-ride').click();
+  await expect(page.getByTestId('val-steer')).toHaveAttribute('data-steer-norm', '1.00');
+
+  await page.getByTestId('nav-settings').click();
   await page.locator('#steer-scale').fill('1');
   await page.locator('#steer-scale').dispatchEvent('input');
-
   await page.getByRole('button', { name: 'Center 0°' }).click();
-  await expect(page.getByTestId('val-steer')).toContainText('+0.0');
 
-  // Granular mock toggling: disable FTMS only -> power drops to 0, drawer hides, HRM & Sterzo stay mocked.
-  await page.getByTestId('toggle-mock-ftms').uncheck();
+  // Steering method (Direct | Pipe | Both) & direction (Normal | Invert) segmented controls.
+  const segSteerMode = page.getByTestId('seg-steer-mode');
+  const segSteerInvert = page.getByTestId('seg-steer-invert');
+  await expect(segSteerMode.getByRole('button', { name: 'Direct' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await segSteerMode.getByRole('button', { name: 'Both' }).click();
+  await expect(segSteerMode.getByRole('button', { name: 'Both' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await expect(page.getByTestId('pipe-status')).toBeVisible();
+  await segSteerInvert.getByRole('button', { name: 'Invert' }).click();
+  await expect(segSteerInvert.getByRole('button', { name: 'Invert' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await segSteerInvert.getByRole('button', { name: 'Normal' }).click();
+  await segSteerMode.getByRole('button', { name: 'Direct' }).click();
+  await expect(page.getByTestId('pipe-status')).toBeHidden();
+
+  // Mutually exclusive Hardware | Mock toggling per sensor + Live All.
+  await page.getByTestId('seg-mode-ftms').getByRole('button', { name: 'Hardware' }).click();
   await expect(page.getByTestId('drawer-mock-ftms')).toBeHidden();
-  await expect(page.getByTestId('val-power')).toContainText('0');
-  await expect(page.getByTestId('toggle-mock-hrm')).toBeChecked();
-  await expect(page.getByTestId('toggle-mock-sterzo')).toBeChecked();
-  await expect(page.getByTestId('source-hrm')).toHaveText('MOCK');
-  await expect(page.getByTestId('source-sterzo')).toHaveText('MOCK');
+  await expect(page.getByTestId('btn-pair-ftms')).toBeVisible();
+  await expect(page.getByTestId('drawer-mock-hrm')).toBeVisible();
+  await expect(page.getByTestId('drawer-mock-sterzo')).toBeVisible();
 
-  // Disable HRM only -> HR becomes '--' while Sterzo remains mocked.
-  await page.getByTestId('toggle-mock-hrm').uncheck();
+  await page.getByTestId('seg-mode-hrm').getByRole('button', { name: 'Hardware' }).click();
   await expect(page.getByTestId('drawer-mock-hrm')).toBeHidden();
-  await expect(page.getByTestId('val-hr')).toContainText('--');
-  await expect(page.getByTestId('source-sterzo')).toHaveText('MOCK');
 
-  // Disable Sterzo via Live All, then restore via Mock All.
   await page.getByTestId('btn-live-all').click();
   await expect(page.getByTestId('drawer-mock-sterzo')).toBeHidden();
-  await expect(page.getByTestId('toggle-mock-sterzo')).not.toBeChecked();
+  await expect(page.getByTestId('drawer-mock-grade')).toBeHidden();
+  // No redundant scanning/grade subtitles; symmetrical per-row Scan Bridge + Pair WebBT alongside header Scan Bridge BLE.
+  await expect(page.locator('body')).not.toContainText('Scanning via native BLE');
+  await expect(page.locator('body')).not.toContainText('Live road slope from GTA VI');
+  await expect(page.getByTestId('btn-scan-ftms')).toBeVisible();
+  await expect(page.getByTestId('btn-scan-hrm')).toBeVisible();
+  await expect(page.getByTestId('btn-scan-sterzo')).toBeVisible();
+  await expect(page.getByTestId('btn-scan-ble')).toBeVisible();
 
+  await page.getByTestId('nav-ride').click();
+  await expect(page.getByTestId('val-power')).toContainText('0');
+  await expect(page.getByTestId('zone-tag')).toBeHidden();
+  await expect(page.getByTestId('val-hr')).toContainText('--');
+  await expect(page.locator('body')).not.toContainText('Searching for HRM');
+  await expect(page.getByTestId('val-steer')).toContainText('+0.0');
+  await expect(page.getByTestId('hud-sensor-ftms')).toHaveText('SCAN');
+  await expect(page.getByTestId('hud-sensor-ftms')).toHaveClass(/is-warn/);
+  await expect(page.getByTestId('hud-sensor-hrm')).toHaveText('SCAN');
+  await expect(page.getByTestId('hud-sensor-hrm')).toHaveClass(/is-warn/);
+  await expect(page.getByTestId('hud-sensor-sterzo')).toHaveText('SCAN');
+
+  // Restore Mock All & verify two-step Respawn Bike popover + 0-CLS Reset Ride on #ride.
+  await page.getByTestId('nav-settings').click();
   await page.getByTestId('btn-mock-all').click();
   await expect(page.getByTestId('drawer-mock-ftms')).toBeVisible();
   await expect(page.getByTestId('drawer-mock-hrm')).toBeVisible();
   await expect(page.getByTestId('drawer-mock-sterzo')).toBeVisible();
+  await page.getByRole('button', { name: 'Sprint 450W' }).click();
 
-  // In-game controls panel renders with expected buttons and bike model selector.
-  await expect(page.getByTestId('btn-spawn-bike')).toContainText('Spawn Bike (F11)');
-  await expect(page.locator('#bike-model')).toHaveValue('0');
-  await expect(page.getByTestId('btn-cycle-bike')).toBeVisible();
-  await expect(page.getByTestId('btn-toggle-override')).toContainText('Override (F12): ON');
-  await expect(page.getByTestId('btn-toggle-autopilot')).toContainText('Autopilot (]): OFF');
-  await expect(page.getByTestId('btn-toggle-hud')).toContainText('HUD (\\): ON');
+  await page.getByTestId('nav-ride').click();
 
-  // Steering method & invert controls update live.
-  await expect(page.locator('#steer-mode')).toHaveValue('native');
-  await page.locator('#steer-mode').selectOption('both');
-  await expect(page.locator('#steer-mode')).toHaveValue('both');
-  await page.locator('#invert-steer').check();
-  await expect(page.locator('#invert-steer')).toBeChecked();
-  await page.locator('#invert-steer').uncheck();
-  await page.locator('#steer-mode').selectOption('native');
+  // Wait for non-zero speed before opening on-screen Pause Menu.
+  await expect
+    .poll(async () => {
+      const text = await page.getByTestId('val-speed').innerText();
+      return Number.parseFloat(text);
+    })
+    .toBeGreaterThan(5);
 
-  // Units toggle switches speed, distance, and weight labels between metric and imperial.
-  await expect(page.getByTestId('btn-toggle-units')).toContainText('Units: Metric');
-  await page.getByTestId('btn-toggle-units').click();
-  await expect(page.getByTestId('btn-toggle-units')).toContainText('Units: Imperial');
-  await expect(page.getByTestId('val-speed')).toContainText('mph');
-  await expect(page.getByTestId('val-distance')).toContainText('mi');
+  const lcdHeightBeforePause = await page
+    .getByTestId('head-unit-lcd')
+    .evaluate((el) => el.getBoundingClientRect().height);
+
+  // Open on-screen Pause Menu via bezel Pause button (0px CLS).
+  await page.getByTestId('btn-toggle-pause').click();
+  await expect(page.getByTestId('lcd-pause-menu')).toBeVisible();
+  await expect(page.getByTestId('chin-page')).toHaveText('PAUSED');
+  await expect(page.getByTestId('btn-save-gpx')).toHaveAttribute('title', /active-session\.jsonl/);
+  await expect(page.getByTestId('btn-spawn-bike')).toHaveText('Respawn Bike');
+  const lcdHeightPause = await page
+    .getByTestId('head-unit-lcd')
+    .evaluate((el) => el.getBoundingClientRect().height);
+  expect(Math.abs(lcdHeightPause - lcdHeightBeforePause)).toBeLessThanOrEqual(0.5);
+
+  // Two-step inline Respawn Bike inside Pause Menu: open, pick model, Cancel/Escape/Confirm.
+  await page.getByTestId('btn-spawn-bike').click();
+  const respawnPanel = page.getByTestId('respawn-panel');
+  await expect(respawnPanel).toBeVisible();
+  await expect(respawnPanel.locator('[data-bike-model="0"]')).toHaveText('Tri-Bike');
+  await expect(respawnPanel.locator('[data-bike-model="1"]')).toHaveText('Scorcher (MTB)');
+  await respawnPanel.locator('[data-bike-model="1"]').click();
+  await expect(respawnPanel.locator('[data-bike-model="1"]')).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await respawnPanel.locator('[data-bike-model="0"]').click();
+  await page.getByTestId('btn-spawn-bike-cancel').click();
+  await expect(respawnPanel).toBeHidden();
+
+  await page.getByTestId('btn-spawn-bike').click();
+  await expect(respawnPanel).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(respawnPanel).toBeHidden();
+
+  await page.getByTestId('btn-spawn-bike').click();
+  await page.getByTestId('btn-spawn-bike-confirm').click();
+  await expect(respawnPanel).toBeHidden();
+
+  // Guarded 2-step Reset Ride inside Pause Menu with 0px row height shift.
+  const heightBeforeResetArm = await page
+    .getByTestId('pause-reset-row')
+    .evaluate((el) => el.getBoundingClientRect().height);
+
+  await page.getByTestId('btn-reset-ride').click();
+  await expect(page.getByTestId('btn-reset-ride-confirm')).toBeVisible();
+  await expect(page.getByTestId('btn-reset-ride-confirm')).toContainText('Discard');
+
+  const heightWhileResetArmed = await page
+    .getByTestId('pause-reset-row')
+    .evaluate((el) => el.getBoundingClientRect().height);
+  expect(Math.abs(heightWhileResetArmed - heightBeforeResetArm)).toBeLessThanOrEqual(0.5);
+
+  // Cancel aborts reset; Escape disarms reset.
+  await page.getByTestId('btn-reset-ride-cancel').click();
+  await expect(page.getByTestId('btn-reset-ride')).toBeVisible();
+  await page.getByTestId('btn-reset-ride').click();
+  await expect(page.getByTestId('btn-reset-ride-confirm')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('btn-reset-ride')).toBeVisible();
+
+  // Resume back to Data Page -> speed is still > 5.
+  await page.getByTestId('btn-pause-resume').click();
+  await expect(page.getByTestId('lcd-pause-menu')).toBeHidden();
+  expect(Number.parseFloat(await page.getByTestId('val-speed').innerText())).toBeGreaterThan(5);
+
+  // Coast to 0W, then open Pause Menu + arm & Confirm Reset -> speed returns to 0.0 km/h.
+  await page.getByTestId('nav-settings').click();
+  await page.getByRole('button', { name: 'Coast 0W' }).click();
+  await page.getByTestId('nav-ride').click();
+  await page.getByTestId('btn-toggle-pause').click();
+  await page.getByTestId('btn-reset-ride').click();
+  await page.getByTestId('btn-reset-ride-confirm').click();
+  await expect(page.getByTestId('btn-reset-ride')).toBeVisible();
+  await page.getByTestId('btn-pause-resume').click();
+  await expect(page.getByTestId('val-speed')).toContainText('0.0');
+
+  // Combined #settings view: Sensors + Physics & Trainer + Preferences & Autosteer (no config path inside Preferences card).
+  await page.getByTestId('nav-settings').click();
+  await expect.poll(() => page.evaluate(() => window.location.hash)).toBe('#settings');
+  await expect(page.locator('body')).not.toContainText('Autopilot');
+  await expect(
+    page.locator('section[aria-label="Preferences and autosteer settings"]'),
+  ).not.toContainText('config.toml');
+
+  await expect(page.locator('#ftp-w')).toHaveValue('250');
+  await expect(page.getByTestId('val-ftp-wkg')).toContainText('3.33 W/kg');
+  await page.locator('#ftp-w').focus();
+  await page.locator('#ftp-w').fill('300');
+  await page.locator('#ftp-w').dispatchEvent('change');
+  await page.locator('#ftp-w').blur();
+  await expect(page.locator('#ftp-w')).toHaveValue('300');
+  await expect(page.getByTestId('val-ftp-wkg')).toContainText('4.00 W/kg');
+  await page.locator('#ftp-w').focus();
+  await page.locator('#ftp-w').fill('250');
+  await page.locator('#ftp-w').dispatchEvent('change');
+  await page.locator('#ftp-w').blur();
+  await expect(page.locator('#ftp-w')).toHaveValue('250');
+
+  // Segmented Display Units switches weight labels in #settings and speed/distance units in #ride.
+  const segUnits = page.getByTestId('seg-units');
+  await expect(segUnits.getByRole('button', { name: 'Metric' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await segUnits.getByRole('button', { name: 'Imperial' }).click();
+  await expect(segUnits.getByRole('button', { name: 'Imperial' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
   await expect(page.locator('label[for="rider-weight"]')).toHaveText('Rider (lb)');
   await expect(page.locator('label[for="bike-weight"]')).toHaveText('Bike (lb)');
-  await page.getByTestId('btn-toggle-units').click();
-  await expect(page.getByTestId('btn-toggle-units')).toContainText('Units: Metric');
-  await expect(page.getByTestId('val-speed')).toContainText('km/h');
-  await expect(page.getByTestId('val-distance')).toContainText('km');
+  await page.getByTestId('nav-ride').click();
+  await expect(page.getByTestId('val-speed')).toContainText('mph');
+  await expect(page.getByTestId('val-distance')).toContainText('mi');
+
+  await page.getByTestId('nav-settings').click();
+  await segUnits.getByRole('button', { name: 'Metric' }).click();
+  await expect(segUnits.getByRole('button', { name: 'Metric' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
   await expect(page.locator('label[for="rider-weight"]')).toHaveText('Rider (kg)');
   await expect(page.locator('label[for="bike-weight"]')).toHaveText('Bike (kg)');
 
-  // Autopilot mode selector switches between native AI and road follower.
-  await expect(page.locator('#autopilot-mode')).toHaveValue('native_ai');
-  await page.locator('#autopilot-mode').selectOption('road_follower');
-  await expect(page.locator('#autopilot-mode')).toHaveValue('road_follower');
-  await page.locator('#autopilot-mode').selectOption('native_ai');
-  await expect(page.locator('#autopilot-mode')).toHaveValue('native_ai');
+  // Segmented Autosteer Mode switches cleanly.
+  const segAutosteerMode = page.getByTestId('seg-autosteer-mode');
+  await expect(segAutosteerMode.getByRole('button', { name: 'Native AI' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await segAutosteerMode.getByRole('button', { name: 'Road Follower' }).click();
+  await expect(segAutosteerMode.getByRole('button', { name: 'Road Follower' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await segAutosteerMode.getByRole('button', { name: 'Native AI' }).click();
+  await expect(segAutosteerMode.getByRole('button', { name: 'Native AI' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
 
-  // Reset ride returns speed to 0.0 km/h.
-  await page.getByRole('button', { name: 'Coast 0W' }).click();
-  await page.getByRole('button', { name: 'Reset Ride' }).click();
-  await expect(page.getByTestId('val-speed')).toContainText('0.0');
+  // Reload preserves URL hash tab without localStorage.
+  await page.reload();
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.locator('#ftp-w')).toBeVisible();
 
-  // Native <dialog> hotkeys modal opens, shows non-numpad bracket keys, and closes cleanly.
+  // Native <dialog> hotkeys modal shows autosteer and humanized bike names.
   await page.getByRole('button', { name: 'Hotkeys' }).click();
   const dialog = page.getByRole('dialog');
   await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText('Cycle model');
+  await expect(dialog).toContainText('Tri-Bike');
+  await expect(dialog).toContainText('Toggle autosteer');
+  await expect(dialog).not.toContainText('autopilot');
   await expect(dialog).toContainText('\\');
   await expect(dialog).not.toContainText('NumPad');
   await page.getByRole('button', { name: 'Close' }).click();
@@ -283,11 +548,9 @@ test('Web Bluetooth pairs FTMS (with 0x11 writeback), HRM, and Sterzo handshake'
           write: true,
           writeKey: 'sterzo_cp',
           onWrite(arr) {
-            // Respond to handshake start [0x03, 0x10] with challenge 0x1234.
             if (arr[0] === 0x03 && arr[1] === 0x10) {
               queueMicrotask(() => emitters.sterzo_cp_read?.([0x03, 0x10, 0x34, 0x12]));
             }
-            // Confirm challenge reply [0x03, 0x11, lo, hi].
             if (arr[0] === 0x03 && arr[1] === 0x11) {
               queueMicrotask(() => emitters.sterzo_cp_read?.([0x03, 0x11]));
             }
@@ -314,15 +577,15 @@ test('Web Bluetooth pairs FTMS (with 0x11 writeback), HRM, and Sterzo handshake'
     window.__fakeBle = { writes, emitters, devices };
   });
 
-  await page.goto('/');
+  await page.goto('/#sensors');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
-  await page.getByTestId('btn-mock-all').click();
+  // Switch to Hardware mode to reveal WebBT pairing buttons.
+  await page.getByTestId('btn-live-all').click();
 
-  // Pair FTMS -> auto-unmocks FTMS, streams power/cadence, writes grade 0x11.
+  // Pair FTMS -> streams power/cadence, writes grade 0x11.
   await page.getByTestId('btn-pair-ftms').click();
   await expect(page.getByTestId('btn-disconnect-ftms')).toBeVisible();
   await expect(page.getByTestId('source-ftms')).toHaveText('WEBBT');
-  await expect(page.getByTestId('toggle-mock-ftms')).not.toBeChecked();
 
   await page.evaluate(() => {
     // 320 W, 94 RPM (188 * 0.5), 36.00 km/h (3600 * 0.01)
@@ -339,12 +602,9 @@ test('Web Bluetooth pairs FTMS (with 0x11 writeback), HRM, and Sterzo handshake'
       0x01,
     ]);
   });
-  await expect(page.getByTestId('val-power')).toContainText('320');
-  await expect(page.getByTestId('val-cadence')).toContainText('94');
 
   // Enable grade override -> +6% raw * 0.5 slope scale = +3.0% trainer grade (300 in 0x11 frame).
-  // Bridge computes cw = round(0.5 * CdA(0.40) * rho(1.225) * 100) = 25, crr = 0.004 -> 40.
-  await page.locator('#mock-grade-override').check();
+  await page.getByTestId('seg-grade-mode').getByRole('button', { name: 'Override' }).click();
   await page.locator('#mock-grade').fill('6');
   await page.locator('#mock-grade').dispatchEvent('input');
   await expect
@@ -359,6 +619,7 @@ test('Web Bluetooth pairs FTMS (with 0x11 writeback), HRM, and Sterzo handshake'
       }),
     )
     .toEqual([0x11, 0, 0, 0x2c, 0x01, 40, 25]);
+  await page.getByTestId('seg-grade-mode').getByRole('button', { name: 'Live' }).click();
 
   // Pair HRM -> drives live heart rate independently.
   await page.getByTestId('btn-pair-hrm').click();
@@ -367,7 +628,6 @@ test('Web Bluetooth pairs FTMS (with 0x11 writeback), HRM, and Sterzo handshake'
     // @ts-ignore
     window.__fakeBle.emitters.hrm_data([0x00, 162]);
   });
-  await expect(page.getByTestId('val-hr')).toContainText('162');
 
   // Pair Sterzo -> completes challenge-response handshake and drives steering angle.
   await page.getByTestId('btn-pair-sterzo').click();
@@ -381,7 +641,6 @@ test('Web Bluetooth pairs FTMS (with 0x11 writeback), HRM, and Sterzo handshake'
     )
     .toEqual([
       [0x03, 0x10],
-      // sterzoChallengeReply(0x1234) == 0xB2C3 (LE: [0xC3, 0xB2])
       [0x03, 0x11, 0xc3, 0xb2],
       [0x02, 0x02],
     ]);
@@ -392,9 +651,21 @@ test('Web Bluetooth pairs FTMS (with 0x11 writeback), HRM, and Sterzo handshake'
     // @ts-ignore
     window.__fakeBle.emitters.sterzo_angle(Array.from(new Uint8Array(buf)));
   });
-  await expect(page.getByTestId('val-steer')).toContainText('-12.5');
 
-  // Disconnect FTMS -> returns to IDLE and stops being WEBBT.
+  // Jump to #ride and verify live values + quiet-dark silent nominal state (zero HUD status tokens!).
+  await page.getByTestId('nav-ride').click();
+  await expect(page.getByTestId('val-power')).toContainText('320');
+  await expect(page.getByTestId('val-cadence')).toContainText('94');
+  await expect(page.getByTestId('val-hr')).toContainText('162');
+  await expect(page.getByTestId('val-steer')).toContainText('-12.5');
+  await expect(page.getByTestId('hud-sensor-ftms')).toBeHidden();
+  await expect(page.getByTestId('hud-sensor-hrm')).toBeHidden();
+  await expect(page.getByTestId('hud-sensor-sterzo')).toBeHidden();
+  await expect(page.getByTestId('hud-sensor-grade')).toBeHidden();
+  await expect(page.getByTestId('nav-sensors-led')).toHaveAttribute('data-state', 'nominal');
+
+  // Disconnect FTMS -> returns to Hardware Pair button and stops being WEBBT.
+  await page.getByTestId('nav-settings').click();
   await page.getByTestId('btn-disconnect-ftms').click();
   await expect(page.getByTestId('btn-pair-ftms')).toBeVisible();
   await expect(page.getByTestId('source-ftms')).not.toHaveText('WEBBT');
@@ -410,7 +681,9 @@ test('insecure context shows Web Bluetooth notice and disables Pair buttons', as
     });
   });
 
-  await page.goto('/');
+  await page.goto('/#settings');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await page.getByTestId('btn-live-all').click();
   await expect(page.getByTestId('webbt-notice')).toContainText('HTTPS');
   await expect(page.getByTestId('btn-pair-ftms')).toBeDisabled();
   await expect(page.getByTestId('btn-pair-hrm')).toBeDisabled();
@@ -420,34 +693,126 @@ test('insecure context shows Web Bluetooth notice and disables Pair buttons', as
 test('responsive viewports have no horizontal overflow and capture screenshots', async ({
   page,
 }) => {
-  await page.goto('/');
+  await page.addInitScript(() => {
+    // Use deterministic offline SVG basemap during automated screenshot runs.
+    // @ts-ignore
+    window.__forceSvgMap = true;
+  });
+
+  await page.goto('/#settings');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
   await page.getByTestId('btn-mock-all').click();
   await page.getByRole('button', { name: 'Sprint 450W' }).click();
-  await page.locator('#mock-grade-override').check();
+  await page.getByTestId('seg-grade-mode').getByRole('button', { name: 'Override' }).click();
   await page.locator('#mock-grade').fill('7.5');
   await page.locator('#mock-grade').dispatchEvent('input');
   await page.locator('#mock-steer').fill('14');
   await page.locator('#mock-steer').dispatchEvent('input');
+
+  // Capture #ride across desktop, tablet, and mobile viewports.
+  await page.getByTestId('nav-ride').click();
   await expect(page.getByTestId('val-power')).toContainText('450');
 
-  const viewports = [
-    { name: 'desktop', width: 1280, height: 800 },
-    { name: 'tablet', width: 820, height: 900 },
-    { name: 'mobile', width: 390, height: 844 },
+  const rideViewports = [
+    { name: 'ride-desktop', width: 1280, height: 800 },
+    { name: 'ride-tablet', width: 820, height: 900 },
+    { name: 'ride-mobile', width: 390, height: 844 },
   ];
 
-  for (const vp of viewports) {
+  let rideDesktopHeaderH = 0;
+
+  for (const vp of rideViewports) {
     await page.setViewportSize({ width: vp.width, height: vp.height });
     await page.waitForTimeout(150);
-    const overflow = await page.evaluate(
-      () => document.documentElement.scrollWidth - window.innerWidth,
-    );
-    expect(overflow, `${vp.name} horizontal overflow`).toBeLessThanOrEqual(0);
+    const metrics = await page.evaluate(() => ({
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+      scrollHeight: document.documentElement.scrollHeight,
+      headerHeight: document.querySelector('header.topbar')?.getBoundingClientRect().height ?? 0,
+      powerRowHeight:
+        document.querySelector('.lcd-band .band-label-row')?.getBoundingClientRect().height ?? 0,
+    }));
+    expect(metrics.overflow, `${vp.name} horizontal overflow`).toBeLessThanOrEqual(0);
+    expect(
+      metrics.powerRowHeight,
+      `${vp.name} POWER label row stays single line`,
+    ).toBeLessThanOrEqual(22);
+    if (vp.name === 'ride-desktop') {
+      rideDesktopHeaderH = metrics.headerHeight;
+      expect(metrics.scrollHeight, 'desktop #ride fits above the fold').toBeLessThanOrEqual(800);
+    }
+    if (vp.name === 'ride-mobile') {
+      expect(metrics.headerHeight, 'mobile topbar stays compact').toBeLessThanOrEqual(108);
+      expect(metrics.scrollHeight, 'mobile #ride fits single viewport').toBeLessThanOrEqual(844);
+    }
     await page.screenshot({
-      path: `${SCREENSHOT_DIR}\\gtbikevi-${vp.name}.png`,
+      path: `${SCREENSHOT_DIR}/gtbikevi-${vp.name}.png`,
       fullPage: true,
     });
+  }
+
+  // Capture #ride Map Page and Pause Menu screenshots on desktop (1280x800).
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.getByTestId('btn-toggle-page').click();
+  await expect(page.getByTestId('ride-minimap')).toBeVisible();
+  await page.waitForTimeout(150);
+  await page.screenshot({
+    path: `${SCREENSHOT_DIR}/gtbikevi-ride-map-desktop.png`,
+    fullPage: true,
+  });
+  await page.getByTestId('btn-toggle-pause').click();
+  await expect(page.getByTestId('lcd-pause-menu')).toBeVisible();
+  await page.waitForTimeout(150);
+  await page.screenshot({
+    path: `${SCREENSHOT_DIR}/gtbikevi-ride-pause-desktop.png`,
+    fullPage: true,
+  });
+  await page.getByTestId('btn-toggle-pause').click();
+  await page.getByTestId('btn-toggle-page').click();
+
+  // Capture #routes and #settings on desktop, tablet, and mobile with zero horizontal overflow.
+  for (const tab of ['routes', 'settings']) {
+    await page.getByTestId(`nav-${tab}`).click();
+    for (const vp of [
+      { name: `${tab}-desktop`, width: 1280, height: 800 },
+      { name: `${tab}-tablet`, width: 820, height: 900 },
+      { name: `${tab}-mobile`, width: 390, height: 844 },
+    ]) {
+      await page.setViewportSize({ width: vp.width, height: vp.height });
+      await page.waitForTimeout(150);
+      const metrics = await page.evaluate(() => {
+        const frame = document.querySelector('[data-testid="routes-map-frame"]');
+        const rect = frame?.getBoundingClientRect();
+        return {
+          overflow: document.documentElement.scrollWidth - window.innerWidth,
+          scrollHeight: document.documentElement.scrollHeight,
+          headerHeight:
+            document.querySelector('header.topbar')?.getBoundingClientRect().height ?? 0,
+          mapWidth: rect?.width ?? 0,
+          mapHeight: rect?.height ?? 0,
+        };
+      });
+      expect(metrics.overflow, `${vp.name} horizontal overflow`).toBeLessThanOrEqual(0);
+      if (vp.name === 'routes-desktop') {
+        expect(metrics.mapWidth, 'desktop #routes map fills viewport width').toBeGreaterThanOrEqual(
+          1200,
+        );
+        expect(
+          metrics.mapHeight,
+          'desktop #routes map fills viewport height',
+        ).toBeGreaterThanOrEqual(650);
+        expect(metrics.scrollHeight, 'desktop #routes has zero outer scroll').toBeLessThanOrEqual(
+          800,
+        );
+        expect(
+          Math.abs(metrics.headerHeight - rideDesktopHeaderH),
+          'topbar height matches #ride',
+        ).toBeLessThanOrEqual(1);
+      }
+      await page.screenshot({
+        path: `${SCREENSHOT_DIR}/gtbikevi-${vp.name}.png`,
+        fullPage: true,
+      });
+    }
   }
 });
 
@@ -468,13 +833,15 @@ test('interactive Bridge BLE scan and pick synchronizes across multiple web clie
     });
   }
 
-  await pageA.goto('/');
-  await pageB.goto('/');
+  await pageA.goto('/#sensors');
+  await pageB.goto('/#sensors');
 
   await expect(pageA.getByTestId('ws-status')).toHaveText('CONNECTED');
   await expect(pageB.getByTestId('ws-status')).toHaveText('CONNECTED');
   await expect(pageA.getByTestId('client-count')).toHaveText('2 CLIENTS');
   await expect(pageB.getByTestId('client-count')).toHaveText('2 CLIENTS');
+
+  await pageA.getByTestId('btn-live-all').click();
 
   // Client A scans Bridge BLE -> both clients see the discovered peripherals.
   await pageA.getByTestId('btn-scan-ble').click();
@@ -484,58 +851,51 @@ test('interactive Bridge BLE scan and pick synchronizes across multiple web clie
   await expect(pageA.getByTestId('ble-device-sim-polar')).toBeVisible();
   await expect(pageA.getByTestId('ble-device-sim-sterzo')).toBeVisible();
 
-  // Capture desktop & mobile screenshots with scan tray open.
-  await pageA.setViewportSize({ width: 1280, height: 800 });
-  await pageA.waitForTimeout(150);
-  await pageA.screenshot({
-    path: `${SCREENSHOT_DIR}\\gtbikevi-ble-scan-desktop.png`,
-    fullPage: true,
-  });
-  await pageA.setViewportSize({ width: 390, height: 844 });
-  await pageA.waitForTimeout(150);
-  const mobileOverflow = await pageA.evaluate(
-    () => document.documentElement.scrollWidth - window.innerWidth,
-  );
-  expect(mobileOverflow, 'mobile scan tray horizontal overflow').toBeLessThanOrEqual(0);
-  await pageA.screenshot({
-    path: `${SCREENSHOT_DIR}\\gtbikevi-ble-scan-mobile.png`,
-    fullPage: true,
-  });
-  await pageA.setViewportSize({ width: 1280, height: 800 });
-
   // Client A connects Wahoo KICKR CORE (FTMS) and Polar H10 (HRM) via native bridge BLE.
   await pageA.getByTestId('btn-connect-native-ftms-sim-kickr').click();
   await pageA.getByTestId('btn-connect-native-hrm-sim-polar').click();
 
   for (const p of [pageA, pageB]) {
     await expect(p.getByTestId('source-ftms')).toHaveText('NATIVE');
-    await expect(p.getByTestId('meta-ftms')).toContainText('Wahoo KICKR CORE');
-    await expect(p.getByTestId('val-power')).toContainText('275');
-    await expect(p.getByTestId('val-cadence')).toContainText('90');
+    await expect(p.getByTestId('meta-ftms')).toHaveText('Wahoo KICKR CORE');
+    await expect(p.getByTestId('btn-switch-native-ftms')).toBeVisible();
     await expect(p.getByTestId('btn-disconnect-native-ftms')).toBeVisible();
 
     await expect(p.getByTestId('source-hrm')).toHaveText('NATIVE');
-    await expect(p.getByTestId('meta-hrm')).toContainText('Polar H10');
-    await expect(p.getByTestId('val-hr')).toContainText('154');
+    await expect(p.getByTestId('meta-hrm')).toHaveText('Polar H10');
+    await expect(p.getByTestId('btn-switch-native-hrm')).toBeVisible();
   }
 
-  // Client B clears the scan tray -> clears on Client A too.
+  // Client B checks #ride -> sees live native telemetry + silent nominal HUD tokens.
+  await pageB.getByTestId('nav-ride').click();
+  await expect(pageB.getByTestId('val-power')).toContainText('275');
+  await expect(pageB.getByTestId('val-cadence')).toContainText('90');
+  await expect(pageB.getByTestId('val-hr')).toContainText('154');
+  await expect(pageB.getByTestId('hud-sensor-ftms')).toBeHidden();
+  await expect(pageB.getByTestId('hud-sensor-hrm')).toBeHidden();
+
+  // Client B returns to #settings and clears the scan tray -> clears on Client A too.
+  await pageB.getByTestId('nav-settings').click();
   await pageB.getByTestId('btn-clear-scan').click();
   await expect(pageA.getByTestId('ble-scan-tray')).toBeHidden();
 
-  // Client B disconnects native FTMS -> both clients return to IDLE with Auto-Scan and 0 W.
+  // Client B disconnects native FTMS -> both clients return to IDLE with Auto-Scan (OFF on #ride).
   await pageB.getByTestId('btn-disconnect-native-ftms').click();
   for (const p of [pageA, pageB]) {
     await expect(p.getByTestId('source-ftms')).toHaveText('IDLE');
     await expect(p.getByTestId('btn-native-auto-ftms')).toBeVisible();
-    await expect(p.getByTestId('val-power')).toContainText('0');
   }
+  await pageA.getByTestId('nav-ride').click();
+  await expect(pageA.getByTestId('hud-sensor-ftms')).toHaveText('OFF');
+  await expect(pageA.getByTestId('hud-sensor-ftms')).toHaveClass(/is-off/);
+  await pageA.getByTestId('nav-settings').click();
 
   // Client B enables Mock Sterzo and sets +18° -> Client A mirrors immediately.
-  await pageB.getByTestId('toggle-mock-sterzo').check();
+  await pageB.getByTestId('seg-mode-sterzo').getByRole('button', { name: 'Mock' }).click();
   await pageB.locator('#mock-steer').fill('18');
   await pageB.locator('#mock-steer').dispatchEvent('input');
   await expect(pageA.getByTestId('drawer-mock-sterzo')).toBeVisible();
+  await pageA.getByTestId('nav-ride').click();
   await expect(pageA.getByTestId('val-steer')).toContainText('+18.0');
 
   await ctxA.close();
@@ -615,20 +975,21 @@ test('multi-client WebBT ownership, remote release, and tab-close cleanup', asyn
     window.__mcBle = { dev, bikeData };
   });
 
-  await pageA.goto('/');
-  await pageB.goto('/');
+  await pageA.goto('/#sensors');
+  await pageB.goto('/#sensors');
   await expect(pageA.getByTestId('client-count')).toHaveText('2 CLIENTS');
   await expect(pageB.getByTestId('client-count')).toHaveText('2 CLIENTS');
+  await pageA.getByTestId('btn-live-all').click();
 
   // Client A pairs FTMS via WebBT.
   await pageA.getByTestId('btn-pair-ftms').click();
   await expect(pageA.getByTestId('source-ftms')).toHaveText('WEBBT');
-  await expect(pageA.getByTestId('meta-ftms')).toContainText('this browser');
+  await expect(pageA.getByTestId('meta-ftms')).toContainText('this tab');
   await expect(pageA.getByTestId('btn-disconnect-ftms')).toBeVisible();
 
-  // Client B sees ownership belongs to another client and shows Release button.
+  // Client B sees ownership belongs to another tab and shows Release button.
   await expect(pageB.getByTestId('source-ftms')).toHaveText('WEBBT');
-  await expect(pageB.getByTestId('meta-ftms')).toContainText('another client');
+  await expect(pageB.getByTestId('meta-ftms')).toContainText('another tab');
   await expect(pageB.getByTestId('btn-release-webbt-ftms')).toBeVisible();
 
   // Client B clicks Release -> Client A drops GATT cleanly and stays released.
@@ -654,5 +1015,385 @@ test('multi-client WebBT ownership, remote release, and tab-close cleanup', asyn
 
   await ctxA.close();
   await ctxB.close();
+  expect(errors).toEqual([]);
+});
+
+test('Routes builder, snap/save/activate/delete, Course-Mode distance cell, and egocentric minimap', async ({
+  page,
+}) => {
+  /** @type {string[]} */
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      errors.push(msg.text());
+    }
+  });
+
+  await page.addInitScript(() => {
+    // Force deterministic interactive SVG basemap fallback so headless E2E has zero external tile flakiness.
+    // @ts-ignore
+    window.__forceSvgMap = true;
+  });
+
+  await page.goto('/#routes');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('routes-svg-map')).toBeVisible();
+  await expect(page.locator('body')).not.toContainText('NODES');
+  await expect(page.getByTestId('route-profile-chart')).toBeHidden();
+
+  // Click three points on the full-bleed interactive map to build and snap a route.
+  const mapEl = page.locator('.routes-svg-canvas');
+  const box = await mapEl.boundingBox();
+  expect(box).not.toBeNull();
+  if (box) {
+    expect(box.width).toBeGreaterThanOrEqual(1200);
+    expect(box.height).toBeGreaterThanOrEqual(650);
+    await page.mouse.click(box.x + box.width * 0.38, box.y + box.height * 0.42);
+    await page.mouse.click(box.x + box.width * 0.52, box.y + box.height * 0.48);
+    await page.mouse.click(box.x + box.width * 0.62, box.y + box.height * 0.56);
+  }
+
+  await expect(page.getByTestId('route-profile-stats')).toBeVisible();
+  await expect(page.getByTestId('course-points-list')).toBeVisible();
+  await expect(page.getByTestId('course-point-0')).toContainText('Start');
+  await expect(page.getByTestId('course-point-2')).toContainText('Finish');
+
+  // Exercise Course Points reorder and single-point removal.
+  await page.getByTestId('btn-point-up-2').click();
+  await page.getByTestId('btn-point-remove-1').click();
+  await expect(page.getByTestId('course-point-2')).toHaveCount(0);
+  await expect(page.getByTestId('course-point-1')).toContainText('Finish');
+
+  // Toggle Loop and Reverse switches cleanly.
+  await page.getByTestId('seg-route-loop').getByRole('button', { name: 'Loop' }).click();
+  await expect(
+    page.getByTestId('seg-route-loop').getByRole('button', { name: 'Loop' }),
+  ).toHaveAttribute('aria-pressed', 'true');
+  await page.getByTestId('seg-route-reverse').getByRole('button', { name: 'Reverse' }).click();
+  await expect(
+    page.getByTestId('seg-route-reverse').getByRole('button', { name: 'Reverse' }),
+  ).toHaveAttribute('aria-pressed', 'true');
+
+  // Name the draft -> verify it survives switching to #ride and back AND full page reload!
+  await page.getByTestId('input-route-name').fill('Vice Beach Test Loop');
+  await page.getByTestId('nav-ride').click();
+  await expect(page.getByTestId('val-power')).toBeVisible();
+  await page.getByTestId('nav-routes').click();
+  await expect(page.getByTestId('input-route-name')).toHaveValue('Vice Beach Test Loop');
+  await expect(page.getByTestId('course-point-0')).toContainText('Start');
+  await expect(page.getByTestId('course-point-1')).toContainText('Finish');
+  await expect(page.getByTestId('route-profile-stats')).toBeVisible();
+
+  await page.reload();
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('input-route-name')).toHaveValue('Vice Beach Test Loop');
+  await expect(page.getByTestId('course-point-0')).toContainText('Start');
+  await expect(page.getByTestId('course-point-1')).toContainText('Finish');
+  await expect(page.getByTestId('route-profile-stats')).toBeVisible();
+
+  // Save the route -> appears in Saved Routes selector with 2D shape silhouette.
+  await page.getByTestId('btn-route-save').click();
+  await expect(page.getByTestId('saved-routes-list')).toContainText('Vice Beach Test Loop');
+  await expect(page.locator('.route-shape-thumb').first()).toBeVisible();
+
+  // Start the route -> shows Course-Mode Distance Cell on #ride Data Page and full-LCD minimap on Map Page.
+  const startBtn = page.locator('[data-testid^="btn-route-start-"]').first();
+  await startBtn.click();
+  await expect(page.getByTestId('routes-active-banner')).toContainText('Vice Beach Test Loop');
+
+  await page.getByTestId('nav-ride').click();
+  await expect(page.getByTestId('hud-route-name')).toHaveText('Vice Beach Test Loop');
+  await expect(page.getByTestId('val-distance-left')).toContainText('left');
+  await expect(page.getByTestId('val-route-wp')).toContainText('WP 1/');
+  await expect(page.getByTestId('val-route-wp')).toContainText('LOOP');
+  await expect(page.getByTestId('course-sparkline')).toBeVisible();
+
+  // Flip LCD to Map Page -> egocentric minimap fills LCD with live route overlay strip.
+  await page.getByTestId('btn-toggle-page').click();
+  await expect(page.getByTestId('ride-minimap')).toBeVisible();
+  await expect(page.getByTestId('lcd-map-hud-strip')).toContainText('WP 1/');
+  await page.getByTestId('btn-toggle-page').click();
+  await expect(page.getByTestId('ride-minimap')).toBeHidden();
+
+  // Verify zero horizontal overflow on Course-Mode #ride at 390x844 mobile.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(100);
+  const mobileOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  expect(mobileOverflow).toBeLessThanOrEqual(0);
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  // Stop the route directly from the #ride Head Unit.
+  await page.getByTestId('btn-hud-stop-route').click();
+  await expect(page.getByTestId('hud-route-name')).toBeHidden();
+
+  // Return to #routes and exercise 2-step guarded Delete.
+  await page.getByTestId('nav-routes').click();
+  const deleteBtn = page.locator('[data-testid^="btn-route-delete-"]').first();
+  await deleteBtn.click();
+  const cancelBtn = page.locator('[data-testid^="btn-route-delete-cancel-"]').first();
+  await expect(cancelBtn).toBeVisible();
+  await cancelBtn.click();
+  await expect(page.getByTestId('saved-routes-list')).toContainText('Vice Beach Test Loop');
+
+  await deleteBtn.click();
+  const confirmBtn = page.locator('[data-testid^="btn-route-delete-confirm-"]').first();
+  await confirmBtn.click();
+  await expect(page.getByTestId('saved-routes-empty')).toBeVisible();
+
+  // Clicking Clear explicitly wipes the persisted draft route and removes localStorage key.
+  await page.getByTestId('btn-route-clear').click();
+  await expect(page.getByTestId('course-points-list')).toHaveCount(0);
+  await expect(page.getByTestId('route-profile-chart')).toBeHidden();
+  const storedDraft = await page.evaluate(() =>
+    window.localStorage.getItem('gtbikevi.routeDraft.v1'),
+  );
+  expect(storedDraft).toBeNull();
+
+  expect(errors).toEqual([]);
+});
+
+test('Routes drag anchor then click appends third point cleanly', async ({ page }) => {
+  /** @type {string[]} */
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      errors.push(msg.text());
+    }
+  });
+
+  await page.addInitScript(() => {
+    // @ts-ignore
+    window.__forceSvgMap = true;
+  });
+
+  await page.goto('/#routes');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('routes-svg-map')).toBeVisible();
+
+  const mapEl = page.locator('.routes-svg-canvas');
+  const box = await mapEl.boundingBox();
+  expect(box).not.toBeNull();
+  if (!box) return;
+
+  // Plot 2 points on the map.
+  await page.mouse.click(box.x + box.width * 0.4, box.y + box.height * 0.44);
+  await page.mouse.click(box.x + box.width * 0.56, box.y + box.height * 0.5);
+  await expect(page.getByTestId('course-point-0')).toBeVisible();
+  await expect(page.getByTestId('course-point-1')).toBeVisible();
+  await expect(page.getByTestId('course-point-2')).toHaveCount(0);
+
+  // Drag point 1 (index 0) to a new position and verify it actually moved.
+  const handle0 = page.locator('.svg-anchor-handle').first();
+  const beforeTransform = await handle0.getAttribute('transform');
+  const hBox = await handle0.boundingBox();
+  expect(hBox).not.toBeNull();
+  if (!hBox) return;
+
+  const startX = hBox.x + hBox.width / 2;
+  const startY = hBox.y + hBox.height / 2;
+  await page.mouse.move(startX, startY);
+  await page.mouse.down();
+  await page.mouse.move(startX - 48, startY - 36, { steps: 5 });
+  await page.mouse.up();
+
+  await expect.poll(() => handle0.getAttribute('transform')).not.toBe(beforeTransform);
+
+  // Wait past the 80 ms just-committed cooldown, then click the map to append point 3.
+  await page.waitForTimeout(120);
+  await page.mouse.click(box.x + box.width * 0.66, box.y + box.height * 0.58);
+  await expect(page.getByTestId('course-point-2')).toBeVisible();
+  await expect(page.getByTestId('course-point-2')).toContainText('Finish');
+
+  expect(errors).toEqual([]);
+});
+
+test('Routes road-graph overlay toggle caches payload, shows legend, and renders surface breakdown', async ({
+  page,
+}) => {
+  /** @type {string[]} */
+  const errors = [];
+  let roadsFetches = 0;
+
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      errors.push(msg.text());
+    }
+  });
+
+  await page.addInitScript(() => {
+    // @ts-ignore
+    window.__forceSvgMap = true;
+  });
+
+  await page.route('**/api/map/roads', async (route) => {
+    roadsFetches += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        has_meta: true,
+        classes: ['paved', 'highway', 'dirt', 'tunnel', 'rail'],
+        lines: {
+          paved: [[-4000, -1000, -1000, 1000, 500, 1200]],
+          highway: [[-6000, 0, -2000, 2000]],
+          dirt: [[-3000, -2000, -500, -500]],
+          tunnel: [[-1000, 1000, 200, 1100]],
+          rail: [[-5000, -2500, 1000, -2500]],
+        },
+      }),
+    });
+  });
+
+  await page.route('**/api/routes/snap', async (route) => {
+    const req = route.request().postDataJSON();
+    const anchors = Array.isArray(req?.anchors) ? req.anchors : [];
+    const mapped = anchors.map(
+      (/** @type {{ x: number; y: number }} */ a, /** @type {number} */ i) => ({
+        x: a.x,
+        y: a.y,
+        z: 10 + i * 25,
+      }),
+    );
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        anchors: mapped,
+        waypoints: mapped.map((/** @type {{ x: number; y: number; z: number }} */ p) => ({
+          x: p.x,
+          y: p.y,
+          z: p.z,
+          radius_m: 18,
+        })),
+        geometry: mapped,
+        total_distance_m: 1000,
+        elev_gain_m: 25,
+        profile_samples: [20, 220],
+        surface: {
+          paved_m: 680,
+          highway_m: 80,
+          dirt_m: 240,
+          tunnel_m: 0,
+          rail_m: 0,
+        },
+        surface_spans: [
+          { start_m: 0, end_m: 680, class: 0 },
+          { start_m: 680, end_m: 920, class: 2 },
+          { start_m: 920, end_m: 1000, class: 1 },
+        ],
+        snapped_to_graph: true,
+      }),
+    });
+  });
+
+  await page.route('**/api/routes', async (route) => {
+    if (route.request().method() !== 'GET') {
+      await route.continue();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        active_id: null,
+        graph_loaded: true,
+        routes: [
+          {
+            id: 'surf-demo',
+            name: 'Coastal Gravel Mix',
+            description: '',
+            loop_route: false,
+            reverse: false,
+            waypoint_count: 2,
+            anchor_count: 2,
+            total_distance_m: 1000,
+            elev_gain_m: 25,
+            profile_samples: [20, 120, 220],
+            surface: {
+              paved_m: 720,
+              highway_m: 0,
+              dirt_m: 280,
+              tunnel_m: 0,
+              rail_m: 0,
+            },
+            updated_at_unix_s: 1700000000,
+          },
+        ],
+      }),
+    });
+  });
+
+  await page.goto('/#routes');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('routes-svg-map')).toBeVisible();
+
+  // Saved route card renders compact surface bar & top-2 breakdown label.
+  await expect(page.getByTestId('route-card-surface-surf-demo')).toContainText(
+    '72% Paved · 28% Dirt',
+  );
+
+  // Toggle Roads overlay on -> legend and SVG road paths appear; fetched once.
+  const toggleBtn = page.getByTestId('toggle-roads-layer');
+  await expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByTestId('roads-legend')).toBeHidden();
+  await expect(page.getByTestId('svg-roads-layer')).toHaveCount(0);
+
+  await toggleBtn.click();
+  await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('roads-legend')).toBeVisible();
+  await expect(page.getByTestId('roads-legend')).toContainText('Highway');
+  await expect(page.getByTestId('roads-legend')).toContainText('Paved');
+  await expect(page.getByTestId('roads-legend')).toContainText('Dirt');
+  await expect(page.getByTestId('roads-legend')).toContainText('Tunnel');
+  await expect(page.getByTestId('roads-legend')).toContainText('Rail');
+  await expect(page.getByTestId('svg-roads-layer')).toBeVisible();
+  await expect(page.locator('[data-road-class="highway"]')).toHaveCount(1);
+  expect(roadsFetches).toBe(1);
+
+  // Toggle off and back on -> memoized cache prevents duplicate /api/map/roads fetch.
+  await toggleBtn.click();
+  await expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByTestId('roads-legend')).toBeHidden();
+  await expect(page.getByTestId('svg-roads-layer')).toHaveCount(0);
+
+  await toggleBtn.click();
+  await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('svg-roads-layer')).toBeVisible();
+  expect(roadsFetches).toBe(1);
+
+  // Plot two points -> Elevation profile card displays surface strip and summary breakdown.
+  const mapEl = page.locator('.routes-svg-canvas');
+  const box = await mapEl.boundingBox();
+  expect(box).not.toBeNull();
+  if (box) {
+    await page.mouse.click(box.x + box.width * 0.4, box.y + box.height * 0.44);
+    await page.mouse.click(box.x + box.width * 0.56, box.y + box.height * 0.5);
+  }
+  await expect(page.getByTestId('route-surface-summary')).toBeVisible();
+  await expect(page.getByTestId('route-surface-summary')).toContainText('68% Paved');
+  await expect(page.getByTestId('route-surface-summary')).toContainText('24% Dirt');
+  await expect(page.getByTestId('route-surface-summary')).toContainText('8% Highway');
+  await expect(page.getByTestId('route-profile-surface-strip')).toBeVisible();
+  await expect(page.locator('[data-testid="route-profile-surface-strip"] rect')).toHaveCount(3);
+
+  // Reverse flips the surface strip order without dropping it.
+  const firstRectFillBefore = await page
+    .locator('[data-testid="route-profile-surface-strip"] rect')
+    .first()
+    .getAttribute('fill');
+  await page.getByTestId('seg-route-reverse').getByRole('button', { name: 'Reverse' }).click();
+  await expect
+    .poll(() =>
+      page.locator('[data-testid="route-profile-surface-strip"] rect').first().getAttribute('fill'),
+    )
+    .not.toBe(firstRectFillBefore);
+
+  // Clear localStorage draft so state stays clean.
+  await page.getByTestId('btn-route-clear').click();
   expect(errors).toEqual([]);
 });
