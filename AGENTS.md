@@ -18,6 +18,7 @@ Agent working guide for **GTBikeVI** (indoor cycling mod for GTA VI `1.0.2.1` un
 - `web/` — Zero-bundler ESM + Lit companion Web UI (`#ride` / `#routes` / `#settings` via import map): `src/gtb-app.js` (Data/Map/Pause head unit), `src/ride-minimap.js`, `src/routes-view.js` (MapLibre GL JS + PMTiles + SVG fallback + Roads vector surface overlay), `src/route-interaction.js` (5-state map interaction FSM), `src/route-model.js` (pure reactive route model + `localStorage` draft persistence), Biome, `tsc --noEmit` (`checkJs`), unit tests, and Playwright E2E specs.
 - `scripts/deploy-vodka.ps1` — Builds bridge + plugin in release mode and copies `GTBikeVI.asi` into VODKA's `mods\` directory.
 - `scripts/build-road-meta.py` — Stdlib Python 3 tool to extract/parse `road_nodes.rpf` XML (read-only on game files), build `~/.config/gtbikevi/leonida-map/road-meta.json`, and validate all 59,186 nodes.
+- `scripts/capture-readme-screenshots.mjs` — Zero-extra-dependency Playwright script to capture live `#ride`/`#routes` views and save desktop and mobile JPEGs in `docs/assets/` (read-only against the bridge).
 
 ## Build, Test, & Deploy
 
