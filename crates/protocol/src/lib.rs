@@ -3,7 +3,7 @@
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
 pub const MAGIC: u32 = 0x4754_4236; // "GTB6"
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 const HEADER_SIZE: usize = 6;
 
 pub const PLUGIN_UDP_ADDR: &str = "127.0.0.1:47610";
@@ -266,11 +266,19 @@ pub struct TelemetryPacket {
     pub heading_rad: f32,
 }
 
+/// Target payload sent from `gtbikevi-bridge` -> `GTBikeVI.asi` inside [`BridgeToPlugin::SpawnAt`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SpawnAtTarget {
+    pub bike_idx: u8,
+    pub pos: [f32; 3],
+}
+
 /// Envelope sent from `gtbikevi-bridge` -> `GTBikeVI.asi`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BridgeToPlugin {
     Command(CommandPacket),
     Route(RouteTarget),
+    SpawnAt(SpawnAtTarget),
 }
 
 impl BridgeToPlugin {
@@ -355,10 +363,25 @@ mod tests {
         };
         let env = BridgeToPlugin::Command(pkt);
         let bytes = env.to_bytes();
-        assert_eq!(PROTOCOL_VERSION, 4);
+        assert_eq!(PROTOCOL_VERSION, 5);
         assert_eq!(&bytes[0..4], &MAGIC.to_le_bytes());
         assert_eq!(&bytes[4..6], &PROTOCOL_VERSION.to_le_bytes());
         assert!(bytes.len() < 128, "command envelope too large: {}", bytes.len());
+        assert_eq!(BridgeToPlugin::from_bytes(&bytes), Some(env));
+        assert!(PluginToBridge::from_bytes(&bytes).is_none());
+    }
+
+    #[test]
+    fn spawn_at_envelope_roundtrip() {
+        let target = SpawnAtTarget {
+            bike_idx: 2,
+            pos: [-120.5, 842.25, 34.75],
+        };
+        let env = BridgeToPlugin::SpawnAt(target);
+        let bytes = env.to_bytes();
+        assert_eq!(&bytes[0..4], &MAGIC.to_le_bytes());
+        assert_eq!(&bytes[4..6], &PROTOCOL_VERSION.to_le_bytes());
+        assert!(bytes.len() < 64, "spawn_at envelope too large: {}", bytes.len());
         assert_eq!(BridgeToPlugin::from_bytes(&bytes), Some(env));
         assert!(PluginToBridge::from_bytes(&bytes).is_none());
     }

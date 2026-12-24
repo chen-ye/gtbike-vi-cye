@@ -128,20 +128,108 @@ def pack_flags(fl: int, bda: int, bd3: int, street: int) -> int:
     return out
 
 
+VICERPF_RELEASES_URL = "https://github.com/0x000NULL/vicerpf/releases"
+
+
 def default_map_dir() -> Path:
     return Path.home() / ".config" / "gtbikevi" / "leonida-map"
 
 
+def locate_levels_rpf(game_dir: Path) -> Path | None:
+    if not game_dir.is_dir():
+        return None
+    for candidate in (game_dir / "game" / "levels.rpf", game_dir / "levels.rpf"):
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _americas_launcher_game_candidates() -> list[tuple[str, Path]]:
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if not local_app_data:
+        return []
+    config_path = Path(local_app_data) / "AmericasLauncher" / "config.json"
+    if not config_path.is_file():
+        return []
+    try:
+        data = json.loads(config_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, dict):
+        return []
+
+    out: list[tuple[str, Path]] = []
+    game_folder = data.get("GameFolder")
+    if isinstance(game_folder, str) and game_folder.strip():
+        out.append(("AmericasLauncher GameFolder", Path(game_folder.strip())))
+    game_exe = data.get("GameExe")
+    if isinstance(game_exe, str) and game_exe.strip():
+        out.append(("AmericasLauncher GameExe parent", Path(game_exe.strip()).parent))
+    return out
+
+
+def resolve_game_dir(game_dir_arg: Path | None) -> Path:
+    if game_dir_arg is not None:
+        return game_dir_arg
+
+    candidates: list[tuple[str, Path]] = []
+    for env_name in ("GTAVI_DIR", "GTA6_DIR"):
+        raw = os.environ.get(env_name, "").strip()
+        if raw:
+            candidates.append((env_name, Path(raw)))
+    candidates.extend(_americas_launcher_game_candidates())
+
+    for _label, path in candidates:
+        if locate_levels_rpf(path) is not None:
+            return path
+
+    checked = (
+        "; ".join(f"{label}={path}" for label, path in candidates)
+        if candidates
+        else "no GTAVI_DIR/GTA6_DIR set and no AmericasLauncher config.json found"
+    )
+    raise ScriptError(
+        "Could not auto-detect GTA VI game directory containing game/levels.rpf or levels.rpf "
+        f"(checked: {checked}). Pass --game-dir <path> or set GTAVI_DIR."
+    )
+
+
 def resolve_vicerpf(vicerpf_arg: str | None) -> str:
-    candidate = vicerpf_arg if vicerpf_arg is not None else (shutil.which("vicerpf") or "vicerpf")
-    if Path(candidate).is_file():
-        return str(Path(candidate))
-    found = shutil.which(candidate)
+    if vicerpf_arg is not None:
+        arg_path = Path(vicerpf_arg)
+        if arg_path.is_file():
+            return str(arg_path)
+        found = shutil.which(vicerpf_arg)
+        if found is not None:
+            return found
+        raise ScriptError(
+            f"vicerpf executable not found: {vicerpf_arg!r}. "
+            f"Install vicerpf from {VICERPF_RELEASES_URL} or pass --vicerpf <path>."
+        )
+
+    env_val = os.environ.get("VICERPF", "").strip()
+    if env_val:
+        env_path = Path(env_val)
+        if env_path.is_file():
+            return str(env_path)
+        found = shutil.which(env_val)
+        if found is not None:
+            return found
+
+    found = shutil.which("vicerpf")
     if found is not None:
         return found
+
+    local_app_data = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app_data:
+        default_exe = Path(local_app_data) / "ViceHook" / "vicerpf" / "vicerpf.exe"
+        if default_exe.is_file():
+            return str(default_exe)
+
     raise ScriptError(
-        f"vicerpf executable not found: {candidate!r}. "
-        "Pass --vicerpf <path-to-vicerpf> or add vicerpf to PATH."
+        "vicerpf executable not found (checked VICERPF, PATH, and "
+        "%LOCALAPPDATA%\\ViceHook\\vicerpf\\vicerpf.exe). "
+        f"Install vicerpf from {VICERPF_RELEASES_URL} or pass --vicerpf <path>."
     )
 
 
@@ -149,11 +237,7 @@ def locate_game_files(game_dir: Path) -> tuple[Path, Path | None]:
     if not game_dir.is_dir():
         raise ScriptError(f"Game directory does not exist: {game_dir}")
 
-    levels_candidates = (
-        game_dir / "game" / "levels.rpf",
-        game_dir / "levels.rpf",
-    )
-    levels_rpf = next((p for p in levels_candidates if p.is_file()), None)
+    levels_rpf = locate_levels_rpf(game_dir)
     if levels_rpf is None:
         raise ScriptError(
             f"Could not find levels.rpf under {game_dir} "
@@ -596,10 +680,13 @@ def validate_road_meta(meta_path: Path, graph_path: Path) -> None:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     epilog = """\
 examples:
+  # Auto-detect GTA VI install (GTAVI_DIR / GTA6_DIR / AmericasLauncher) and vicerpf:
+  uv run python scripts/build-road-meta.py --validate
+
   # Build from already-extracted *.zmt.xml files:
   uv run python scripts/build-road-meta.py --xml-dir path/to/road-nodes-xml --validate
 
-  # Extract directly from a GTA VI install with vicerpf (read-only on game dir):
+  # Extract directly from an explicit GTA VI install and vicerpf (read-only on game dir):
   uv run python scripts/build-road-meta.py --game-dir "path/to/Grand Theft Auto VI" --vicerpf path/to/vicerpf.exe --validate
 
   # Validate an existing road-meta.json without rebuilding:
@@ -626,12 +713,18 @@ examples:
     source_group.add_argument(
         "--game-dir",
         type=Path,
-        help="GTA VI install directory (or its game/ subfolder) containing levels.rpf.",
+        help=(
+            "GTA VI install directory (or its game/ subfolder) containing levels.rpf "
+            "(defaults to GTAVI_DIR, GTA6_DIR, or AmericasLauncher config.json)."
+        ),
     )
 
     parser.add_argument(
         "--vicerpf",
-        help="Path to vicerpf executable used with --game-dir (defaults to vicerpf on PATH).",
+        help=(
+            "Path to vicerpf executable used with --game-dir "
+            "(defaults to VICERPF, vicerpf on PATH, or %%LOCALAPPDATA%%\\ViceHook\\vicerpf\\vicerpf.exe)."
+        ),
     )
     parser.add_argument(
         "--map-dir",
@@ -661,11 +754,8 @@ examples:
     )
 
     args = parser.parse_args(argv)
-    if args.validate_only:
-        if args.xml_dir is not None or args.game_dir is not None:
-            parser.error("--validate-only cannot be combined with --xml-dir or --game-dir")
-    elif args.xml_dir is None and args.game_dir is None:
-        parser.error("build mode requires either --xml-dir or --game-dir (or use --validate-only)")
+    if args.validate_only and (args.xml_dir is not None or args.game_dir is not None):
+        parser.error("--validate-only cannot be combined with --xml-dir or --game-dir")
     return args
 
 
@@ -682,8 +772,11 @@ def main(argv: list[str] | None = None) -> int:
         if args.xml_dir is not None:
             build_road_meta(args.xml_dir, graph_path, out_path)
         else:
+            game_dir = resolve_game_dir(args.game_dir)
+            if args.game_dir is None:
+                print(f"Auto-detected game directory: {game_dir}")
             with tempfile.TemporaryDirectory(prefix="gtbikevi-road-meta-") as tmp:
-                xml_dir = extract_road_nodes_xml(args.game_dir, args.vicerpf, Path(tmp))
+                xml_dir = extract_road_nodes_xml(game_dir, args.vicerpf, Path(tmp))
                 build_road_meta(xml_dir, graph_path, out_path)
 
         if args.validate:

@@ -1,7 +1,7 @@
 //! GTBikeVI ViceHook plugin (`GTBikeVI.asi`).
 //!
-//! Thin in-game adapter that communicates with `gtbikevi-bridge` over localhost UDP (Protocol v4):
-//! - Receives `BridgeToPlugin::{Command, Route}` on `127.0.0.1:47610`
+//! Thin in-game adapter that communicates with `gtbikevi-bridge` over localhost UDP (Protocol v5):
+//! - Receives `BridgeToPlugin::{Command, Route, SpawnAt}` on `127.0.0.1:47610`
 //! - Sends `PluginToBridge::Telemetry` to `127.0.0.1:47611` at ~20 Hz
 //! - Spawns GTA VI bicycles (`tribike`, `scorcher`, `erode`, `cruiser`, `bmx`)
 //! - Drives forward speed, pedaling gas input, no-knockoff, invincibility, autopilot, and 2D HUD.
@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use gtbikevi_protocol::{
     cmd_flags, hud_mode, plugin_action, tel_flags, BridgeToPlugin, CommandPacket, PluginToBridge,
-    RouteTarget, TelemetryPacket, BIKE_MODELS, BRIDGE_UDP_ADDR, PLUGIN_UDP_ADDR,
+    RouteTarget, SpawnAtTarget, TelemetryPacket, BIKE_MODELS, BRIDGE_UDP_ADDR, PLUGIN_UDP_ADDR,
 };
 use vicehook::natives::{CAM, ENTITY, HUD, MAP, PATHFIND, PED, PLAYER, TASK, VEHICLE};
 use vicehook::{sys, Entity, Vector3};
@@ -304,9 +304,15 @@ fn pick_autopilot_target(
     None
 }
 
-fn spawn_bike(bike_idx: usize) -> Option<Entity> {
+fn resolve_spawn_z(target_z: f32, ground_z: Option<f32>) -> f32 {
+    match ground_z {
+        Some(gz) if gz.is_finite() => gz + 0.35,
+        _ => target_z + 0.5,
+    }
+}
+
+fn spawn_bike_at_pos(bike_idx: usize, pos: Vector3, notify_msg: &str) -> Option<Entity> {
     let me = PLAYER::PLAYER_PED_ID();
-    let pos = ENTITY::GET_ENTITY_COORDS(me, false);
     let hdg = ENTITY::GET_ENTITY_HEADING(me);
     let name = BIKE_MODELS[bike_idx];
     match vicehook::spawn_vehicle(name, pos, hdg) {
@@ -316,8 +322,11 @@ fn spawn_bike(bike_idx: usize) -> Option<Entity> {
             ENTITY::SET_ENTITY_INVINCIBLE(me, true);
             PLAYER::SET_MAX_WANTED_LEVEL(0);
             PLAYER::CLEAR_PLAYER_WANTED_LEVEL(me);
-            vicehook::notify(&format!("Spawned {name}"));
-            vicehook::log(&format!("GTBikeVI: spawned {name}"));
+            let (px, py, pz) = (pos.x, pos.y, pos.z);
+            vicehook::notify(notify_msg);
+            vicehook::log(&format!(
+                "GTBikeVI: spawned {name} at ({px:.1}, {py:.1}, {pz:.1})"
+            ));
             Some(veh)
         }
         None => {
@@ -325,6 +334,34 @@ fn spawn_bike(bike_idx: usize) -> Option<Entity> {
             None
         }
     }
+}
+
+fn spawn_bike(bike_idx: usize) -> Option<Entity> {
+    let me = PLAYER::PLAYER_PED_ID();
+    let pos = ENTITY::GET_ENTITY_COORDS(me, false);
+    let name = BIKE_MODELS[bike_idx];
+    spawn_bike_at_pos(bike_idx, pos, &format!("Spawned {name}"))
+}
+
+fn spawn_bike_at(
+    bike_idx: usize,
+    target_pos: [f32; 3],
+    world_env: &mut world_env::WorldEnv,
+) -> Option<Entity> {
+    let [tx, ty, tz] = target_pos;
+    if !tx.is_finite() || !ty.is_finite() || !tz.is_finite() {
+        vicehook::log("GTBikeVI: ignored SpawnAt with non-finite coordinates");
+        return None;
+    }
+    let ground_z = if world_env.ground_native_ok() {
+        let (ok, gz, _, _) = world_env::query_ground_z_and_material(Vector3::new(tx, ty, tz));
+        ok.then_some(gz)
+    } else {
+        None
+    };
+    let spawn_z = resolve_spawn_z(tz, ground_z);
+    let pos = Vector3::new(tx, ty, spawn_z);
+    spawn_bike_at_pos(bike_idx, pos, "Respawned at last ride position")
 }
 
 fn toggle_override_state(override_enabled: &mut bool) {
@@ -451,6 +488,7 @@ fn main() {
         }
 
         // 2. Drain UDP envelopes from bridge (keep newest) and dispatch Web UI actions
+        let mut pending_spawn_at: Option<SpawnAtTarget> = None;
         if let Ok(guard) = PLUGIN_SOCKET.lock() {
             if let Some(sock) = guard.as_ref() {
                 while let Ok((n, _)) = sock.recv_from(&mut recv_buf) {
@@ -524,9 +562,18 @@ fn main() {
                                 None
                             };
                         }
+                        Some(BridgeToPlugin::SpawnAt(target)) => {
+                            pending_spawn_at = Some(target);
+                        }
                         None => {}
                     }
                 }
+            }
+        }
+        if let Some(target) = pending_spawn_at {
+            bike_idx = (target.bike_idx as usize).min(BIKE_MODELS.len().saturating_sub(1));
+            if let Some(veh) = spawn_bike_at(bike_idx, target.pos, &mut world_env) {
+                last_spawned_bike = Some(veh);
             }
         }
 

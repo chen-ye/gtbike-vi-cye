@@ -58,6 +58,23 @@ pub struct ControlState {
     pub steer_scale: f32,
     pub autopilot_mode: String,
     pub units: String,
+    pub trainer_filter: Option<String>,
+    pub hrm_filter: Option<String>,
+    pub sterzo_filter: Option<String>,
+    pub out_dir: String,
+    pub min_distance_m: f32,
+    pub web_addr: String,
+}
+
+fn deserialize_optional_string<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
+}
+
+fn normalize_filter(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -84,6 +101,15 @@ pub struct ControlPatch {
     pub steer_scale: Option<f32>,
     pub autopilot_mode: Option<String>,
     pub units: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    pub trainer_filter: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    pub hrm_filter: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_optional_string")]
+    pub sterzo_filter: Option<Option<String>>,
+    pub out_dir: Option<String>,
+    pub min_distance_m: Option<f32>,
+    pub web_addr: Option<String>,
 }
 
 impl ControlState {
@@ -192,11 +218,36 @@ impl ControlState {
                 _ => {}
             }
         }
+        if let Some(v) = patch.trainer_filter {
+            self.trainer_filter = normalize_filter(v);
+        }
+        if let Some(v) = patch.hrm_filter {
+            self.hrm_filter = normalize_filter(v);
+        }
+        if let Some(v) = patch.sterzo_filter {
+            self.sterzo_filter = normalize_filter(v);
+        }
+        if let Some(v) = patch.out_dir {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.out_dir = trimmed.to_string();
+            }
+        }
+        if let Some(v) = patch.min_distance_m {
+            if v.is_finite() {
+                self.min_distance_m = v.max(0.0);
+            }
+        }
+        if let Some(v) = patch.web_addr {
+            let trimmed = v.trim();
+            if !trimmed.is_empty() {
+                self.web_addr = trimmed.to_string();
+            }
+        }
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionKind {
     SaveGpx,
     ResetRide,
@@ -208,6 +259,41 @@ pub enum ActionKind {
     ToggleAutopilot,
     ToggleHud,
     SetHudMode,
+    RespawnAtLastPos { bike_index: Option<u8> },
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ActionWireKind {
+    SaveGpx,
+    ResetRide,
+    ZeroSterzo,
+    SpawnBike,
+    CycleBike,
+    SelectBike,
+    ToggleOverride,
+    ToggleAutopilot,
+    ToggleHud,
+    SetHudMode,
+    RespawnAtLastPos,
+}
+
+impl ActionWireKind {
+    fn into_action_kind(self, bike_index: Option<u8>) -> ActionKind {
+        match self {
+            Self::SaveGpx => ActionKind::SaveGpx,
+            Self::ResetRide => ActionKind::ResetRide,
+            Self::ZeroSterzo => ActionKind::ZeroSterzo,
+            Self::SpawnBike => ActionKind::SpawnBike,
+            Self::CycleBike => ActionKind::CycleBike,
+            Self::SelectBike => ActionKind::SelectBike,
+            Self::ToggleOverride => ActionKind::ToggleOverride,
+            Self::ToggleAutopilot => ActionKind::ToggleAutopilot,
+            Self::ToggleHud => ActionKind::ToggleHud,
+            Self::SetHudMode => ActionKind::SetHudMode,
+            Self::RespawnAtLastPos => ActionKind::RespawnAtLastPos { bike_index },
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -260,6 +346,7 @@ pub struct UiSnapshot {
     pub elapsed_s: u32,
     pub trackpoints: usize,
     pub last_saved_gpx: Option<String>,
+    pub last_ride_pos: Option<[f32; 3]>,
     pub config_path: Option<String>,
     pub session_resumed: bool,
     pub pos_x: f32,
@@ -285,9 +372,11 @@ pub struct WebState {
 
 #[derive(Debug, Deserialize)]
 struct ActionBody {
-    action: ActionKind,
+    action: ActionWireKind,
     #[serde(default)]
     arg: u8,
+    #[serde(default)]
+    bike_index: Option<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -297,9 +386,11 @@ enum WsInbound {
         patch: ControlPatch,
     },
     Action {
-        action: ActionKind,
+        action: ActionWireKind,
         #[serde(default)]
         arg: u8,
+        #[serde(default)]
+        bike_index: Option<u8>,
     },
     SensorClaim {
         sensor: SensorKind,
@@ -1085,7 +1176,7 @@ async fn post_action(
     match state
         .action_tx
         .send(BridgeAction {
-            kind: body.action,
+            kind: body.action.into_action_kind(body.bike_index),
             arg: body.arg,
         })
         .await
@@ -1170,10 +1261,17 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
                                     updated.apply_patch(patch);
                                     let _ = state.control_tx.send(updated);
                                 }
-                                WsInbound::Action { action, arg } => {
+                                WsInbound::Action {
+                                    action,
+                                    arg,
+                                    bike_index,
+                                } => {
                                     let _ = state
                                         .action_tx
-                                        .send(BridgeAction { kind: action, arg })
+                                        .send(BridgeAction {
+                                            kind: action.into_action_kind(bike_index),
+                                            arg,
+                                        })
                                         .await;
                                 }
                                 WsInbound::SensorClaim {
@@ -1299,6 +1397,12 @@ mod tests {
             steer_scale: 1.0,
             autopilot_mode: "road_follower".to_string(),
             units: "metric".to_string(),
+            trainer_filter: None,
+            hrm_filter: None,
+            sterzo_filter: None,
+            out_dir: "recordings".to_string(),
+            min_distance_m: 50.0,
+            web_addr: storage::DEFAULT_WEB_ADDR.to_string(),
         }
     }
 
@@ -1439,13 +1543,96 @@ mod tests {
     }
 
     #[test]
+    fn apply_patch_handles_absent_null_empty_and_trimmed_filters() {
+        let mut ctrl = default_ctrl();
+
+        // Absent fields leave existing values intact.
+        ctrl.trainer_filter = Some("KICKR".to_string());
+        ctrl.hrm_filter = Some("TICKR".to_string());
+        ctrl.sterzo_filter = Some("STERZO".to_string());
+        let patch: ControlPatch = serde_json::from_str(r#"{"ftp_w":280}"#).unwrap();
+        ctrl.apply_patch(patch);
+        assert_eq!(ctrl.ftp_w, 280.0);
+        assert_eq!(ctrl.trainer_filter.as_deref(), Some("KICKR"));
+        assert_eq!(ctrl.hrm_filter.as_deref(), Some("TICKR"));
+        assert_eq!(ctrl.sterzo_filter.as_deref(), Some("STERZO"));
+
+        // Explicit empty string clears trainer_filter; explicit null clears hrm_filter;
+        // whitespace-trimmed string updates sterzo_filter.
+        let patch: ControlPatch = serde_json::from_str(
+            r#"{"trainer_filter":"","hrm_filter":null,"sterzo_filter":"  Elite  ","out_dir":"~/rides","min_distance_m":15.5,"web_addr":"127.0.0.1:48080"}"#,
+        )
+        .unwrap();
+        ctrl.apply_patch(patch);
+        assert_eq!(ctrl.trainer_filter, None);
+        assert_eq!(ctrl.hrm_filter, None);
+        assert_eq!(ctrl.sterzo_filter.as_deref(), Some("Elite"));
+        assert_eq!(ctrl.out_dir, "~/rides");
+        assert_eq!(ctrl.min_distance_m, 15.5);
+        assert_eq!(ctrl.web_addr, "127.0.0.1:48080");
+
+        // Empty out_dir/web_addr and negative/NaN min_distance_m are ignored.
+        let patch: ControlPatch =
+            serde_json::from_str(r#"{"out_dir":"   ","web_addr":"","min_distance_m":-10}"#).unwrap();
+        ctrl.apply_patch(patch);
+        assert_eq!(ctrl.out_dir, "~/rides");
+        assert_eq!(ctrl.web_addr, "127.0.0.1:48080");
+        assert_eq!(ctrl.min_distance_m, 0.0);
+    }
+
+    #[test]
     fn ws_inbound_deserializes_set_hud_mode_action() {
-        let msg: WsInbound = serde_json::from_str(r#"{"type":"action","action":"set_hud_mode","arg":2}"#)
-            .expect("valid set_hud_mode action");
+        let msg: WsInbound =
+            serde_json::from_str(r#"{"type":"action","action":"set_hud_mode","arg":2}"#)
+                .expect("valid set_hud_mode action");
         match msg {
-            WsInbound::Action { action, arg } => {
-                assert!(matches!(action, ActionKind::SetHudMode));
+            WsInbound::Action {
+                action,
+                arg,
+                bike_index,
+            } => {
+                assert_eq!(action.into_action_kind(bike_index), ActionKind::SetHudMode);
                 assert_eq!(arg, 2);
+            }
+            other => panic!("expected WsInbound::Action, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ws_inbound_deserializes_respawn_at_last_pos_action() {
+        let msg_default: WsInbound =
+            serde_json::from_str(r#"{"type":"action","action":"respawn_at_last_pos"}"#)
+                .expect("valid respawn_at_last_pos action");
+        match msg_default {
+            WsInbound::Action {
+                action,
+                bike_index,
+                ..
+            } => {
+                assert_eq!(
+                    action.into_action_kind(bike_index),
+                    ActionKind::RespawnAtLastPos { bike_index: None }
+                );
+            }
+            other => panic!("expected WsInbound::Action, got {other:?}"),
+        }
+
+        let msg_with_bike: WsInbound = serde_json::from_str(
+            r#"{"type":"action","action":"respawn_at_last_pos","bike_index":3}"#,
+        )
+        .expect("valid respawn_at_last_pos action with bike_index");
+        match msg_with_bike {
+            WsInbound::Action {
+                action,
+                bike_index,
+                ..
+            } => {
+                assert_eq!(
+                    action.into_action_kind(bike_index),
+                    ActionKind::RespawnAtLastPos {
+                        bike_index: Some(3)
+                    }
+                );
             }
             other => panic!("expected WsInbound::Action, got {other:?}"),
         }
@@ -1533,6 +1720,7 @@ mod tests {
             elapsed_s: 0,
             trackpoints: 0,
             last_saved_gpx: None,
+            last_ride_pos: None,
             config_path: None,
             session_resumed: false,
             pos_x: 0.0,

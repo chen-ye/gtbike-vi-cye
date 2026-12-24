@@ -22,6 +22,12 @@
  * @property {number} steer_scale
  * @property {'road_follower' | 'native_ai'} autopilot_mode
  * @property {'metric' | 'imperial'} units
+ * @property {string | null} [trainer_filter]
+ * @property {string | null} [hrm_filter]
+ * @property {string | null} [sterzo_filter]
+ * @property {string} [out_dir]
+ * @property {number} [min_distance_m]
+ * @property {string} [web_addr]
  */
 
 /**
@@ -278,6 +284,7 @@
  * @property {HistorySample[]} [history]
  * @property {string | null} [config_path]
  * @property {boolean} [session_resumed]
+ * @property {[number, number, number] | null} [last_ride_pos]
  * @property {ControlState} control
  */
 
@@ -337,6 +344,27 @@ export class BridgeClient extends EventTarget {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ action, arg }),
+      }).catch(() => {});
+    }
+  }
+
+  /**
+   * Respawn the bike at the last recorded in-game ride position.
+   * @param {number} [bikeIndex]
+   */
+  respawnAtLastPos(bikeIndex) {
+    /** @type {{ action: 'respawn_at_last_pos'; bike_index?: number }} */
+    const body =
+      bikeIndex !== undefined
+        ? { action: 'respawn_at_last_pos', bike_index: bikeIndex }
+        : { action: 'respawn_at_last_pos' };
+    if (this.#ws?.readyState === WebSocket.OPEN) {
+      this.#ws.send(JSON.stringify({ type: 'action', ...body }));
+    } else {
+      fetch('/api/action', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(body),
       }).catch(() => {});
     }
   }

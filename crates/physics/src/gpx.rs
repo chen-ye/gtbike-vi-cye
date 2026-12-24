@@ -356,6 +356,10 @@ impl GpxRecorder {
         &self.points
     }
 
+    pub fn last_pos(&self) -> Option<(f32, f32, f32)> {
+        self.last_pos.map(|[x, y, z]| (x, y, z))
+    }
+
     pub fn snapshot(&self) -> RecorderSnapshot {
         RecorderSnapshot {
             points: self.points.clone(),

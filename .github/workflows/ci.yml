@@ -1,0 +1,96 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust:
+    name: Rust (test + release build)
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace tests
+        run: cargo test --workspace
+
+      - name: Build release bridge and plugin
+        run: cargo build --release -p gtbikevi-bridge -p gtbikevi-plugin
+
+      - name: Upload release bridge binary for E2E tests
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtbikevi-bridge-windows-x64
+          path: target/release/gtbikevi-bridge.exe
+          if-no-files-found: error
+          retention-days: 1
+
+  web:
+    name: Web (lint, typecheck, unit, E2E)
+    runs-on: windows-latest
+    needs: rust
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install web dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Run Biome lint
+        run: bun run lint
+
+      - name: Run TypeScript checkJs typecheck
+        run: bun run typecheck
+
+      - name: Run web unit tests
+        run: bun test tests/ble-parsers.test.js tests/route-model.test.js tests/route-interaction.test.js
+
+      - name: Download built release bridge binary
+        uses: actions/download-artifact@v4
+        with:
+          name: gtbikevi-bridge-windows-x64
+          path: target/release
+
+      - name: Install Playwright Chromium
+        run: bun x playwright install chromium
+
+      - name: Run Playwright E2E tests
+        run: bun run test:e2e
+
+  scripts:
+    name: Scripts (smoke check)
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check build-road-meta.py CLI
+        run: python scripts/build-road-meta.py --help

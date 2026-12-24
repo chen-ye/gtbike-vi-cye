@@ -26,9 +26,9 @@ GTBikeVI runs as two local processes:
 
 ### Prerequisites
 
-- GTA VI running under AmericasLauncher / VODKA with `LARP_NO_MODS=0`
-- ViceHook installed in VODKA's `mods\` folder
-- Rust toolchain (`cargo`) to build from source
+- GTA VI running under VODKA (if launching through AmericasLauncher, set `LARP_NO_MODS=0`)
+- [ViceHook](https://github.com/0x000NULL/vicehook/releases) installed in VODKA's `mods\` folder
+- [Rust toolchain](https://rustup.rs/) (`cargo`) and [Bun](https://bun.sh/) (or Node.js) for building from source, or download a prebuilt release zip from GitHub Releases
 
 ### 1. Build and deploy
 
@@ -41,26 +41,32 @@ Build both binaries in release mode and copy `GTBikeVI.asi` into VODKA's `mods\`
 .\scripts\deploy-vodka.ps1 -ModsDir "D:\path\to\vodka\mods"
 ```
 
+Or build and copy manually:
+
+```powershell
+cargo build --release -p gtbikevi-plugin -p gtbikevi-bridge
+cd web && bun install   # or: npm install
+```
+
+Then copy `target\release\gtbikevi_plugin.dll` to `<vodka>\mods\GTBikeVI.asi`.
+
 ### 2. Install or start the bridge
 
 ```powershell
 # Install as a per-user Windows background service that starts at logon
 .\target\release\gtbikevi-bridge.exe service install
 
-# Same, plus Tailscale Serve HTTPS so phones and tablets can use Web Bluetooth
-.\target\release\gtbikevi-bridge.exe service install --tailscale-service svc:gtbikevi
-
 # Or run in a foreground terminal (handy for development)
 .\target\release\gtbikevi-bridge.exe
 ```
 
-Browsers restrict Web Bluetooth to `localhost` or HTTPS origins. Publishing the bridge over Tailscale Serve HTTPS lets a phone or tablet on your tailnet pair directly with a trainer, heart rate monitor, or Sterzo steering plate.
+Browsers restrict Web Bluetooth to `localhost` or HTTPS origins. To pair sensors from a phone or tablet over your network, put the bridge behind any HTTPS reverse proxy or tunnel (such as Caddy, nginx, Cloudflare Tunnel, or Tailscale Serve). If you already use Tailscale, `service install` also supports `--tailscale-port 8443` or `--tailscale-service svc:gtbikevi` (which requires tagging the host node and defining the service in your Tailscale admin console).
 
 ### 3. Ride
 
-1. Open `http://127.0.0.1:47612` on your PC, or open your Tailscale HTTPS URL on a phone or tablet.
+1. Open `http://127.0.0.1:47612` on your PC, or open your HTTPS URL on a phone or tablet.
 2. Launch GTA VI.
-3. Press `F11` in game (or open `Menu` -> `Respawn Bike` in `#ride`) to mount a bicycle, then pedal.
+3. Press `F11` in game (or open `Menu` -> `Respawn Bike` in `#ride`, including `At Last Ride Pos` when resuming a previous ride) to mount a bicycle, then pedal.
 
 ## Riding guide
 
@@ -119,44 +125,44 @@ Open `#routes` to plan rides across Leonida:
 - Toggle `Loop` or `Reverse`, inspect the elevation profile and surface mix, and click `Start` to stream turn-by-turn targets and a minimap pin into GTA VI.
 - Import `.gpx` tracks, export saved routes as GPX 1.1, or turn your current ride trail into a saved route.
 
-#### Local Leonida map cache (optional)
+#### Leonida road graph and surface data
 
-Without local graph files, `#routes` streams PMTiles and falls back to straight chord routing. Placing the Leonida road files in `~/.config/gtbikevi/leonida-map/` enables offline 59,186-node A\* road snapping and the `Roads` surface overlay:
+On first startup, `gtbikevi-bridge.exe` automatically downloads the Leonida road graph, curved shapes, region labels, and tile metadata (`road-graph.json`, `road-shapes.json`, `regions.json`, and `tile-versions.json`) from GTAVIMap into `~/.config/gtbikevi/leonida-map/` to power 59,186-node A\* road snapping. You can refresh these files manually at any time with `gtbikevi-bridge.exe map sync --force`.
 
-- `road-graph.json` and `road-shapes.json`: road network and curved edge geometry.
-- `road-meta.json`: road surface classes (`paved`, `highway`, `dirt`, `tunnel`, `rail`), speed limits, lanes, and widths.
-- `leonida-basemap.json` (optional): offline SVG basemap polygons.
-
-To build or validate `road-meta.json` from a read-only GTA VI install with `vicerpf`:
+Only `road-meta.json` (which enables the `Roads` surface overlay and route surface mix) is an optional local build step using [`vicerpf`](https://github.com/0x000NULL/vicerpf/releases). Both `--game-dir` and `--vicerpf` auto-detect on Windows (pass `--game-dir` / `GTAVI_DIR` or `--vicerpf` / `VICERPF` if auto-detection misses):
 
 ```powershell
-uv run python scripts/build-road-meta.py --game-dir "path/to/Grand Theft Auto VI" --vicerpf path/to/vicerpf.exe --validate
+uv run python scripts/build-road-meta.py --validate
 uv run python scripts/build-road-meta.py --validate-only
 ```
 
 ## Configuration, persistence, and CLI reference
 
+`#settings` covers all riding, physics, steering, and autopilot controls, and includes a collapsed `Advanced` accordion for BLE name filters (`trainer_filter`, `hrm_filter`, `sterzo_filter`), recordings output folder, auto-save minimum distance, and web bind address.
+
 ### Persistence layout
 
 | Path | Purpose |
 |---|---|
-| `~/.config/gtbikevi/config.toml` | Persistent settings from `#settings` (weights, FTP, difficulty, slope scale, units, autopilot mode, Sterzo calibration, and `trainer_filter` / `sterzo_filter` BLE device preferences). Precedence is `defaults < config.toml < explicit CLI flags`; mock toggles are never saved. |
+| `~/.config/gtbikevi/config.toml` | Persistent settings from `#settings` (weights, FTP, difficulty, slope scale, units, autopilot mode, Sterzo calibration, BLE name filters `trainer_filter` / `hrm_filter` / `sterzo_filter`, output folder, auto-save min distance, and web bind address). Precedence is `defaults < config.toml < explicit CLI flags`; mock toggles are never saved. |
 | `~/.config/gtbikevi/active-session.jsonl` | Append-only active ride journal so rides resume across crashes or restarts until `Reset Ride`. Skip once with `--no-resume`. |
 | `~/.config/gtbikevi/routes/` | Internal route storage in JSON (keeps editable control points, loop/reverse flags, surface breakdown, and pre-snapped world coordinates). Standard GPX 1.1 is used for import and export interchange. |
-| `~/.config/gtbikevi/leonida-map/` | Optional local road graph, surface metadata, and offline basemap cache. |
+| `~/.config/gtbikevi/leonida-map/` | Auto-synced Leonida road graph, curved shapes, region labels, and tile metadata cache, plus optional local `road-meta.json` and offline basemap files. |
 | `recordings/` | Exported GPX 1.1 rides (`GTBikeVI_YYYYMMDD_HHMMSS.gpx`). |
 
 Pass `--no-config` to run in memory without reading or writing `config.toml` or `active-session.jsonl`.
 
-### Windows background service CLI
+### Windows background service and map sync CLI
 
 ```powershell
 gtbikevi-bridge.exe service install [--dry-run] [--config <path>] [--web-addr <addr>] [--web-dir <dir>] [--tailscale-port <port> | --tailscale-service <svc:name>]
 gtbikevi-bridge.exe service status
 gtbikevi-bridge.exe service uninstall [--dry-run] [--tailscale-port <port> | --tailscale-service <svc:name>]
+
+gtbikevi-bridge.exe map sync [--dir <path>] [--force]
 ```
 
-`service install` registers a per-user Windows Scheduled Task (`GTBikeVI-Bridge`) that runs headless in your interactive session at logon. Pass `--dry-run` to preview the PowerShell and `tailscale serve` commands before applying them.
+`service install` registers a per-user Windows Scheduled Task (`GTBikeVI-Bridge`) that runs headless in your interactive session at logon. Pass `--dry-run` to preview the PowerShell and `tailscale serve` commands before applying them. `map sync` downloads missing Leonida map cache files into `~/.config/gtbikevi/leonida-map/` (or `--dir`), and `--force` re-downloads all four files.
 
 ### Bridge CLI flags
 
@@ -168,7 +174,7 @@ gtbikevi-bridge.exe service uninstall [--dry-run] [--tailscale-port <port> | --t
 | `--mock` / `--mock-ftms` / `--mock-hrm` / `--mock-sterzo` | off | Start with mock mode enabled for all or individual sensors |
 | `--mock-watts` / `--mock-cadence` / `--mock-hr` / `--mock-steer` | `200` / `85` / `140` / `0` | Initial mock sensor values |
 | `--no-native-ble` | off | Disable native `btleplug` BLE tasks |
-| `--trainer <substr>` / `--sterzo <substr>` | none | Override `trainer_filter` / `sterzo_filter` from `config.toml` |
+| `--trainer <substr>` / `--hrm <substr>` / `--sterzo <substr>` | none | Override `trainer_filter` / `hrm_filter` / `sterzo_filter` from `config.toml` |
 | `--no-sterzo` / `--no-hr` | off | Disable Sterzo BLE or standalone HR BLE |
 | `--weight <kg>` / `--bike-weight <kg>` | `75.0` / `7.5` | Rider and bike weight in kg |
 | `--ftp <watts>` | `250.0` | Functional Threshold Power (`50.0–1000.0 W`) |
@@ -184,12 +190,13 @@ gtbikevi-bridge.exe service uninstall [--dry-run] [--tailscale-port <port> | --t
 
 ### Repository layout
 
-- **`crates/protocol`.** Shared versioned UDP v4 `serde` and `postcard` envelopes (`BridgeToPlugin::{Command, Route}`, `PluginToBridge::Telemetry`, 6-byte `GTB6` header, HUD mode, and 8-tier surface flags).
+- **`crates/protocol`.** Shared versioned UDP v5 `serde` and `postcard` envelopes (`BridgeToPlugin::{Command, Route, SpawnAt}`, `PluginToBridge::Telemetry`, 6-byte `GTB6` header, HUD mode, and 8-tier surface flags).
 - **`crates/physics`.** `VirtualTrainer` cubic solver, `SterzoCalibration`, `GpxRecorder` (GPX 1.1 import/export and `wgs84_to_world`), and `RoadGraph` (59,186-node A\* router with `road-meta.json` surface classification).
-- **`crates/bridge`.** Standalone Windows Rust daemon (`gtbikevi-bridge.exe`): native BLE, Web Bluetooth relay, UDP v4 loop, route storage and active runner, JSONL ride journal, Task Scheduler and Tailscale service CLI, and Axum HTTP/WS server.
-- **`crates/plugin`.** ViceHook Rust plugin (`GTBikeVI.asi`): bicycle spawning, `native_ai` speed controller, `road_follower` fallback, live headwind and `phMaterialMgr` surface $C_{rr}$ reads, in-game bike-computer overlay, and opt-in diagnostic probes.
+- **`crates/bridge`.** Standalone Windows Rust daemon (`gtbikevi-bridge.exe`): native BLE, Web Bluetooth relay, UDP v5 loop, automatic Leonida map cache sync (`map sync`), route storage and active runner, JSONL ride journal, Task Scheduler and Tailscale service CLI, and Axum HTTP/WS server.
+- **`crates/plugin`.** ViceHook Rust plugin (`GTBikeVI.asi`): bicycle spawning (including respawn at last ride position), `native_ai` speed controller, `road_follower` fallback, live headwind and `phMaterialMgr` surface $C_{rr}$ reads, in-game bike-computer overlay, and opt-in diagnostic probes.
 - **`web/`.** Zero-bundler ESM and Lit companion web UI with MapLibre GL JS and PMTiles, checked with Biome, `tsc --noEmit` (`checkJs`), unit tests, and Playwright E2E specs.
 - **`scripts/`.** `deploy-vodka.ps1` (build and deploy plugin), `build-road-meta.py` (read-only road metadata builder and validator), and `capture-readme-screenshots.mjs` (save desktop and mobile README JPEGs).
+- **`.github/workflows/`.** GitHub Actions CI (`ci.yml` runs Rust tests/release builds, web lint/typecheck/unit/E2E checks, and script smoke checks) and Windows x64 release zip packaging (`release.yml` with `SHA256SUMS.txt`).
 
 ### Running tests and checks
 
@@ -208,6 +215,7 @@ bun run test:e2e
 
 ### Further reading
 
+- [docs/PHYSICS.md](docs/PHYSICS.md): Cardano cubic power-to-speed solver, live wind vector, 8-tier surface $C_{rr}$, FTMS trainer safety, braking, and the 4-layer `native_ai` controller.
 - [AGENTS.md](AGENTS.md): Contributor and agent index, build and test commands, and engineering invariants.
 - [docs/STATUS.md](docs/STATUS.md): Verification matrix, test coverage, known limitations, and backlog.
-- [docs/RESEARCH.md](docs/RESEARCH.md): GTA VI + ViceHook technical reference covering RAGE 9 ABI notes, bicycle keys, driving styles, live wind and `phMaterialMgr` surface $C_{rr}$, the UDP v4 wire protocol, and the `road_nodes.rpf` schema.
+- [docs/RESEARCH.md](docs/RESEARCH.md): GTA VI + ViceHook technical reference covering RAGE 9 ABI notes, bicycle keys, driving styles, live wind and `phMaterialMgr` surface $C_{rr}$, the UDP v5 wire protocol, and the `road_nodes.rpf` schema.

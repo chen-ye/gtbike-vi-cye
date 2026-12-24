@@ -378,6 +378,27 @@ fn run_install(args: InstallArgs) -> anyhow::Result<()> {
                 );
             }
             println!("[SERVICE] Tailscale Serve configured.");
+            match Command::new("tailscale").args(["serve", "status"]).output() {
+                Ok(status_out) => {
+                    let status_text = format!(
+                        "{}{}",
+                        String::from_utf8_lossy(&status_out.stdout),
+                        String::from_utf8_lossy(&status_out.stderr)
+                    );
+                    let trimmed = status_text.trim();
+                    if !trimmed.is_empty() {
+                        println!("[SERVICE] Active Tailscale Serve status:\n{trimmed}");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[SERVICE] Warning: could not query `tailscale serve status`: {err}");
+                }
+            }
+            if let Some(ref svc) = args.tailscale_service {
+                println!(
+                    "[SERVICE] Note: if this machine is a new host for {svc}, approve it in the Tailscale admin console Services page (unless auto-approved by your tailnet ACLs)."
+                );
+            }
         }
         Ok(())
     }

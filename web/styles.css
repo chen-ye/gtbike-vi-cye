@@ -1318,6 +1318,13 @@ gtb-ride-minimap {
   width: 100%;
 }
 
+.menu-respawn-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 8px;
+  width: 100%;
+}
+
 .bike-model-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1509,12 +1516,24 @@ gtb-ride-minimap {
   flex: 1 1 auto;
 }
 
+.panel.settings-advanced-disclosure {
+  display: grid;
+  padding: var(--space-3) var(--space-4);
+  gap: 0;
+}
+
+.panel.settings-advanced-disclosure[open] {
+  gap: var(--space-3);
+  padding-bottom: var(--space-4);
+}
+
 .panel.settings-hotkeys-disclosure {
   display: none;
   padding: var(--space-3) var(--space-4);
   gap: var(--space-2);
 }
 
+.settings-advanced-disclosure summary,
 .settings-hotkeys-disclosure summary {
   list-style: none;
   cursor: pointer;
@@ -1531,10 +1550,12 @@ gtb-ride-minimap {
   justify-content: space-between;
 }
 
+.settings-advanced-disclosure summary::-webkit-details-marker,
 .settings-hotkeys-disclosure summary::-webkit-details-marker {
   display: none;
 }
 
+.settings-advanced-disclosure summary::after,
 .settings-hotkeys-disclosure summary::after {
   content: "";
   width: 8px;
@@ -1547,8 +1568,45 @@ gtb-ride-minimap {
   flex: 0 0 auto;
 }
 
+.settings-advanced-disclosure[open] summary::after,
 .settings-hotkeys-disclosure[open] summary::after {
   transform: rotate(-135deg);
+}
+
+.settings-advanced-body {
+  display: grid;
+  gap: var(--space-4);
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--border);
+  min-width: 0;
+}
+
+.settings-advanced-group {
+  display: grid;
+  gap: var(--space-3);
+  min-width: 0;
+}
+
+.settings-advanced-group + .settings-advanced-group {
+  padding-top: var(--space-3);
+  border-top: 1px solid var(--lcd-divider);
+}
+
+.settings-advanced-head {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.settings-advanced-group h3 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-stretch: condensed;
+  font-size: var(--text-xs);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--label);
 }
 
 .settings-footer-row {
@@ -2870,7 +2928,8 @@ input[type="range"]:disabled {
   cursor: not-allowed;
 }
 
-input[type="number"] {
+input[type="number"],
+.settings-advanced-body input[type="text"] {
   width: 100%;
   min-height: var(--control-h);
   padding: 6px var(--space-3);
@@ -2883,13 +2942,24 @@ input[type="number"] {
   transition: border-color var(--dur-fast) var(--ease-out);
 }
 
-input[type="number"]:hover {
+.settings-advanced-body input[type="text"]::placeholder {
+  color: var(--muted);
+}
+
+input[type="number"]:hover,
+.settings-advanced-body input[type="text"]:hover {
   border-color: var(--border-strong);
 }
 
 .fields-2col {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--space-3);
+}
+
+.fields-3col {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--space-3);
 }
 
@@ -3564,6 +3634,7 @@ dialog h3 {
   .routes-collapse-btn,
   .routes-sheet-collapse-btn,
   .hud-route-stop,
+  .settings-advanced-disclosure summary,
   .settings-hotkeys-disclosure summary {
     min-height: 44px;
   }
@@ -3694,6 +3765,14 @@ dialog h3 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 
+  .menu-respawn-actions {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .menu-respawn-actions .menu-respawn-cancel {
+    grid-column: 1 / -1;
+  }
+
   .lcd-val-course {
     gap: 5px;
   }
@@ -3714,7 +3793,9 @@ dialog h3 {
   }
 
   .mock-drawer .fields-2col,
-  .sterzo-cal-block .fields-2col {
+  .sterzo-cal-block .fields-2col,
+  .settings-advanced-body .fields-2col,
+  .settings-advanced-body .fields-3col {
     grid-template-columns: 1fr;
   }
 }
@@ -3734,9 +3815,11 @@ dialog h3 {
   .course-pt-btn,
   .course-points-expand-btn,
   .map-anchor-pin,
+  .settings-advanced-disclosure summary::after,
   .settings-hotkeys-disclosure summary::after,
   input[type="range"]::-webkit-slider-thumb,
-  input[type="number"] {
+  input[type="number"],
+  .settings-advanced-body input[type="text"] {
     transition: none;
   }
 }

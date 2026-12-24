@@ -776,6 +776,12 @@ mod tests {
             steer_scale: 1.0,
             autopilot_mode: "road_follower".to_string(),
             units: "metric".to_string(),
+            trainer_filter: None,
+            hrm_filter: None,
+            sterzo_filter: None,
+            out_dir: "recordings".to_string(),
+            min_distance_m: 50.0,
+            web_addr: crate::storage::DEFAULT_WEB_ADDR.to_string(),
         }
     }
 

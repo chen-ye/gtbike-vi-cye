@@ -1,6 +1,7 @@
 mod ble_ftms;
 mod ble_manager;
 mod ble_sterzo;
+mod map_sync;
 mod routes;
 mod sensors;
 mod service;
@@ -24,7 +25,7 @@ use gtbikevi_physics::{
 };
 use gtbikevi_protocol::{
     cmd_flags, hud_mode, plugin_action, surface, tel_flags, BridgeToPlugin, CommandPacket,
-    PluginToBridge, TelemetryPacket, BIKE_MODELS, BRIDGE_UDP_ADDR, PLUGIN_UDP_ADDR,
+    PluginToBridge, SpawnAtTarget, TelemetryPacket, BIKE_MODELS, BRIDGE_UDP_ADDR, PLUGIN_UDP_ADDR,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
@@ -54,6 +55,11 @@ enum BridgeCommand {
     Service {
         #[command(subcommand)]
         action: service::ServiceAction,
+    },
+    /// Download or refresh cached Leonida map files from GTAVIMap
+    Map {
+        #[command(subcommand)]
+        action: map_sync::MapAction,
     },
 }
 
@@ -106,6 +112,9 @@ struct Args {
     /// Optional substring filter for FTMS trainer Bluetooth name
     #[arg(long)]
     trainer: Option<String>,
+    /// Optional substring filter for BLE Heart Rate monitor Bluetooth name
+    #[arg(long)]
+    hrm: Option<String>,
     /// Optional substring filter for Elite Sterzo Smart Bluetooth name
     #[arg(long)]
     sterzo: Option<String>,
@@ -275,12 +284,63 @@ fn flush_session_records(session_path: Option<&Path>, pending: &mut Vec<SessionR
     }
 }
 
+fn load_graph_into_manager(rm: &Arc<RwLock<RouteManager>>, g_dir: &Path) {
+    let t0 = Instant::now();
+    match RoadGraph::load_from_dir(g_dir) {
+        Ok(graph) => {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            let nodes = graph.node_count();
+            let edges = graph.edge_count();
+            let shapes = graph.shape_count();
+            let has_meta = graph.has_meta();
+            let mut mgr = rm.blocking_write();
+            mgr.road_graph = Some(Arc::new(graph));
+            mgr.graph_loading = false;
+            eprintln!(
+                "[ROUTE] Loaded Leonida road graph in {ms:.0} ms ({nodes} nodes, {edges} edges, {shapes} shapes, meta={has_meta})"
+            );
+        }
+        Err(err) => {
+            let mut mgr = rm.blocking_write();
+            mgr.graph_loading = false;
+            eprintln!("[ROUTE] Failed to load Leonida road graph: {err}");
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
 
     if let Some(BridgeCommand::Service { action }) = args.command {
         return service::run_service_command(action);
+    }
+    if let Some(BridgeCommand::Map { action }) = args.command {
+        return match action {
+            map_sync::MapAction::Sync { dir, force } => {
+                let target_dir = dir
+                    .as_deref()
+                    .map(|p| storage::expand_tilde(&p.to_string_lossy()))
+                    .or_else(storage::default_map_dir)
+                    .unwrap_or_else(|| PathBuf::from("leonida-map"));
+                let report = map_sync::sync_map_cache(&target_dir, force)?;
+                eprintln!(
+                    "[MAP] Sync complete at {} (downloaded: {}, skipped: {})",
+                    storage::contract_tilde(&target_dir),
+                    if report.downloaded.is_empty() {
+                        "none".to_string()
+                    } else {
+                        report.downloaded.join(", ")
+                    },
+                    if report.skipped.is_empty() {
+                        "none".to_string()
+                    } else {
+                        report.skipped.join(", ")
+                    },
+                );
+                Ok(())
+            }
+        };
     }
 
     // E2E/simulated BLE runs stay strictly in-memory so they never read or mutate user files.
@@ -354,16 +414,18 @@ async fn main() -> anyhow::Result<()> {
         steer_deadband: args.steer_deadband,
         steer_scale: args.steer_scale,
         trainer: args.trainer.clone(),
+        hrm: args.hrm.clone(),
         sterzo: args.sterzo.clone(),
         out_dir: args.out_dir.clone(),
         min_distance: args.min_distance,
         web_addr: args.web_addr.clone(),
     });
 
-    let out_dir = storage::expand_tilde(&effective_cfg.out_dir);
-    let min_distance = effective_cfg.min_distance_m;
+    let mut out_dir = storage::expand_tilde(&effective_cfg.out_dir);
+    let mut min_distance = effective_cfg.min_distance_m;
     let web_addr_str = effective_cfg.web_addr.clone();
     let trainer_filter_cfg = effective_cfg.trainer_filter.clone();
+    let hrm_filter_cfg = effective_cfg.hrm_filter.clone();
     let sterzo_filter_cfg = effective_cfg.sterzo_filter.clone();
 
     let mock_ftms = args.mock || args.mock_ftms;
@@ -393,6 +455,12 @@ async fn main() -> anyhow::Result<()> {
         steer_scale: effective_cfg.steer_scale,
         autopilot_mode: effective_cfg.autopilot_mode.clone(),
         units: effective_cfg.units.clone(),
+        trainer_filter: effective_cfg.trainer_filter.clone(),
+        hrm_filter: effective_cfg.hrm_filter.clone(),
+        sterzo_filter: effective_cfg.sterzo_filter.clone(),
+        out_dir: effective_cfg.out_dir.clone(),
+        min_distance_m: effective_cfg.min_distance_m,
+        web_addr: effective_cfg.web_addr.clone(),
     };
 
     let trainer_cfg = TrainerConfig {
@@ -490,7 +558,8 @@ async fn main() -> anyhow::Result<()> {
     }
     let initial_active_route = initial_route_mgr.active_summary();
     let should_load_graph = persist_enabled && map_dir.join("road-graph.json").is_file();
-    if should_load_graph {
+    let should_sync_map = persist_enabled && !map_dir.join("road-graph.json").is_file();
+    if should_load_graph || should_sync_map {
         initial_route_mgr.graph_loading = true;
     }
     let route_manager = Arc::new(RwLock::new(initial_route_mgr));
@@ -500,25 +569,30 @@ async fn main() -> anyhow::Result<()> {
         let rm = route_manager.clone();
         let g_dir = map_dir.clone();
         tokio::task::spawn_blocking(move || {
-            let t0 = Instant::now();
-            match RoadGraph::load_from_dir(&g_dir) {
-                Ok(graph) => {
-                    let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                    let nodes = graph.node_count();
-                    let edges = graph.edge_count();
-                    let shapes = graph.shape_count();
-                    let has_meta = graph.has_meta();
-                    let mut mgr = rm.blocking_write();
-                    mgr.road_graph = Some(Arc::new(graph));
-                    mgr.graph_loading = false;
+            load_graph_into_manager(&rm, &g_dir);
+        });
+    } else if should_sync_map {
+        let rm = route_manager.clone();
+        let g_dir = map_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            eprintln!(
+                "[MAP] road-graph.json missing at {}; starting background GTAVIMap sync",
+                storage::contract_tilde(&g_dir)
+            );
+            match map_sync::sync_map_cache(&g_dir, false) {
+                Ok(report) => {
                     eprintln!(
-                        "[ROUTE] Loaded Leonida road graph in {ms:.0} ms ({nodes} nodes, {edges} edges, {shapes} shapes, meta={has_meta})"
+                        "[MAP] Background sync finished (downloaded: {})",
+                        report.downloaded.join(", ")
                     );
+                    load_graph_into_manager(&rm, &g_dir);
                 }
                 Err(err) => {
                     let mut mgr = rm.blocking_write();
                     mgr.graph_loading = false;
-                    eprintln!("[ROUTE] Failed to load Leonida road graph: {err}");
+                    eprintln!(
+                        "[MAP] Background sync skipped (offline or error): {err}"
+                    );
                 }
             }
         });
@@ -613,6 +687,7 @@ async fn main() -> anyhow::Result<()> {
         elapsed_s: recorder.moving_time_s as u32,
         trackpoints: recorder.point_count(),
         last_saved_gpx: last_saved_gpx.clone(),
+        last_ride_pos: recorder.last_pos().map(|(x, y, z)| [x, y, z]),
         config_path: display_config_path.clone(),
         session_resumed,
         pos_x: 0.0,
@@ -635,8 +710,10 @@ async fn main() -> anyhow::Result<()> {
             target_ftms_rx,
         ));
         if !args.no_hr {
+            let hrm_filter = hrm_filter_cfg.clone();
             tokio::spawn(ble_ftms::run_hr_task(
                 shared_ble.clone(),
+                hrm_filter,
                 hr_tx,
                 want_hrm_rx,
                 target_hrm_rx,
@@ -680,6 +757,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     let mut latest_tel: Option<(TelemetryPacket, Instant)> = None;
+    let mut last_bike_index: usize = 0;
     let mut active_plugin_addr = plugin_addr;
     let mut seq = 0u32;
     let mut plugin_action_seq = 0u32;
@@ -707,6 +785,13 @@ async fn main() -> anyhow::Result<()> {
             }
             Ok(()) = control_rx.changed() => {
                 let updated_ctrl = control_rx.borrow().clone();
+                if updated_ctrl.out_dir != prev_ctrl.out_dir {
+                    out_dir = storage::expand_tilde(&updated_ctrl.out_dir);
+                    route_manager.write().await.out_dir = out_dir.clone();
+                }
+                if updated_ctrl.min_distance_m != prev_ctrl.min_distance_m {
+                    min_distance = updated_ctrl.min_distance_m;
+                }
                 if disk_cfg.apply_control_diff(&prev_ctrl, &updated_ctrl) && config_path.is_some() {
                     config_save_due = Some(Instant::now() + CONFIG_SAVE_DEBOUNCE);
                 }
@@ -931,6 +1016,28 @@ async fn main() -> anyhow::Result<()> {
                     ActionKind::SetHudMode => {
                         enqueue_plugin(plugin_action::SET_HUD_MODE, action.arg.min(hud_mode::OFF));
                     }
+                    ActionKind::RespawnAtLastPos { bike_index } => {
+                        if let Some((x, y, z)) = recorder.last_pos() {
+                            let max_idx = BIKE_MODELS.len().saturating_sub(1);
+                            let idx = bike_index
+                                .map(|b| (b as usize).min(max_idx))
+                                .unwrap_or_else(|| last_bike_index.min(max_idx)) as u8;
+                            let bytes = BridgeToPlugin::SpawnAt(SpawnAtTarget {
+                                bike_idx: idx,
+                                pos: [x, y, z],
+                            })
+                            .to_bytes();
+                            let _ = socket.send_to(&bytes, active_plugin_addr).await;
+                            eprintln!(
+                                "\n[BRIDGE] Sent SpawnAt({}, [{x:.1}, {y:.1}, {z:.1}])",
+                                BIKE_MODELS[idx as usize]
+                            );
+                        } else {
+                            eprintln!(
+                                "\n[BRIDGE] RespawnAtLastPos ignored: no recorded ride position yet."
+                            );
+                        }
+                    }
                 }
             }
             _ = loop_tick.tick() => {
@@ -943,6 +1050,7 @@ async fn main() -> anyhow::Result<()> {
                             active_plugin_addr = src;
                             eprintln!("\n[BRIDGE] Plugin telemetry from {src}");
                         }
+                        last_bike_index = tel_flags::decode_bike_idx(pkt.flags);
                         latest_tel = Some((pkt, Instant::now()));
                     }
                 }
@@ -1356,6 +1464,7 @@ async fn main() -> anyhow::Result<()> {
                         elapsed_s: recorder.moving_time_s as u32,
                         trackpoints: recorder.point_count(),
                         last_saved_gpx: last_saved_gpx.clone(),
+                        last_ride_pos: recorder.last_pos().map(|(x, y, z)| [x, y, z]),
                         config_path: display_config_path.clone(),
                         session_resumed,
                         pos_x,

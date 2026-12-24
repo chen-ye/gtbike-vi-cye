@@ -270,6 +270,8 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await page.getByTestId('btn-spawn-bike').click();
   const respawnPanel = page.getByTestId('respawn-panel');
   await expect(respawnPanel).toBeVisible();
+  await expect(page.getByTestId('btn-spawn-bike-confirm')).toHaveText('Confirm Respawn');
+  await expect(page.getByTestId('btn-respawn-last-pos')).toHaveCount(0);
   await expect(respawnPanel.locator('[data-bike-model="0"]')).toHaveText('Tri-Bike');
   await expect(respawnPanel.locator('[data-bike-model="1"]')).toHaveText('Scorcher (MTB)');
   await respawnPanel.locator('[data-bike-model="1"]').click();
@@ -1447,5 +1449,151 @@ test('Routes road-graph overlay toggle caches payload, shows legend, and renders
 
   // Clear localStorage draft so state stays clean.
   await page.getByTestId('btn-route-clear').click();
+  expect(errors).toEqual([]);
+});
+
+test('Advanced settings accordion patches fields over WS and At Last Ride Pos respawn works', async ({
+  page,
+}) => {
+  /** @type {string[]} */
+  const errors = [];
+  /** @type {Array<{ type?: string; patch?: Record<string, unknown> }>} */
+  const sentPatches = [];
+  /** @type {Array<{ type?: string; action?: string; bike_index?: number }>} */
+  const sentActions = [];
+
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      errors.push(msg.text());
+    }
+  });
+
+  await page.routeWebSocket('**/ws', (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((msg) => {
+      if (typeof msg === 'string') {
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed?.type !== 'welcome' && parsed?.type !== 'sensor_released') {
+            parsed.last_ride_pos = [125.5, -340.25, 14.0];
+            ws.send(JSON.stringify(parsed));
+            return;
+          }
+        } catch {
+          // Pass through unmodified.
+        }
+      }
+      ws.send(msg);
+    });
+    ws.onMessage((msg) => {
+      if (typeof msg === 'string') {
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed?.type === 'patch') {
+            sentPatches.push(parsed);
+          } else if (parsed?.type === 'action') {
+            sentActions.push(parsed);
+          }
+        } catch {
+          // Ignore non-JSON frames.
+        }
+      }
+      server.send(msg);
+    });
+  });
+
+  await page.goto('/#settings');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+
+  // Advanced accordion starts collapsed on #settings.
+  const advanced = page.getByTestId('settings-advanced');
+  await expect(advanced).toBeVisible();
+  await expect(advanced).not.toHaveAttribute('open', '');
+  await expect(page.getByTestId('input-trainer-filter')).toBeHidden();
+
+  // Open Advanced accordion and verify all fields and captions render.
+  const summary = advanced.locator('summary');
+  await summary.click();
+  await expect(advanced).toHaveAttribute('open', '');
+  const trainerInput = page.getByTestId('input-trainer-filter');
+  const minDistInput = page.getByTestId('input-min-distance');
+  await expect(trainerInput).toBeVisible();
+  await expect(page.getByTestId('input-hrm-filter')).toBeVisible();
+  await expect(page.getByTestId('input-sterzo-filter')).toBeVisible();
+  await expect(page.getByTestId('input-out-dir')).toBeVisible();
+  await expect(minDistInput).toBeVisible();
+  await expect(page.getByTestId('input-web-addr')).toBeVisible();
+  await expect(advanced).toContainText('Optional substring match');
+  await expect(advanced).toContainText('Takes effect after restarting the bridge.');
+
+  // Editing BLE filter sends patch over WS; clearing sends empty string.
+  await trainerInput.focus();
+  await trainerInput.fill('KICKR');
+  await trainerInput.dispatchEvent('change');
+  await trainerInput.blur();
+  await expect.poll(() => sentPatches.some((p) => p.patch?.trainer_filter === 'KICKR')).toBe(true);
+  await expect(trainerInput).toHaveValue('KICKR');
+
+  await trainerInput.focus();
+  await trainerInput.fill('');
+  await trainerInput.dispatchEvent('change');
+  await trainerInput.blur();
+  await expect.poll(() => sentPatches.some((p) => p.patch?.trainer_filter === '')).toBe(true);
+
+  // Editing min_distance_m sends numeric patch over WS (and restores initial value).
+  const initialMinDist = await minDistInput.inputValue();
+  const nextMinDist = initialMinDist === '150' ? '200' : '150';
+  await minDistInput.focus();
+  await minDistInput.fill(nextMinDist);
+  await minDistInput.dispatchEvent('change');
+  await minDistInput.blur();
+  await expect
+    .poll(() => sentPatches.some((p) => p.patch?.min_distance_m === Number(nextMinDist)))
+    .toBe(true);
+  await expect(minDistInput).toHaveValue(nextMinDist);
+  await minDistInput.focus();
+  await minDistInput.fill(initialMinDist);
+  await minDistInput.dispatchEvent('change');
+  await minDistInput.blur();
+
+  // Verify zero horizontal overflow and >=44px summary touch target on 390px mobile.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(100);
+  const mobileAdv = await page.evaluate(() => {
+    const sum = document.querySelector('[data-testid="settings-advanced"] summary');
+    return {
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+      summaryHeight: sum?.getBoundingClientRect().height ?? 0,
+    };
+  });
+  expect(mobileAdv.overflow, 'mobile #settings advanced overflow').toBeLessThanOrEqual(0);
+  expect(mobileAdv.summaryHeight, 'mobile advanced summary height').toBeGreaterThanOrEqual(44);
+
+  // Verify At Last Ride Pos respawn option when last_ride_pos is present.
+  await page.getByTestId('nav-ride').click();
+  await page.getByTestId('btn-toggle-menu').click();
+  await page.getByTestId('btn-spawn-bike').click();
+  const respawnPanel = page.getByTestId('respawn-panel');
+  await expect(respawnPanel).toBeVisible();
+  await expect(page.getByTestId('btn-spawn-bike-confirm')).toHaveText('Respawn Here');
+  const lastPosBtn = page.getByTestId('btn-respawn-last-pos');
+  await expect(lastPosBtn).toBeVisible();
+  await expect(lastPosBtn).toHaveText('At Last Ride Pos');
+
+  // Verify zero horizontal overflow on 390px mobile with respawn options open.
+  const mobileRespawnOverflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  expect(mobileRespawnOverflow, 'mobile respawn panel overflow').toBeLessThanOrEqual(0);
+
+  // Select Scorcher (MTB) and respawn at last ride position -> sends WS action & closes picker.
+  await respawnPanel.locator('[data-bike-model="1"]').click();
+  await lastPosBtn.click();
+  await expect(respawnPanel).toBeHidden();
+  await expect
+    .poll(() => sentActions.some((a) => a.action === 'respawn_at_last_pos' && a.bike_index === 1))
+    .toBe(true);
+
   expect(errors).toEqual([]);
 });

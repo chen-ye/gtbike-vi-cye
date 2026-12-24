@@ -435,6 +435,7 @@ async fn run_ftms_session(
 
 pub async fn run_hr_task(
     shared_ble: Arc<SharedBle>,
+    name_filter: Option<String>,
     hr_tx: watch::Sender<HrReading>,
     mut enabled_rx: watch::Receiver<bool>,
     mut target_rx: watch::Receiver<NativeTargetConfig>,
@@ -484,7 +485,7 @@ pub async fn run_hr_task(
                 &shared_ble,
                 &adapter,
                 HRS_SERVICE_UUID,
-                None,
+                name_filter.as_deref(),
                 &current_target,
                 "BLE Heart Rate",
             ) => res,

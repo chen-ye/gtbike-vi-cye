@@ -120,8 +120,8 @@ function roadSpec(key, spec) {
 /** Draw order (bottom to top) so prominent road classes sit above base paved roads. @type {readonly RoadLayerSpec[]} */
 const ROAD_LAYER_SPECS = Object.freeze([
   roadSpec('rail', {
-    opacityNight: 0.55,
-    opacityDay: 0.55,
+    opacityNight: 0.5,
+    opacityDay: 0.5,
     widthMin: 0.9,
     widthMax: 1.6,
     dash: [1, 2],
@@ -130,24 +130,24 @@ const ROAD_LAYER_SPECS = Object.freeze([
   roadSpec('paved', {
     opacityNight: 0.35,
     opacityDay: 0.5,
-    opacityNightZoomed: 0.65,
-    opacityDayZoomed: 0.8,
+    opacityNightZoomed: 0.45,
+    opacityDayZoomed: 0.6,
     widthMin: 1.0,
     widthMax: 2.2,
     dash: null,
     svgDash: null,
   }),
   roadSpec('dirt', {
-    opacityNight: 0.88,
-    opacityDay: 0.88,
+    opacityNight: 0.84,
+    opacityDay: 0.84,
     widthMin: 1.3,
     widthMax: 2.6,
     dash: [3, 2],
     svgDash: '10 6',
   }),
   roadSpec('tunnel', {
-    opacityNight: 0.88,
-    opacityDay: 0.88,
+    opacityNight: 0.82,
+    opacityDay: 0.82,
     widthMin: 1.5,
     widthMax: 2.8,
     dash: [2, 2],

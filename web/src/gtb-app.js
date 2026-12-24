@@ -316,6 +316,8 @@ export class GtbApp extends LitElement {
   #onDualPaneChange = null;
   /** @type {string | null} */
   #editingNumberField = null;
+  /** @type {string | null} */
+  #editingTextField = null;
   /** @type {Map<string, { value: number; until: number }>} */
   #localSliderOverrides = new Map();
   /** @type {HistorySample[]} */
@@ -542,6 +544,11 @@ export class GtbApp extends LitElement {
     this.respawnOpen = false;
   }
 
+  #confirmRespawnAtLastPos() {
+    this.client.respawnAtLastPos(this.selectedBikeIndex);
+    this.respawnOpen = false;
+  }
+
   #startResetTimer() {
     this.#pauseResetTimer();
     this.#resetTimer = window.setTimeout(() => {
@@ -718,6 +725,38 @@ export class GtbApp extends LitElement {
         this.patchControl({ [field]: nextVal });
       }
     }
+  }
+
+  /**
+   * @param {string} field
+   * @param {string} selector
+   * @param {string} serverValue
+   */
+  #textVal(field, selector, serverValue) {
+    if (this.#editingTextField === field) {
+      const el = this.querySelector(selector);
+      if (el instanceof HTMLInputElement) {
+        return el.value;
+      }
+    }
+    return serverValue;
+  }
+
+  /**
+   * @param {string} field
+   * @param {string} serverValue
+   * @param {Event} event
+   * @param {boolean} [allowEmpty]
+   */
+  #commitText(field, serverValue, event, allowEmpty = true) {
+    this.#editingTextField = null;
+    const input = /** @type {HTMLInputElement} */ (event.currentTarget);
+    const nextVal = input.value.trim();
+    if (!allowEmpty && nextVal === '') {
+      input.value = serverValue;
+      return;
+    }
+    this.patchControl({ [field]: nextVal });
   }
 
   /** @param {SensorKind} sensor */
@@ -1592,6 +1631,7 @@ export class GtbApp extends LitElement {
       : '';
 
     const savedGpx = snap?.last_saved_gpx ?? null;
+    const hasLastRidePos = Array.isArray(snap?.last_ride_pos) && snap.last_ride_pos.length === 3;
     const sessionResumed = Boolean(snap?.session_resumed && (snap?.trackpoints ?? 0) > 0);
     const hrSub = this.#hrHudSubtitle(snap?.hrm_status, mockHrm);
 
@@ -1960,18 +2000,32 @@ export class GtbApp extends LitElement {
                                           `,
                                         )}
                                       </div>
-                                      <div class="menu-inline-confirm">
+                                      <div class=${hasLastRidePos ? 'menu-respawn-actions' : 'menu-inline-confirm'}>
                                         <button
                                           type="button"
                                           class="keycap compact"
                                           data-testid="btn-spawn-bike-confirm"
                                           @click=${() => this.#confirmRespawn()}
                                         >
-                                          Confirm Respawn
+                                          ${hasLastRidePos ? 'Respawn Here' : 'Confirm Respawn'}
                                         </button>
+                                        ${
+                                          hasLastRidePos
+                                            ? html`
+                                                <button
+                                                  type="button"
+                                                  class="keycap compact"
+                                                  data-testid="btn-respawn-last-pos"
+                                                  @click=${() => this.#confirmRespawnAtLastPos()}
+                                                >
+                                                  At Last Ride Pos
+                                                </button>
+                                              `
+                                            : null
+                                        }
                                         <button
                                           type="button"
-                                          class="keycap compact"
+                                          class="keycap compact ${hasLastRidePos ? 'menu-respawn-cancel' : ''}"
                                           data-testid="btn-spawn-bike-cancel"
                                           @click=${() => {
                                             this.respawnOpen = false;
@@ -2868,6 +2922,12 @@ export class GtbApp extends LitElement {
     );
     const slopeScale = this.#sliderVal('slope_scale', ctrl?.slope_scale ?? 0.5);
     const autosteerMode = ctrl?.autopilot_mode ?? 'native_ai';
+    const trainerFilter = ctrl?.trainer_filter ?? '';
+    const hrmFilter = ctrl?.hrm_filter ?? '';
+    const sterzoFilter = ctrl?.sterzo_filter ?? '';
+    const outDir = ctrl?.out_dir ?? '';
+    const minDistanceM = ctrl?.min_distance_m ?? 0;
+    const webAddr = ctrl?.web_addr ?? '';
     const webClients = snap?.web_clients ?? 0;
 
     return html`
@@ -3064,6 +3124,147 @@ export class GtbApp extends LitElement {
         </section>
           </div>
         </div>
+        <details class="panel settings-advanced-disclosure" data-testid="settings-advanced">
+          <summary>Advanced</summary>
+          <div class="settings-advanced-body">
+            <div class="settings-advanced-group">
+              <div class="settings-advanced-head">
+                <h3>BLE Name Filters</h3>
+                <p class="control-caption">
+                  Optional substring match for native Windows BLE auto-connect. Leave blank to accept any device.
+                </p>
+              </div>
+              <div class="fields-3col">
+                <div class="control-row">
+                  <label for="adv-trainer-filter">Trainer</label>
+                  <input
+                    id="adv-trainer-filter"
+                    type="text"
+                    data-testid="input-trainer-filter"
+                    placeholder="Any trainer"
+                    .value=${this.#textVal('trainer_filter', '#adv-trainer-filter', trainerFilter)}
+                    @focus=${() => {
+                      this.#editingTextField = 'trainer_filter';
+                    }}
+                    @blur=${() => {
+                      this.#editingTextField = null;
+                    }}
+                    @change=${(/** @type {Event} */ e) =>
+                      this.#commitText('trainer_filter', trainerFilter, e)}
+                  />
+                </div>
+                <div class="control-row">
+                  <label for="adv-hrm-filter">HRM</label>
+                  <input
+                    id="adv-hrm-filter"
+                    type="text"
+                    data-testid="input-hrm-filter"
+                    placeholder="Any HRM"
+                    .value=${this.#textVal('hrm_filter', '#adv-hrm-filter', hrmFilter)}
+                    @focus=${() => {
+                      this.#editingTextField = 'hrm_filter';
+                    }}
+                    @blur=${() => {
+                      this.#editingTextField = null;
+                    }}
+                    @change=${(/** @type {Event} */ e) =>
+                      this.#commitText('hrm_filter', hrmFilter, e)}
+                  />
+                </div>
+                <div class="control-row">
+                  <label for="adv-sterzo-filter">Sterzo</label>
+                  <input
+                    id="adv-sterzo-filter"
+                    type="text"
+                    data-testid="input-sterzo-filter"
+                    placeholder="Any Sterzo"
+                    .value=${this.#textVal('sterzo_filter', '#adv-sterzo-filter', sterzoFilter)}
+                    @focus=${() => {
+                      this.#editingTextField = 'sterzo_filter';
+                    }}
+                    @blur=${() => {
+                      this.#editingTextField = null;
+                    }}
+                    @change=${(/** @type {Event} */ e) =>
+                      this.#commitText('sterzo_filter', sterzoFilter, e)}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-advanced-group">
+              <h3>Recordings</h3>
+              <div class="fields-2col">
+                <div class="control-row">
+                  <label for="adv-out-dir">Output Folder</label>
+                  <input
+                    id="adv-out-dir"
+                    type="text"
+                    data-testid="input-out-dir"
+                    .value=${this.#textVal('out_dir', '#adv-out-dir', outDir)}
+                    @focus=${() => {
+                      this.#editingTextField = 'out_dir';
+                    }}
+                    @blur=${() => {
+                      this.#editingTextField = null;
+                    }}
+                    @change=${(/** @type {Event} */ e) =>
+                      this.#commitText('out_dir', outDir, e, false)}
+                  />
+                </div>
+                <div class="control-row">
+                  <label for="adv-min-distance">Auto-Save Min Distance (m)</label>
+                  <input
+                    id="adv-min-distance"
+                    type="number"
+                    data-testid="input-min-distance"
+                    min="0"
+                    step="10"
+                    .value=${this.#numberVal('min_distance_m', '#adv-min-distance', minDistanceM)}
+                    @focus=${() => {
+                      this.#editingNumberField = 'min_distance_m';
+                    }}
+                    @blur=${() => {
+                      this.#editingNumberField = null;
+                    }}
+                    @change=${(/** @type {Event} */ e) => {
+                      this.#editingNumberField = null;
+                      const val = this.#numValue(e);
+                      if (Number.isFinite(val)) {
+                        const clamped = Math.max(0, val);
+                        if (Math.abs(clamped - minDistanceM) > 1e-4) {
+                          this.patchControl({ min_distance_m: clamped });
+                        }
+                      }
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-advanced-group">
+              <h3>Bridge Server</h3>
+              <div class="control-row">
+                <label for="adv-web-addr">Web Bind Address</label>
+                <input
+                  id="adv-web-addr"
+                  type="text"
+                  data-testid="input-web-addr"
+                  .value=${this.#textVal('web_addr', '#adv-web-addr', webAddr)}
+                  @focus=${() => {
+                    this.#editingTextField = 'web_addr';
+                  }}
+                  @blur=${() => {
+                    this.#editingTextField = null;
+                  }}
+                  @change=${(/** @type {Event} */ e) =>
+                    this.#commitText('web_addr', webAddr, e, false)}
+                />
+                <p class="control-caption">Takes effect after restarting the bridge.</p>
+              </div>
+            </div>
+          </div>
+        </details>
         <details class="panel settings-hotkeys-disclosure">
           <summary>In-Game Hotkeys (PC)</summary>
           ${this.#renderHotkeyTable()}

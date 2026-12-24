@@ -178,13 +178,13 @@ All direct game memory reads use SEH-safe `sys::memRead` gated behind exact `1.0
 
 ---
 
-## 4. UDP v4 Wire Protocol (`crates/protocol`)
+## 4. UDP v5 Wire Protocol (`crates/protocol`)
 
 Typed `serde` + `postcard` binary envelopes exchanged over localhost UDP, prefixed with a 6-byte header (`[MAGIC: u32 LE][PROTOCOL_VERSION: u16 LE][postcard payload]`):
 
-- `MAGIC = 0x4754_4236` (`"GTB6"`), `PROTOCOL_VERSION = 4`
+- `MAGIC = 0x4754_4236` (`"GTB6"`), `PROTOCOL_VERSION = 5`
 - Default ports: Bridge → Plugin `127.0.0.1:47610`, Plugin → Bridge `127.0.0.1:47611`
-- Decoder rejects bad magic, non-v4 versions, truncated frames, invalid variants/bools, and trailing bytes.
+- Decoder rejects bad magic, non-v5 versions, truncated frames, invalid variants/bools, and trailing bytes.
 - **Stale-link fail-safes:**
   - If `GTBikeVI.asi` receives no `BridgeToPlugin::Command` for `> 1000 ms`, it releases speed/steering override and displays offline status on the HUD; `BridgeToPlugin::Route` expires after `> 3000 ms`.
   - If `gtbikevi-bridge` receives no `PluginToBridge::Telemetry` for `> 1000 ms`, it sends `0%` grade to any connected FTMS smart trainer (and forces `0%` whenever FTMS is mocked).
@@ -193,6 +193,7 @@ Typed `serde` + `postcard` binary envelopes exchanged over localhost UDP, prefix
 
 - **`BridgeToPlugin::Command(CommandPacket)` (~30 Hz):** `seq`, `flags` (`cmd_flags`), `target_speed_mps`, `power_w`, `cadence_rpm`, `heart_rate_bpm`, `steer_norm`, `steer_angle_deg`, `brake`, `distance_m`, `elapsed_s`, `action_seq`, `action_code`, `action_arg`, `rider_weight_kg`, `ftp_w`.
 - **`BridgeToPlugin::Route(RouteTarget)` (~5 Hz + immediate on route change):** `active`, `is_final`, `loop_route`, `wp_index`, `wp_total`, `target_x`/`y`/`z`, `distance_done_m`, `distance_remaining_m`, `distance_to_next_m`, `total_distance_m`, `profile_samples: Vec<u8>` (24 normalized elevation points `0..=255` for the Distance cell progress sparkline).
+- **`BridgeToPlugin::SpawnAt(SpawnAtTarget)` (on demand):** `bike_idx: u8`, `pos: [f32; 3]` — spawns the selected bicycle and seats the player at the specified Leonida world coordinates (used by `Menu -> Respawn Bike -> At Last Ride Pos`).
 - **`cmd_flags`:** `ACTIVE (1<<0)`, `AUTOPILOT (1<<1)`, `TRAINER_OK (1<<2)`, `STERZO_OK (1<<3)`, `RECORDING (1<<4)`, `MOCK_MODE (1<<5)`, `NATIVE_STEER (1<<6)`, `AUTO_NATIVE_AI (1<<7)`, `IMPERIAL_UNITS (1<<8)`.
 - **`plugin_action`:** `NONE (0)`, `SPAWN_BIKE (1)`, `CYCLE_BIKE (2)`, `TOGGLE_OVERRIDE (3)`, `TOGGLE_AUTOPILOT (4)`, `TOGGLE_HUD (5)`, `SELECT_BIKE (6)`, `SET_HUD_MODE (7)`.
 
@@ -259,7 +260,7 @@ Key packed `node_flags` counts: `no_gps` (`0x0001`: `1,495`), `junction` (`0x000
 
 ### 6.4 Builder Script & Runtime Integration
 
-- **`scripts/build-road-meta.py`:** Pure Python 3 stdlib CLI. Reads either pre-extracted XML (`--xml-dir`) or invokes `vicerpf` read-only against a GTA VI install (`--game-dir`, `--vicerpf`), writes `~/.config/gtbikevi/leonida-map/road-meta.json` atomically with a round-trip length check, and validates all 59,186 nodes + 11 Leonida landmark spot-checks (`--validate` / `--validate-only`).
+- **`scripts/build-road-meta.py`:** Pure Python 3 stdlib CLI. Reads either pre-extracted XML (`--xml-dir`) or invokes `vicerpf` read-only against a GTA VI install (auto-detecting `--game-dir` / `GTAVI_DIR` and `--vicerpf` / `VICERPF` on Windows, with explicit CLI overrides), writes `~/.config/gtbikevi/leonida-map/road-meta.json` atomically with a round-trip length check, and validates all 59,186 nodes + 11 Leonida landmark spot-checks (`--validate` / `--validate-only`).
 - **`RoadGraph` (`crates/physics/src/routes.rs`) & Bridge (`crates/bridge/src/web.rs`):** Loads `road-meta.json` alongside `road-graph.json`, derives `edge_class(u, v)` (`rail` > `tunnel` > `dirt` > `highway` > `paved`), applies a `10×` A\* edge penalty on rail corridors so routes stay off Metrorail tracks unless forced, computes `SurfaceBreakdown` + `SurfaceSpan` for every snapped route, and serves the 5-class vector overlay once via cached `GET /api/map/roads`.
 
 ---

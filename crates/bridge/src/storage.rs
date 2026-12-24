@@ -527,6 +527,7 @@ pub struct PersistedConfig {
     pub autopilot_mode: String,
     // Devices & paths
     pub trainer_filter: Option<String>,
+    pub hrm_filter: Option<String>,
     pub sterzo_filter: Option<String>,
     pub out_dir: String,
     pub min_distance_m: f32,
@@ -549,6 +550,7 @@ impl Default for PersistedConfig {
             sterzo_center_deg: 0.0,
             autopilot_mode: "native_ai".to_string(),
             trainer_filter: None,
+            hrm_filter: None,
             sterzo_filter: None,
             out_dir: "recordings".to_string(),
             min_distance_m: 50.0,
@@ -569,6 +571,7 @@ pub struct CliConfigOverrides {
     pub steer_deadband: Option<f32>,
     pub steer_scale: Option<f32>,
     pub trainer: Option<String>,
+    pub hrm: Option<String>,
     pub sterzo: Option<String>,
     pub out_dir: Option<PathBuf>,
     pub min_distance: Option<f32>,
@@ -606,6 +609,9 @@ impl PersistedConfig {
         if self.web_addr.trim().is_empty() {
             self.web_addr = DEFAULT_WEB_ADDR.to_string();
         }
+        sanitize_filter(&mut self.trainer_filter);
+        sanitize_filter(&mut self.hrm_filter);
+        sanitize_filter(&mut self.sterzo_filter);
     }
 
     /// Apply explicit CLI overrides (`default < config.toml < CLI`) and sanitize.
@@ -636,6 +642,9 @@ impl PersistedConfig {
         }
         if let Some(v) = cli.trainer {
             self.trainer_filter = Some(v);
+        }
+        if let Some(v) = cli.hrm {
+            self.hrm_filter = Some(v);
         }
         if let Some(v) = cli.sterzo {
             self.sterzo_filter = Some(v);
@@ -692,9 +701,34 @@ impl PersistedConfig {
         if next.autopilot_mode != prev.autopilot_mode {
             self.autopilot_mode = next.autopilot_mode.clone();
         }
+        if next.trainer_filter != prev.trainer_filter {
+            self.trainer_filter = next.trainer_filter.clone();
+        }
+        if next.hrm_filter != prev.hrm_filter {
+            self.hrm_filter = next.hrm_filter.clone();
+        }
+        if next.sterzo_filter != prev.sterzo_filter {
+            self.sterzo_filter = next.sterzo_filter.clone();
+        }
+        if next.out_dir != prev.out_dir {
+            self.out_dir = next.out_dir.clone();
+        }
+        if next.min_distance_m != prev.min_distance_m {
+            self.min_distance_m = next.min_distance_m;
+        }
+        if next.web_addr != prev.web_addr {
+            self.web_addr = next.web_addr.clone();
+        }
         self.sanitize();
         *self != before
     }
+}
+
+fn sanitize_filter(opt: &mut Option<String>) {
+    *opt = opt
+        .take()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
 }
 
 fn clamp_finite(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
@@ -811,6 +845,7 @@ mod tests {
             sterzo_center_deg: -3.25,
             autopilot_mode: "road_follower".to_string(),
             trainer_filter: Some("KICKR".to_string()),
+            hrm_filter: Some("TICKR".to_string()),
             sterzo_filter: Some("STERZO".to_string()),
             out_dir: "~/rides".to_string(),
             min_distance_m: 120.0,
@@ -858,6 +893,19 @@ mod tests {
         assert_eq!(loaded.web_addr, "127.0.0.1:49000");
         assert_eq!(loaded.rider_weight_kg, 82.0);
         assert_eq!(loaded.trainer_filter.as_deref(), Some("KICKR"));
+        assert_eq!(loaded.hrm_filter.as_deref(), Some("TICKR"));
+
+        // Empty/whitespace-only filters normalize to None on sanitize.
+        let mut filter_cfg = PersistedConfig {
+            trainer_filter: Some("  ".to_string()),
+            hrm_filter: Some("".to_string()),
+            sterzo_filter: Some("  STERZO  ".to_string()),
+            ..Default::default()
+        };
+        filter_cfg.sanitize();
+        assert_eq!(filter_cfg.trainer_filter, None);
+        assert_eq!(filter_cfg.hrm_filter, None);
+        assert_eq!(filter_cfg.sterzo_filter.as_deref(), Some("STERZO"));
 
         // Verify mock toggles are NOT serialized into config.toml.
         disk_cfg.sanitize();
@@ -1091,6 +1139,12 @@ mod tests {
             steer_scale: effective.steer_scale,
             autopilot_mode: effective.autopilot_mode.clone(),
             units: effective.units.clone(),
+            trainer_filter: effective.trainer_filter.clone(),
+            hrm_filter: effective.hrm_filter.clone(),
+            sterzo_filter: effective.sterzo_filter.clone(),
+            out_dir: effective.out_dir.clone(),
+            min_distance_m: effective.min_distance_m,
+            web_addr: effective.web_addr.clone(),
         };
 
         // Changing mock fields must not dirty disk_cfg.
@@ -1116,6 +1170,19 @@ mod tests {
         ftp_next.ftp_w = 275.0;
         assert!(disk_cfg.apply_control_diff(&units_next, &ftp_next));
         assert_eq!(disk_cfg.ftp_w, 275.0);
+        assert_eq!(disk_cfg.web_addr, "0.0.0.0:47612");
+
+        // Changing advanced device/path settings persists them cleanly without leaking CLI web_addr.
+        let mut adv_next = ftp_next.clone();
+        adv_next.hrm_filter = Some("  Polar H10  ".to_string());
+        adv_next.trainer_filter = Some("".to_string());
+        adv_next.out_dir = "~/custom-rides".to_string();
+        adv_next.min_distance_m = 25.0;
+        assert!(disk_cfg.apply_control_diff(&ftp_next, &adv_next));
+        assert_eq!(disk_cfg.hrm_filter.as_deref(), Some("Polar H10"));
+        assert_eq!(disk_cfg.trainer_filter, None);
+        assert_eq!(disk_cfg.out_dir, "~/custom-rides");
+        assert_eq!(disk_cfg.min_distance_m, 25.0);
         assert_eq!(disk_cfg.web_addr, "0.0.0.0:47612");
     }
 

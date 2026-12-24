@@ -1,0 +1,152 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional archive version label (defaults to dev-<short-sha>)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    name: Build Windows Release Zip
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release tag and archive name
+        id: meta
+        shell: pwsh
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:EVENT_NAME -eq 'push') {
+            $tag = $env:REF_NAME
+          } elseif ($env:INPUT_TAG -and $env:INPUT_TAG.Trim()) {
+            $tag = $env:INPUT_TAG.Trim()
+          } else {
+            $shortSha = $env:SHA.Substring(0, 7)
+            $tag = "dev-$shortSha"
+          }
+          if ($tag -match '[\\/:*?"<>|]') {
+            throw "Invalid release tag label: '$tag'"
+          }
+          $archiveName = "GTBikeVI-$tag-windows-x64"
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "archive_name=$archiveName" >> $env:GITHUB_OUTPUT
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build release bridge and plugin
+        run: cargo build --release -p gtbikevi-bridge -p gtbikevi-plugin
+
+      - name: Install web dependencies
+        working-directory: web
+        run: bun install --frozen-lockfile
+
+      - name: Stage release bundle and create zip + SHA256SUMS.txt
+        shell: pwsh
+        env:
+          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path "dist" $env:ARCHIVE_NAME
+          if (Test-Path $stage) {
+            Remove-Item -LiteralPath $stage -Recurse -Force
+          }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "web\node_modules") | Out-Null
+
+          # Copy compiled Windows binaries
+          Copy-Item -LiteralPath "target\release\gtbikevi_plugin.dll" -Destination (Join-Path $stage "GTBikeVI.asi") -Force
+          Copy-Item -LiteralPath "target\release\gtbikevi-bridge.exe" -Destination (Join-Path $stage "gtbikevi-bridge.exe") -Force
+
+          # Copy Web UI static assets
+          Copy-Item -LiteralPath "web\index.html" -Destination (Join-Path $stage "web\index.html") -Force
+          Copy-Item -LiteralPath "web\styles.css" -Destination (Join-Path $stage "web\styles.css") -Force
+          Copy-Item -LiteralPath "web\src" -Destination (Join-Path $stage "web\src") -Recurse -Force
+
+          # Copy only runtime import-map packages from web/node_modules
+          $runtimePackages = @(
+            'lit',
+            'lit-html',
+            'lit-element',
+            '@lit',
+            'maplibre-gl',
+            'pmtiles',
+            'fflate'
+          )
+          foreach ($pkg in $runtimePackages) {
+            $src = Join-Path "web\node_modules" $pkg
+            if (-not (Test-Path -LiteralPath $src)) {
+              throw "Missing runtime web package required by import map: $src"
+            }
+            $dst = Join-Path $stage "web\node_modules\$pkg"
+            Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force
+          }
+
+          # Copy top-level documentation
+          Copy-Item -LiteralPath "README.md" -Destination (Join-Path $stage "README.md") -Force
+          if (Test-Path -LiteralPath "LICENSE") {
+            Copy-Item -LiteralPath "LICENSE" -Destination (Join-Path $stage "LICENSE") -Force
+          }
+
+          # Verify staged web/node_modules contains no devDependencies
+          $allowedTopLevel = @('lit', 'lit-html', 'lit-element', '@lit', 'maplibre-gl', 'pmtiles', 'fflate')
+          $actualTopLevel = Get-ChildItem -LiteralPath (Join-Path $stage "web\node_modules") | Select-Object -ExpandProperty Name
+          $unexpected = $actualTopLevel | Where-Object { $_ -notin $allowedTopLevel }
+          if ($unexpected) {
+            throw "Unexpected packages staged in web/node_modules: $($unexpected -join ', ')"
+          }
+
+          # Create zip archive and SHA256SUMS.txt
+          $zipName = "$($env:ARCHIVE_NAME).zip"
+          $zipPath = Join-Path "dist" $zipName
+          if (Test-Path -LiteralPath $zipPath) {
+            Remove-Item -LiteralPath $zipPath -Force
+          }
+          Compress-Archive -LiteralPath $stage -DestinationPath $zipPath -Force
+
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path "dist" "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
+
+          Get-Item -LiteralPath $zipPath, $sumsPath | Format-Table Name, Length -AutoSize
+
+      - name: Upload workflow artifact (manual dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.archive_name }}
+          path: |
+            dist/${{ steps.meta.outputs.archive_name }}.zip
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/${{ steps.meta.outputs.archive_name }}.zip
+            dist/SHA256SUMS.txt
+          generate_release_notes: true
