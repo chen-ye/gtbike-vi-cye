@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   EMPTY_DRAFT,
   SURFACE_CLASSES,
+  anchorGeomIndices,
   appendControlPoint,
   buildRoadsGeoJson,
   deriveRouteView,
@@ -10,6 +11,7 @@ import {
   deserializeDraft,
   draftFromSavedRoute,
   draftSnapKey,
+  effectiveCoursePoints,
   insertControlPoint,
   moveControlPoint,
   orientSurfaceSpans,
@@ -467,4 +469,182 @@ test('deriveRouteView and derivedSnapFromSavedRoute preserve and reverse surface
   assert.ok(seeded);
   assert.deepEqual(seeded.data.surface, surface);
   assert.deepEqual(seeded.data.surface_spans, spans);
+});
+
+test('deriveRouteView consumes exact backend leg_geom_offsets and unsnapped_legs', () => {
+  let draft = appendControlPoint(EMPTY_DRAFT, 0, 0, 'p1');
+  draft = appendControlPoint(draft, 50, 0, 'p2');
+  draft = appendControlPoint(draft, 100, 0, 'p3');
+
+  // Deliberate hairpin/switchback geometry where naive proximity matching would pick wrong vertex.
+  const geom = [
+    { x: 0, y: 0, z: 10 },
+    { x: 50, y: 0, z: 12 }, // idx 1: near p2, but NOT the true offset (idx 3)
+    { x: 50, y: 100, z: 15 },
+    { x: 50, y: 0, z: 20 }, // idx 3: true anchor offset for p2
+    { x: 100, y: 0, z: 25 }, // idx 4: p3
+  ];
+  const snap = makeSnapFor(draft, {
+    anchors: [
+      { x: 0, y: 0, z: 10 },
+      { x: 50, y: 0, z: 20 },
+      { x: 100, y: 0, z: 25 },
+    ],
+    geometry: geom,
+    leg_geom_offsets: [0, 3, 4],
+    unsnapped_legs: [1],
+    snapped_to_graph: false,
+  });
+
+  const view = deriveRouteView(draft, snap);
+  assert.deepEqual(view.anchorGeomOffsets, [0, 3, 4]);
+  assert.deepEqual(view.unsnappedLegs, [1]);
+  assert.ok(view.legMetrics[1].legM > 200, 'leg 1 distance follows exact offset 3 (with detour)');
+  assert.equal(Math.round(view.legMetrics[2].legM), 50);
+
+  // Mismatched leg_geom_offsets length safely falls back to heuristic anchorGeomIndices.
+  const badOffsetsSnap = makeSnapFor(draft, {
+    anchors: [
+      { x: 0, y: 0, z: 10 },
+      { x: 50, y: 0, z: 20 },
+      { x: 100, y: 0, z: 25 },
+    ],
+    geometry: geom,
+    leg_geom_offsets: [0, 4],
+  });
+  const fallbackView = deriveRouteView(draft, badOffsetsSnap);
+  assert.equal(fallbackView.anchorGeomOffsets.length, 3);
+  assert.equal(fallbackView.anchorGeomOffsets[0], 0);
+  assert.equal(fallbackView.anchorGeomOffsets[2], 4);
+});
+
+test('anchorGeomIndices handles closed-loop routes where last anchor equals start', () => {
+  const geom = [
+    { x: 0, y: 0, z: 0 },
+    { x: 50, y: 0, z: 0 },
+    { x: 100, y: 0, z: 0 },
+    { x: 100, y: 100, z: 0 },
+    { x: 0, y: 0, z: 0 },
+  ];
+
+  // Loop [A, B, A]: last anchor equals start -> must resolve to geom.length - 1 (4), not 3!
+  const closedDup = anchorGeomIndices(
+    [
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+      { x: 0, y: 0 },
+    ],
+    geom,
+    true,
+  );
+  assert.deepEqual(closedDup, [0, 2, 4]);
+
+  // Normal loop [A, B, C]: C is distinct from A -> resolves to 3 (not closing vertex 4).
+  const normalLoop = anchorGeomIndices(
+    [
+      { x: 0, y: 0 },
+      { x: 100, y: 0 },
+      { x: 100, y: 100 },
+    ],
+    geom,
+    true,
+  );
+  assert.deepEqual(normalLoop, [0, 2, 3]);
+});
+
+test('deriveRouteView retains prior snapped geometry while snapping is in flight', () => {
+  let draft = appendControlPoint(EMPTY_DRAFT, 0, 0, 'p1');
+  draft = appendControlPoint(draft, 100, 0, 'p2');
+  const snap = makeSnapFor(draft, {
+    surface: { paved_m: 105.5, highway_m: 0, dirt_m: 0, tunnel_m: 0, rail_m: 0 },
+  });
+
+  // Move second anchor -> key no longer matches snap.
+  const movedDraft = moveControlPoint(draft, 1, 200, 0);
+
+  // Without snapping: collapses to straight chord immediately.
+  const chordView = deriveRouteView(movedDraft, snap);
+  assert.equal(chordView.isStale, true);
+  assert.equal(chordView.retainedPriorSnap, false);
+  assert.deepEqual(chordView.geometry, [
+    { x: 0, y: 0, z: 0 },
+    { x: 200, y: 0, z: 0 },
+  ]);
+
+  // With snapping: true -> retains previous snapped geometry softly dimmed while keeping new displayPoints.
+  const pendingView = deriveRouteView(movedDraft, snap, { snapping: true });
+  assert.equal(pendingView.isStale, true);
+  assert.equal(pendingView.retainedPriorSnap, true);
+  assert.deepEqual(pendingView.canonicalGeometry, snap.data.geometry);
+  assert.deepEqual(pendingView.geometry, snap.data.geometry);
+  assert.equal(pendingView.displayPoints[1].x, 200);
+  assert.equal(pendingView.displayPoints[1].z, null);
+  assert.deepEqual(pendingView.anchorGeomOffsets, []);
+  assert.deepEqual(pendingView.unsnappedLegs, []);
+  assert.equal(pendingView.legMetrics[1].legM, 200);
+
+  // Honors reverseRoute on retained geometry.
+  const pendingRev = deriveRouteView(setDraftReverse(movedDraft, true), snap, { snapping: true });
+  assert.equal(pendingRev.retainedPriorSnap, true);
+  assert.deepEqual(pendingRev.geometry[0], snap.data.geometry[2]);
+  assert.deepEqual(pendingRev.geometry[2], snap.data.geometry[0]);
+});
+
+test('effectiveCoursePoints flips Start/Finish order and matches ridden leg distances when reversed', () => {
+  let draft = appendControlPoint(EMPTY_DRAFT, 0, 0, 'p1');
+  draft = appendControlPoint(draft, 300, 0, 'p2');
+  draft = appendControlPoint(draft, 1000, 0, 'p3');
+
+  const snap = makeSnapFor(draft, {
+    anchors: [
+      { x: 0, y: 0, z: 10 },
+      { x: 300, y: 0, z: 25 },
+      { x: 1000, y: 0, z: 50 },
+    ],
+    geometry: [
+      { x: 0, y: 0, z: 10 },
+      { x: 300, y: 0, z: 25 },
+      { x: 1000, y: 0, z: 50 },
+    ],
+    leg_geom_offsets: [0, 1, 2],
+    total_distance_m: 1001,
+  });
+
+  const fwdView = deriveRouteView(draft, snap);
+  const fwdPoints = effectiveCoursePoints(fwdView, false);
+  assert.deepEqual(
+    fwdPoints.map((r) => ({
+      canonical: r.canonicalIndex,
+      display: r.displayIndex,
+      start: r.isStart,
+      end: r.isEnd,
+      legM: Math.round(r.legM),
+      elevM: r.elevM,
+    })),
+    [
+      { canonical: 0, display: 0, start: true, end: false, legM: 0, elevM: 10 },
+      { canonical: 1, display: 1, start: false, end: false, legM: 300, elevM: 25 },
+      { canonical: 2, display: 2, start: false, end: true, legM: 700, elevM: 50 },
+    ],
+  );
+
+  const revPoints = effectiveCoursePoints(
+    deriveRouteView(setDraftReverse(draft, true), snap),
+    true,
+  );
+  assert.deepEqual(
+    revPoints.map((r) => ({
+      canonical: r.canonicalIndex,
+      display: r.displayIndex,
+      start: r.isStart,
+      end: r.isEnd,
+      legM: Math.round(r.legM),
+      elevM: r.elevM,
+    })),
+    [
+      { canonical: 2, display: 0, start: true, end: false, legM: 0, elevM: 50 },
+      { canonical: 1, display: 1, start: false, end: false, legM: 700, elevM: 25 },
+      { canonical: 0, display: 2, start: false, end: true, legM: 300, elevM: 10 },
+    ],
+  );
 });

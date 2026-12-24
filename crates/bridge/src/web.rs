@@ -1807,6 +1807,8 @@ mod tests {
         assert_eq!(status, 200);
         let snapped: SnappedRouteResponse = serde_json::from_str(&body).unwrap();
         assert!(!snapped.snapped_to_graph);
+        assert_eq!(snapped.unsnapped_legs, vec![0]);
+        assert_eq!(snapped.leg_geom_offsets, vec![0, 1]);
         assert!(snapped.total_distance_m > 300.0);
 
         // POST /api/routes create.
@@ -2025,6 +2027,33 @@ mod tests {
         let custom_s = routes.iter().find(|r| r["id"] == "custom-surface").unwrap();
         assert_eq!(custom_s["surface"]["paved_m"], 50.0);
         assert_eq!(custom_s["surface"]["dirt_m"], 100.0);
+
+        // POST /api/routes/snap propagates leg_geom_offsets, snapped_to_graph, and unsnapped_legs.
+        let (status, body) = http_req(
+            addr,
+            "POST",
+            "/api/routes/snap",
+            Some(r#"{"anchors":[{"x":0,"y":0},{"x":200,"y":0}],"loop_route":false}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let ok_snap: SnappedRouteResponse = serde_json::from_str(&body).unwrap();
+        assert!(ok_snap.snapped_to_graph);
+        assert!(ok_snap.unsnapped_legs.is_empty());
+        assert_eq!(ok_snap.leg_geom_offsets, vec![0, 2]);
+
+        let (status, body) = http_req(
+            addr,
+            "POST",
+            "/api/routes/snap",
+            Some(r#"{"anchors":[{"x":0,"y":0},{"x":5000,"y":5000}],"loop_route":false}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let miss_snap: SnappedRouteResponse = serde_json::from_str(&body).unwrap();
+        assert!(!miss_snap.snapped_to_graph);
+        assert_eq!(miss_snap.unsnapped_legs, vec![0]);
+        assert!(miss_snap.surface.is_empty());
 
         server.abort();
     }

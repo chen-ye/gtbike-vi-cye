@@ -86,10 +86,10 @@ class ScriptError(Exception):
 def classify_node(fl: int, bda: int, bd3: int) -> int:
     if fl & (1 << 3):
         return 4  # water
+    if bda == 11:
+        return 5  # rail (checked before tunnel so underground Metrorail stays rail)
     if fl & (1 << 5):
         return 3  # tunnel
-    if bda == 11:
-        return 5  # rail
     if bda in (0, 1):
         return 1  # highway (interstate/expressway or major arterial)
     if bda == 5 or (bd3 >= 3 and bda not in (0, 1, 2, 3)):

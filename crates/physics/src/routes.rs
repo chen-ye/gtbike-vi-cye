@@ -11,21 +11,36 @@ use serde::{Deserialize, Serialize};
 
 const CELL_SIZE_M: f32 = 200.0;
 const SNAP_MAX_DIST_M: f32 = 500.0;
+const SNAP_CANDIDATE_WINDOW_M: f32 = 40.0;
+const LONG_EDGE_BOTH_ENDPOINTS_M: f32 = 25.0;
+const SERVICE_ALLEY_NEARBY_NON_ALLEY_M: f32 = 12.0;
+const SERVICE_ALLEY_BIAS_M: f32 = 15.0;
+const VITERBI_K_SHORT: usize = 6;
+const VITERBI_K_LONG: usize = 3;
+const VITERBI_LONG_ROUTE_ANCHORS: usize = 24;
 // Strongly penalize wrong-way edges to align with GTA VI `native_ai` legal-direction routing
 // while still allowing short connectors when an anchor lands on a one-way ramp.
 const REVERSE_ONEWAY_PENALTY: f32 = 4.5;
 const NO_GPS_PENALTY: f32 = 3.0;
-// Penalize retracing edges already traversed by earlier legs while keeping multipliers >= 1.0
-// so the 2D Euclidean A* heuristic remains admissible.
-const BACKTRACK_EDGE_PENALTY: f32 = 3.5;
-// Penalize immediate >120° U-turns leaving a leg's start node when an alternative exists.
+// Penalize retracing edges traversed by the immediately preceding leg while keeping multipliers
+// >= 1.0 so the 2D Euclidean A* heuristic remains admissible.
+const BACKTRACK_EDGE_PENALTY: f32 = 2.2;
+// Gentle penalty applied to edges from earlier legs on loop closing legs only.
+const EARLIER_LEG_BACKTRACK_PENALTY: f32 = 1.35;
+// Penalize parking lots, garages, and alleys (when edge is not dirt) so urban routes stay on streets.
+const SERVICE_ALLEY_PENALTY: f32 = 2.2;
+// Penalize immediate >120° U-turns leaving a leg's start node when a short alternative exists.
 const UTURN_DOT_THRESHOLD: f32 = -0.5;
-const UTURN_PENALTY_M: f32 = 250.0;
+const UTURN_PENALTY_M: f32 = 80.0;
 const DEFAULT_WAYPOINT_RADIUS_M: f32 = 20.0;
 const DEFAULT_TURN_RADIUS_M: f32 = 16.0;
 const DEFAULT_MIN_WP_SPACING_M: f32 = 120.0;
 const DEFAULT_MAX_WP_SPACING_M: f32 = 180.0;
 const DEFAULT_TURN_ANGLE_DEG: f32 = 22.0;
+const SHARP_TURN_ANGLE_DEG: f32 = 50.0;
+const SHARP_TURN_MIN_SPACING_M: f32 = 12.0;
+const TURN_LOOK_DIST_M: f32 = 15.0;
+const ANCHOR_WP_DEDUP_M: f32 = 2.0;
 pub const DEFAULT_PROFILE_SAMPLES: usize = 24;
 
 pub const ROAD_CLASS_PAVED: u8 = 0;
@@ -34,6 +49,19 @@ pub const ROAD_CLASS_DIRT: u8 = 2;
 pub const ROAD_CLASS_TUNNEL: u8 = 3;
 pub const ROAD_CLASS_WATER: u8 = 4;
 pub const ROAD_CLASS_RAIL: u8 = 5;
+
+/// Raw node flag bit 0 (`b[0]&0x01`): off-GPS / non-routable shortcut.
+pub const FLAG_NO_GPS: u16 = 0x0001;
+/// Raw node flag bit 5 (`b[0]&0x20`): road tunnel / covered structure.
+pub const FLAG_TUNNEL: u16 = 0x0004;
+/// Raw node flag bit 41 (`b[5]&0x02`): elevated bridge / viaduct / upper deck.
+pub const FLAG_ELEVATED: u16 = 0x0008;
+/// Raw node flag bit 12 (`b[1]&0x10`): secondary / non-primary network.
+pub const FLAG_OFF_MAIN: u16 = 0x0020;
+/// Raw `_0xBDA79497 in {9, 10}`: parking lot / garage / alley / yard.
+pub const FLAG_SERVICE_OR_ALLEY: u16 = 0x0080;
+/// Raw `_0xBDA79497 == 11`: rail / Metrorail / shuttle.
+pub const FLAG_RAIL: u16 = 0x0800;
 
 const RAIL_EDGE_PENALTY: f32 = 10.0;
 
@@ -169,6 +197,20 @@ pub struct SnappedRoute {
     pub surface: SurfaceBreakdown,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_spans: Vec<SurfaceSpan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leg_geom_offsets: Vec<usize>,
+    #[serde(default)]
+    pub snapped_to_graph: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsnapped_legs: Vec<usize>,
+}
+
+/// Candidate graph node generated from edge-polyline projection for multi-candidate snapping.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SnapCandidate {
+    pub node: usize,
+    pub snap_dist_m: f32,
+    pub bias_m: f32,
 }
 
 #[inline]
@@ -304,9 +346,20 @@ pub fn build_profile_samples(geometry: &[RoutePoint], count: usize) -> Vec<u8> {
 }
 
 /// Decimate a dense road-snapped polyline into navigable waypoints spaced between
-/// `min_spacing_m` and `max_spacing_m`, or earlier on turns exceeding `turn_angle_deg`.
+/// `min_spacing_m` and `max_spacing_m`, or earlier on turns exceeding `turn_angle_deg`
+/// measured using a local tangent (~15 m backward and forward along the polyline).
 pub fn decimate_to_waypoints(
     geometry: &[RoutePoint],
+    min_spacing_m: f32,
+    max_spacing_m: f32,
+    turn_angle_deg: f32,
+) -> Vec<RouteWaypoint> {
+    decimate_to_waypoints_with_anchors(geometry, &[], min_spacing_m, max_spacing_m, turn_angle_deg)
+}
+
+fn decimate_to_waypoints_with_anchors(
+    geometry: &[RoutePoint],
+    anchor_geom_indices: &[usize],
     min_spacing_m: f32,
     max_spacing_m: f32,
     turn_angle_deg: f32,
@@ -326,17 +379,22 @@ pub fn decimate_to_waypoints(
 
     let min_sp = min_spacing_m.max(1.0);
     let max_sp = max_spacing_m.max(min_sp);
-    let sharp_min_sp = (min_sp * 0.3).max(20.0).min(min_sp);
+    let gentle_min_sp = (min_sp * 0.3).max(20.0).min(min_sp);
+    let sharp_min_sp = SHARP_TURN_MIN_SPACING_M.min(gentle_min_sp);
     let turn_rad = turn_angle_deg.max(0.0).to_radians();
+    let sharp_turn_rad = SHARP_TURN_ANGLE_DEG.max(turn_angle_deg.max(0.0)).to_radians();
 
-    let mut out = Vec::new();
+    let mut out: Vec<(usize, RouteWaypoint)> = Vec::new();
     let start = geometry[0];
-    out.push(RouteWaypoint {
-        x: start.x,
-        y: start.y,
-        z: start.z,
-        radius_m: DEFAULT_WAYPOINT_RADIUS_M,
-    });
+    out.push((
+        0,
+        RouteWaypoint {
+            x: start.x,
+            y: start.y,
+            z: start.z,
+            radius_m: DEFAULT_WAYPOINT_RADIUS_M,
+        },
+    ));
 
     let mut last_emitted = start;
     let mut dist_since_last = 0.0f32;
@@ -348,47 +406,109 @@ pub fn decimate_to_waypoints(
 
         let emit_for_max = dist_since_last >= max_sp;
         let emit_for_turn = if !emit_for_max && dist_since_last >= sharp_min_sp {
-            // Look ahead slightly (~20 m) so smooth curved corners still register their true bend.
-            let mut look = i + 1;
-            let mut ahead = dist_2d_coords(cur.x, cur.y, geometry[look].x, geometry[look].y);
-            while look + 1 < geometry.len() && ahead < 20.0 {
-                look += 1;
-                ahead +=
-                    dist_2d_coords(geometry[look - 1].x, geometry[look - 1].y, geometry[look].x, geometry[look].y);
-            }
-            let next = geometry[look];
-            heading_change_rad(last_emitted, cur, next) >= turn_rad
+            let p_prev = walk_backward_2d(geometry, i, TURN_LOOK_DIST_M);
+            let p_next = walk_forward_2d(geometry, i, TURN_LOOK_DIST_M);
+            let angle = heading_change_rad(p_prev, cur, p_next);
+            angle >= sharp_turn_rad || (dist_since_last >= gentle_min_sp && angle >= turn_rad)
         } else {
             false
         };
 
         if emit_for_max || emit_for_turn {
-            out.push(RouteWaypoint {
-                x: cur.x,
-                y: cur.y,
-                z: cur.z,
-                radius_m: if emit_for_turn {
-                    DEFAULT_TURN_RADIUS_M
-                } else {
-                    DEFAULT_WAYPOINT_RADIUS_M
+            out.push((
+                i,
+                RouteWaypoint {
+                    x: cur.x,
+                    y: cur.y,
+                    z: cur.z,
+                    radius_m: if emit_for_turn {
+                        DEFAULT_TURN_RADIUS_M
+                    } else {
+                        DEFAULT_WAYPOINT_RADIUS_M
+                    },
                 },
-            });
+            ));
             last_emitted = cur;
             dist_since_last = 0.0;
         }
     }
 
-    let end = *geometry.last().unwrap();
+    let last_idx = geometry.len() - 1;
+    let end = geometry[last_idx];
     if dist_3d(last_emitted, end) > 1.0 || out.len() == 1 {
-        out.push(RouteWaypoint {
-            x: end.x,
-            y: end.y,
-            z: end.z,
-            radius_m: DEFAULT_WAYPOINT_RADIUS_M,
-        });
+        out.push((
+            last_idx,
+            RouteWaypoint {
+                x: end.x,
+                y: end.y,
+                z: end.z,
+                radius_m: DEFAULT_WAYPOINT_RADIUS_M,
+            },
+        ));
     }
 
-    out
+    // Preserve every snapped anchor point as a waypoint (deduped within 2 m) in route order.
+    if !anchor_geom_indices.is_empty() {
+        for &gidx in anchor_geom_indices {
+            let Some(&pt) = geometry.get(gidx) else {
+                continue;
+            };
+            let covered = out
+                .iter()
+                .any(|(_, wp)| dist_2d_coords(wp.x, wp.y, pt.x, pt.y) <= ANCHOR_WP_DEDUP_M);
+            if covered {
+                continue;
+            }
+            let insert_pos = out
+                .iter()
+                .position(|&(existing_idx, _)| existing_idx > gidx)
+                .unwrap_or(out.len());
+            out.insert(
+                insert_pos,
+                (
+                    gidx,
+                    RouteWaypoint {
+                        x: pt.x,
+                        y: pt.y,
+                        z: pt.z,
+                        radius_m: DEFAULT_WAYPOINT_RADIUS_M,
+                    },
+                ),
+            );
+        }
+    }
+
+    out.into_iter().map(|(_, wp)| wp).collect()
+}
+
+fn walk_backward_2d(geometry: &[RoutePoint], idx: usize, target_dist_m: f32) -> RoutePoint {
+    let mut k = idx;
+    let mut dist = 0.0f32;
+    while k > 0 && dist < target_dist_m {
+        dist += dist_2d_coords(
+            geometry[k].x,
+            geometry[k].y,
+            geometry[k - 1].x,
+            geometry[k - 1].y,
+        );
+        k -= 1;
+    }
+    geometry[k]
+}
+
+fn walk_forward_2d(geometry: &[RoutePoint], idx: usize, target_dist_m: f32) -> RoutePoint {
+    let mut k = idx;
+    let mut dist = 0.0f32;
+    while k + 1 < geometry.len() && dist < target_dist_m {
+        dist += dist_2d_coords(
+            geometry[k].x,
+            geometry[k].y,
+            geometry[k + 1].x,
+            geometry[k + 1].y,
+        );
+        k += 1;
+    }
+    geometry[k]
 }
 
 fn heading_change_rad(a: RoutePoint, b: RoutePoint, c: RoutePoint) -> f32 {
@@ -500,10 +620,70 @@ struct RawRoadMeta {
     #[serde(default)]
     node_count: usize,
     node_class: Vec<u8>,
+    #[serde(default)]
+    node_flags: Vec<u16>,
 }
 
-/// Leonida road graph with spatial hash grid, reverse wrong-way edges for bicycles,
-/// optional curved shape expansion, optional road surface/class metadata, and A* routing.
+#[derive(Debug, Clone, Copy)]
+struct UndirectedEdge {
+    u: u32,
+    v: u32,
+    length_m: f32,
+    is_service_or_alley: bool,
+    /// `1` if raw graph only has `u -> v`, `-1` if only `v -> u`, `0` if two-way.
+    oneway_dir: i8,
+}
+
+/// Reusable A* scratch buffers using a generation counter for O(1) resets across
+/// multi-candidate Viterbi searches on large graphs.
+struct AStarScratch {
+    g_score: Vec<f32>,
+    came_from: Vec<u32>,
+    gen: Vec<u32>,
+    cur_gen: u32,
+    heap: BinaryHeap<AStarState>,
+}
+
+impl AStarScratch {
+    fn new(node_count: usize) -> Self {
+        Self {
+            g_score: vec![f32::INFINITY; node_count],
+            came_from: vec![u32::MAX; node_count],
+            gen: vec![0u32; node_count],
+            cur_gen: 0,
+            heap: BinaryHeap::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.cur_gen = self.cur_gen.wrapping_add(1);
+        if self.cur_gen == 0 {
+            self.gen.fill(0);
+            self.cur_gen = 1;
+        }
+        self.heap.clear();
+    }
+
+    #[inline]
+    fn get_g(&self, node: usize) -> f32 {
+        if self.gen[node] == self.cur_gen {
+            self.g_score[node]
+        } else {
+            f32::INFINITY
+        }
+    }
+
+    #[inline]
+    fn set_g(&mut self, node: usize, g: f32, parent: u32) {
+        self.gen[node] = self.cur_gen;
+        self.g_score[node] = g;
+        self.came_from[node] = parent;
+    }
+}
+
+/// Leonida road graph with connected-component filtering, 200 m edge/polyline spatial hash grid,
+/// reverse wrong-way edges for bicycles, optional curved shape expansion, optional road
+/// surface/class & flag metadata, and multi-candidate Viterbi + A* routing.
 #[derive(Debug, Clone)]
 pub struct RoadGraph {
     nodes: Vec<GraphNode>,
@@ -512,6 +692,13 @@ pub struct RoadGraph {
     shapes: HashMap<u64, Vec<[f32; 3]>>,
     grid: HashMap<(i32, i32), Vec<u32>>,
     node_class: Vec<u8>,
+    node_flags: Vec<u16>,
+    node_component: Vec<u32>,
+    main_component: u32,
+    valid_edges: Vec<UndirectedEdge>,
+    edge_grid: HashMap<(i32, i32), Vec<u32>>,
+    /// Directed pairs `(u, v)` present in raw input; used to detect one-way edges.
+    raw_oneway_edges: HashMap<u64, i8>,
 }
 
 impl RoadGraph {
@@ -563,11 +750,11 @@ impl RoadGraph {
             Vec::new()
         };
 
-        let node_class = meta_path
+        let (node_class, node_flags) = meta_path
             .map(|mp| load_optional_meta(mp, region.nodes.len()))
             .unwrap_or_default();
 
-        Ok(Self::from_raw_nodes(region.nodes.clone(), raw_shapes)?.with_node_classes(node_class))
+        Self::from_raw_nodes_with_meta(region.nodes.clone(), raw_shapes, node_class, node_flags)
     }
 
     /// Construct a `RoadGraph` from raw JSON strings (handy for unit tests).
@@ -595,19 +782,32 @@ impl RoadGraph {
                 .shapes,
             None => Vec::new(),
         };
-        let node_class = meta_json
+        let (node_class, node_flags) = meta_json
             .map(|mj| parse_optional_meta_str(mj, region.nodes.len()))
             .unwrap_or_default();
-        Ok(Self::from_raw_nodes(region.nodes.clone(), raw_shapes)?.with_node_classes(node_class))
+        Self::from_raw_nodes_with_meta(region.nodes.clone(), raw_shapes, node_class, node_flags)
     }
 
-    /// Attach per-node road class metadata. Ignored if length does not match `node_count()`.
-    pub fn with_node_classes(mut self, node_class: Vec<u8>) -> Self {
+    /// Attach per-node road class metadata (clears `node_flags`). Ignored if length does not
+    /// match `node_count()`. Rebuilds the valid edge spatial index.
+    pub fn with_node_classes(self, node_class: Vec<u8>) -> Self {
+        self.with_node_meta(node_class, Vec::new())
+    }
+
+    /// Attach per-node road class and packed flag metadata. Mismatched lengths degrade to empty.
+    /// Rebuilds the valid edge spatial index so rail/service flags take effect immediately.
+    pub fn with_node_meta(mut self, node_class: Vec<u8>, node_flags: Vec<u16>) -> Self {
         if node_class.len() == self.nodes.len() {
             self.node_class = node_class;
         } else {
             self.node_class.clear();
         }
+        if node_flags.len() == self.nodes.len() {
+            self.node_flags = node_flags;
+        } else {
+            self.node_flags.clear();
+        }
+        self.rebuild_edge_index();
         self
     }
 
@@ -618,6 +818,15 @@ impl RoadGraph {
     pub fn from_raw_nodes(
         raw_nodes: Vec<(f32, f32, f32, Vec<u32>)>,
         raw_shapes: Vec<(u32, u32, Vec<[f32; 3]>)>,
+    ) -> Result<Self, String> {
+        Self::from_raw_nodes_with_meta(raw_nodes, raw_shapes, Vec::new(), Vec::new())
+    }
+
+    fn from_raw_nodes_with_meta(
+        raw_nodes: Vec<(f32, f32, f32, Vec<u32>)>,
+        raw_shapes: Vec<(u32, u32, Vec<[f32; 3]>)>,
+        node_class: Vec<u8>,
+        node_flags: Vec<u16>,
     ) -> Result<Self, String> {
         let node_count = raw_nodes.len();
         if node_count > u32::MAX as usize {
@@ -660,7 +869,8 @@ impl RoadGraph {
         }
 
         // Second pass: add reverse wrong-way edges for bicycles where the opposite direction
-        // does not exist in the raw graph.
+        // does not exist in the raw graph, recording one-way orientation per undirected pair.
+        let mut raw_oneway_edges: HashMap<u64, i8> = HashMap::new();
         for (u_idx, &(_, _, _, ref enc_edges)) in raw_nodes.iter().enumerate() {
             let u = u_idx as u32;
             for &enc in enc_edges {
@@ -670,6 +880,8 @@ impl RoadGraph {
                 }
                 let rev_key = edge_key(v, u);
                 if directed_set.insert(rev_key) {
+                    let (lo, hi, dir) = if u < v { (u, v, 1i8) } else { (v, u, -1i8) };
+                    raw_oneway_edges.insert(undirected_edge_key(lo, hi), dir);
                     let no_gps = (enc & 1) != 0;
                     let len = edge_length_m(&nodes, &shapes, v, u);
                     let mut mult = REVERSE_ONEWAY_PENALTY;
@@ -698,23 +910,176 @@ impl RoadGraph {
         }
         edge_offsets.push(edges.len() as u32);
 
-        Ok(Self {
+        let (node_component, main_component) = compute_components(node_count, &edge_offsets, &edges);
+
+        let valid_class = if node_class.len() == node_count {
+            node_class
+        } else {
+            Vec::new()
+        };
+        let valid_flags = if node_flags.len() == node_count {
+            node_flags
+        } else {
+            Vec::new()
+        };
+
+        let mut graph = Self {
             nodes,
             edge_offsets,
             edges,
             shapes,
             grid,
-            node_class: Vec::new(),
-        })
+            node_class: valid_class,
+            node_flags: valid_flags,
+            node_component,
+            main_component,
+            valid_edges: Vec::new(),
+            edge_grid: HashMap::new(),
+            raw_oneway_edges,
+        };
+        graph.rebuild_edge_index();
+        Ok(graph)
+    }
+
+    fn rebuild_edge_index(&mut self) {
+        self.valid_edges.clear();
+        self.edge_grid.clear();
+
+        let node_count = self.nodes.len();
+        if node_count == 0 {
+            return;
+        }
+
+        for u_idx in 0..node_count {
+            if !self.is_main_component_node(u_idx) || self.is_rail_node(u_idx) {
+                continue;
+            }
+            let u = u_idx as u32;
+            let nu = self.nodes[u_idx];
+            let e_start = self.edge_offsets[u_idx] as usize;
+            let e_end = self.edge_offsets[u_idx + 1] as usize;
+            for &edge in &self.edges[e_start..e_end] {
+                let v = edge.to;
+                let v_idx = v as usize;
+                // Graph adjacency is symmetric (reverse edges are added for all directed links),
+                // so u < v visits every undirected edge exactly once.
+                if v_idx <= u_idx {
+                    continue;
+                }
+                if !self.is_main_component_node(v_idx) || self.is_rail_node(v_idx) {
+                    continue;
+                }
+                let nv = self.nodes[v_idx];
+                let mut min_x = nu.x.min(nv.x);
+                let mut max_x = nu.x.max(nv.x);
+                let mut min_y = nu.y.min(nv.y);
+                let mut max_y = nu.y.max(nv.y);
+                if let Some(via) = self
+                    .shapes
+                    .get(&edge_key(u, v))
+                    .or_else(|| self.shapes.get(&edge_key(v, u)))
+                {
+                    for &[vx, vy, _] in via {
+                        min_x = min_x.min(vx);
+                        max_x = max_x.max(vx);
+                        min_y = min_y.min(vy);
+                        max_y = max_y.max(vy);
+                    }
+                }
+                if !min_x.is_finite()
+                    || !max_x.is_finite()
+                    || !min_y.is_finite()
+                    || !max_y.is_finite()
+                {
+                    continue;
+                }
+
+                let length_m = edge_length_m(&self.nodes, &self.shapes, u, v);
+                let is_service_or_alley = self.is_penalized_service_alley(u, v);
+                let oneway_dir = self
+                    .raw_oneway_edges
+                    .get(&undirected_edge_key(u, v))
+                    .copied()
+                    .unwrap_or(0);
+
+                let edge_idx = self.valid_edges.len() as u32;
+                self.valid_edges.push(UndirectedEdge {
+                    u,
+                    v,
+                    length_m,
+                    is_service_or_alley,
+                    oneway_dir,
+                });
+
+                let (cmin_x, cmin_y) = grid_cell(min_x, min_y);
+                let (cmax_x, cmax_y) = grid_cell(max_x, max_y);
+                for cy in cmin_y..=cmax_y {
+                    for cx in cmin_x..=cmax_x {
+                        self.edge_grid.entry((cx, cy)).or_default().push(edge_idx);
+                    }
+                }
+            }
+        }
     }
 
     pub fn has_meta(&self) -> bool {
         !self.node_class.is_empty()
     }
 
-    /// Classify an undirected edge `(u, v)` using per-node road class metadata.
+    pub fn has_node_flags(&self) -> bool {
+        !self.node_flags.is_empty()
+    }
+
+    pub fn main_component(&self) -> u32 {
+        self.main_component
+    }
+
+    pub fn main_component_size(&self) -> usize {
+        self.node_component
+            .iter()
+            .filter(|&&c| c == self.main_component)
+            .count()
+    }
+
+    pub fn node_component(&self, n: usize) -> Option<u32> {
+        self.node_component.get(n).copied()
+    }
+
+    pub fn is_main_component_node(&self, n: usize) -> bool {
+        self.node_component.get(n).copied() == Some(self.main_component)
+    }
+
+    pub fn node_flags(&self, n: usize) -> u16 {
+        self.node_flags.get(n).copied().unwrap_or(0)
+    }
+
+    /// True if node `n` is classified as rail (`node_class == 5`) or carries `FLAG_RAIL`
+    /// (catches underground Metrorail nodes misclassified as road tunnel in older metadata).
+    pub fn is_rail_node(&self, n: usize) -> bool {
+        let cls = self.node_class.get(n).copied().unwrap_or(ROAD_CLASS_PAVED);
+        let flags = self.node_flags.get(n).copied().unwrap_or(0);
+        cls == ROAD_CLASS_RAIL || (flags & FLAG_RAIL) != 0
+    }
+
+    #[inline]
+    fn is_service_or_alley_node(&self, n: usize) -> bool {
+        (self.node_flags(n) & FLAG_SERVICE_OR_ALLEY) != 0
+    }
+
+    #[inline]
+    fn is_penalized_service_alley(&self, u: u32, v: u32) -> bool {
+        if self.node_flags.is_empty() {
+            return false;
+        }
+        if self.edge_class(u, v) == ROAD_CLASS_DIRT {
+            return false;
+        }
+        self.is_service_or_alley_node(u as usize) || self.is_service_or_alley_node(v as usize)
+    }
+
+    /// Classify an undirected edge `(u, v)` using per-node road class and flag metadata.
     pub fn edge_class(&self, u: u32, v: u32) -> u8 {
-        if self.node_class.is_empty() {
+        if self.node_class.is_empty() && self.node_flags.is_empty() {
             return ROAD_CLASS_PAVED;
         }
         let ca = self
@@ -727,7 +1092,7 @@ impl RoadGraph {
             .get(v as usize)
             .copied()
             .unwrap_or(ROAD_CLASS_PAVED);
-        if ca == ROAD_CLASS_RAIL || cb == ROAD_CLASS_RAIL {
+        if self.is_rail_node(u as usize) || self.is_rail_node(v as usize) {
             ROAD_CLASS_RAIL
         } else if ca == ROAD_CLASS_TUNNEL && cb == ROAD_CLASS_TUNNEL {
             ROAD_CLASS_TUNNEL
@@ -735,6 +1100,8 @@ impl RoadGraph {
             ROAD_CLASS_DIRT
         } else if ca == ROAD_CLASS_HIGHWAY && cb == ROAD_CLASS_HIGHWAY {
             ROAD_CLASS_HIGHWAY
+        } else if ca == ROAD_CLASS_WATER || cb == ROAD_CLASS_WATER {
+            ROAD_CLASS_WATER
         } else {
             ROAD_CLASS_PAVED
         }
@@ -756,16 +1123,29 @@ impl RoadGraph {
         self.nodes.get(idx).map(|n| [n.x, n.y, n.z])
     }
 
-    /// Find the nearest road node within the default snap radius (500 m).
+    /// Find the nearest valid main-component non-rail road node within the default snap radius
+    /// (500 m) using edge-polyline projection (falling back to vertex scan only when the graph
+    /// has zero edges in unit tests).
     pub fn nearest_node(&self, x: f32, y: f32) -> Option<usize> {
         self.nearest_node_within(x, y, SNAP_MAX_DIST_M)
     }
 
-    /// Find the nearest road node within `max_dist_m` meters using the 2D spatial hash grid.
+    /// Find the nearest valid main-component non-rail road node within `max_dist_m` meters
+    /// using edge-polyline projection (falling back to vertex scan only when the graph has zero
+    /// edges in unit tests).
     pub fn nearest_node_within(&self, x: f32, y: f32, max_dist_m: f32) -> Option<usize> {
         if self.nodes.is_empty() || max_dist_m <= 0.0 || !x.is_finite() || !y.is_finite() {
             return None;
         }
+        if self.edges.is_empty() {
+            return self.nearest_vertex_within(x, y, max_dist_m);
+        }
+        self.snap_candidates(x, y, max_dist_m, 1)
+            .first()
+            .map(|c| c.node)
+    }
+
+    fn nearest_vertex_within(&self, x: f32, y: f32, max_dist_m: f32) -> Option<usize> {
         let (cx, cy) = grid_cell(x, y);
         let max_rings = (max_dist_m / CELL_SIZE_M).ceil() as i32;
         let max_dist_sq = max_dist_m * max_dist_m;
@@ -811,9 +1191,283 @@ impl RoadGraph {
         best.map(|(idx, _)| idx)
     }
 
-    /// Snap anchors onto the road graph, run A* between consecutive pairs (and back to start
-    /// when `loop_route && anchors.len() >= 2`), expand curved edge shapes, and compute
-    /// waypoints + elevation profile sparkline.
+    /// Return up to `max_k` candidate nodes projected onto nearby valid undirected edge
+    /// polylines (main component, non-rail) within `max_dist_m`.
+    ///
+    /// - Edges within `min(best_d_edge + 40 m, max_dist_m)` emit their closer endpoint, plus
+    ///   their opposite endpoint when the edge is longer than 25 m so mid-edge clicks can
+    ///   continue forward without backtracking.
+    /// - Service/alley edges receive a `+15 m` `bias_m` whenever a non-alley edge lies within
+    ///   `best_d_edge + 12 m`.
+    /// - Deduplicates by node index (keeping lowest `snap_dist_m + bias_m`), sorts by
+    ///   `(snap_dist_m + bias_m, d_node, node)`, and preserves opposite-carriageway parallel
+    ///   one-way twins within 40 m when truncating to `max_k`.
+    pub fn snap_candidates(
+        &self,
+        x: f32,
+        y: f32,
+        max_dist_m: f32,
+        max_k: usize,
+    ) -> Vec<SnapCandidate> {
+        if self.valid_edges.is_empty()
+            || max_dist_m <= 0.0
+            || max_k == 0
+            || !x.is_finite()
+            || !y.is_finite()
+        {
+            return Vec::new();
+        }
+
+        let (cx, cy) = grid_cell(x, y);
+        let max_rings = (max_dist_m / CELL_SIZE_M).ceil() as i32;
+
+        let mut seen_edges: HashSet<u32> = HashSet::new();
+        let mut projected: Vec<(u32, f32, f32)> = Vec::new(); // (edge_idx, d_edge, t)
+        let mut best_d_edge = f32::INFINITY;
+
+        for ring in 0..=max_rings {
+            if best_d_edge.is_finite() && ring >= 2 {
+                let min_possible = (ring - 1) as f32 * CELL_SIZE_M;
+                let window_limit = (best_d_edge + SNAP_CANDIDATE_WINDOW_M).min(max_dist_m);
+                if min_possible > window_limit {
+                    break;
+                }
+            }
+
+            for dy in -ring..=ring {
+                for dx in -ring..=ring {
+                    if dx.abs().max(dy.abs()) != ring {
+                        continue;
+                    }
+                    if let Some(bucket) = self.edge_grid.get(&(cx + dx, cy + dy)) {
+                        for &edge_idx in bucket {
+                            if !seen_edges.insert(edge_idx) {
+                                continue;
+                            }
+                            let edge = self.valid_edges[edge_idx as usize];
+                            let (d_edge, t) = self.edge_point_to_polyline_dist(edge, x, y);
+                            if d_edge <= max_dist_m {
+                                if d_edge < best_d_edge {
+                                    best_d_edge = d_edge;
+                                }
+                                projected.push((edge_idx, d_edge, t));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if projected.is_empty() || !best_d_edge.is_finite() {
+            return Vec::new();
+        }
+
+        let cutoff = (best_d_edge + SNAP_CANDIDATE_WINDOW_M).min(max_dist_m);
+        let has_nearby_non_alley = projected.iter().any(|&(edge_idx, d_edge, _)| {
+            !self.valid_edges[edge_idx as usize].is_service_or_alley
+                && d_edge <= best_d_edge + SERVICE_ALLEY_NEARBY_NON_ALLEY_M
+        });
+
+        #[derive(Clone, Copy)]
+        struct ScoredCandidate {
+            cand: SnapCandidate,
+            d_node: f32,
+            oneway_dir_vec: Option<(f32, f32)>,
+        }
+
+        let mut by_node: HashMap<usize, ScoredCandidate> = HashMap::new();
+        let mut insert_cand = |node: usize,
+                               d_edge: f32,
+                               bias_m: f32,
+                               oneway_dir_vec: Option<(f32, f32)>| {
+            let n = self.nodes[node];
+            let d_node = dist_2d_coords(x, y, n.x, n.y);
+            let score = d_edge + bias_m;
+            let entry = ScoredCandidate {
+                cand: SnapCandidate {
+                    node,
+                    snap_dist_m: d_edge,
+                    bias_m,
+                },
+                d_node,
+                oneway_dir_vec,
+            };
+            match by_node.get_mut(&node) {
+                Some(existing) => {
+                    let ex_score = existing.cand.snap_dist_m + existing.cand.bias_m;
+                    let better = score
+                        .total_cmp(&ex_score)
+                        .then_with(|| d_node.total_cmp(&existing.d_node));
+                    if better.is_lt() {
+                        *existing = entry;
+                    }
+                }
+                None => {
+                    by_node.insert(node, entry);
+                }
+            }
+        };
+
+        for (edge_idx, d_edge, t) in projected {
+            if d_edge > cutoff {
+                continue;
+            }
+            let edge = self.valid_edges[edge_idx as usize];
+            let bias_m = if edge.is_service_or_alley && has_nearby_non_alley {
+                SERVICE_ALLEY_BIAS_M
+            } else {
+                0.0
+            };
+            let oneway_vec = if edge.oneway_dir > 0 {
+                let nu = self.nodes[edge.u as usize];
+                let nv = self.nodes[edge.v as usize];
+                unit_dir_2d(nu.x, nu.y, nv.x, nv.y)
+            } else if edge.oneway_dir < 0 {
+                let nu = self.nodes[edge.u as usize];
+                let nv = self.nodes[edge.v as usize];
+                unit_dir_2d(nv.x, nv.y, nu.x, nu.y)
+            } else {
+                None
+            };
+
+            let (closer, other) = if t <= 0.5 {
+                (edge.u as usize, edge.v as usize)
+            } else {
+                (edge.v as usize, edge.u as usize)
+            };
+            insert_cand(closer, d_edge, bias_m, oneway_vec);
+            // Only emit the opposite endpoint for mid-edge clicks on long edges so endpoint /
+            // intersection clicks never teleport or collapse legs onto adjacent interior nodes.
+            if edge.length_m > LONG_EDGE_BOTH_ENDPOINTS_M && (0.25..=0.75).contains(&t) {
+                insert_cand(other, d_edge, bias_m, oneway_vec);
+            }
+        }
+
+        let mut list: Vec<ScoredCandidate> = by_node.into_values().collect();
+        list.sort_by(|a, b| {
+            let sa = a.cand.snap_dist_m + a.cand.bias_m;
+            let sb = b.cand.snap_dist_m + b.cand.bias_m;
+            sa.total_cmp(&sb)
+                .then_with(|| a.d_node.total_cmp(&b.d_node))
+                .then_with(|| a.cand.node.cmp(&b.cand.node))
+        });
+
+        // Ensure an opposite-carriageway parallel one-way twin within 40 m survives truncation.
+        if list.len() > max_k && max_k >= 2 {
+            if let Some((d0x, d0y)) = list[0].oneway_dir_vec {
+                let has_opposite_in_top = list[..max_k].iter().any(|c| {
+                    c.oneway_dir_vec
+                        .is_some_and(|(dx, dy)| dx * d0x + dy * d0y < UTURN_DOT_THRESHOLD)
+                });
+                if !has_opposite_in_top {
+                    if let Some(opp_pos) = list[max_k..].iter().position(|c| {
+                        c.cand.snap_dist_m <= cutoff
+                            && c.oneway_dir_vec
+                                .is_some_and(|(dx, dy)| dx * d0x + dy * d0y < UTURN_DOT_THRESHOLD)
+                    }) {
+                        let swap_idx = max_k + opp_pos;
+                        list.swap(max_k - 1, swap_idx);
+                    }
+                }
+            }
+        }
+
+        list.truncate(max_k);
+        list.into_iter().map(|s| s.cand).collect()
+    }
+
+    fn edge_point_to_polyline_dist(&self, edge: UndirectedEdge, px: f32, py: f32) -> (f32, f32) {
+        let nu = self.nodes[edge.u as usize];
+        let nv = self.nodes[edge.v as usize];
+        let via_opt = self
+            .shapes
+            .get(&edge_key(edge.u, edge.v))
+            .map(|s| (s, false))
+            .or_else(|| self.shapes.get(&edge_key(edge.v, edge.u)).map(|s| (s, true)));
+
+        let Some((via, rev)) = via_opt else {
+            let (d, t) = point_to_segment_dist_t_2d(px, py, nu.x, nu.y, nv.x, nv.y);
+            return (d, t);
+        };
+
+        let mut best_d = f32::INFINITY;
+        let mut best_cum = 0.0f32;
+        let mut cum = 0.0f32;
+        let mut prev_x = nu.x;
+        let mut prev_y = nu.y;
+
+        let mut visit = |ax: f32, ay: f32, bx: f32, by: f32| {
+            let seg_len = dist_2d_coords(ax, ay, bx, by);
+            let (d, seg_t) = point_to_segment_dist_t_2d(px, py, ax, ay, bx, by);
+            if d < best_d {
+                best_d = d;
+                best_cum = cum + seg_t * seg_len;
+            }
+            cum += seg_len;
+        };
+
+        if rev {
+            for &[vx, vy, _] in via.iter().rev() {
+                visit(prev_x, prev_y, vx, vy);
+                prev_x = vx;
+                prev_y = vy;
+            }
+        } else {
+            for &[vx, vy, _] in via {
+                visit(prev_x, prev_y, vx, vy);
+                prev_x = vx;
+                prev_y = vy;
+            }
+        }
+        visit(prev_x, prev_y, nv.x, nv.y);
+
+        let t = if cum > 1e-4 {
+            (best_cum / cum).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (best_d, t)
+    }
+
+    #[inline]
+    fn edge_step_cost(
+        &self,
+        u: u32,
+        v: u32,
+        base_cost: f32,
+        prev_leg_edges: Option<&HashSet<u64>>,
+        earlier_leg_edges: Option<&HashSet<u64>>,
+        start_node: usize,
+        prev_arrival_dir: Option<(f32, f32)>,
+    ) -> f32 {
+        let mut step_cost = base_cost;
+        if self.is_rail_node(u as usize) || self.is_rail_node(v as usize) {
+            step_cost *= RAIL_EDGE_PENALTY;
+        }
+        if self.is_penalized_service_alley(u, v) {
+            step_cost *= SERVICE_ALLEY_PENALTY;
+        }
+        let ukey = undirected_edge_key(u, v);
+        if prev_leg_edges.is_some_and(|s| s.contains(&ukey)) {
+            step_cost *= BACKTRACK_EDGE_PENALTY;
+        } else if earlier_leg_edges.is_some_and(|s| s.contains(&ukey)) {
+            step_cost *= EARLIER_LEG_BACKTRACK_PENALTY;
+        }
+        if u as usize == start_node {
+            if let Some((dx, dy)) = prev_arrival_dir {
+                if let Some((ox, oy)) = self.edge_departure_dir(u, v) {
+                    if dx * ox + dy * oy < UTURN_DOT_THRESHOLD {
+                        step_cost += UTURN_PENALTY_M;
+                    }
+                }
+            }
+        }
+        step_cost
+    }
+
+    /// Snap anchors onto the road graph using multi-candidate edge-projected Viterbi DP,
+    /// run final path assembly with scoped backtrack/U-turn penalties, expand curved edge
+    /// shapes, and compute waypoints + elevation profile + honest unsnapped status.
     pub fn snap_route(
         &self,
         anchors: &[RouteAnchor],
@@ -823,35 +1477,65 @@ impl RoadGraph {
             return Err("at least one anchor is required".to_string());
         }
 
-        let mut snapped_indices = Vec::with_capacity(anchors.len());
-        let mut snapped_anchors = Vec::with_capacity(anchors.len());
-        for a in anchors {
-            let idx = self.nearest_node(a.x, a.y);
-            if let Some(i) = idx {
-                let n = self.nodes[i];
-                snapped_anchors.push(RouteAnchor {
-                    x: n.x,
-                    y: n.y,
-                    z: Some(n.z),
-                    name: a.name.clone(),
-                });
-            } else {
-                snapped_anchors.push(a.clone());
-            }
-            snapped_indices.push(idx);
-        }
+        let k_limit = if anchors.len() <= VITERBI_LONG_ROUTE_ANCHORS {
+            VITERBI_K_SHORT
+        } else {
+            VITERBI_K_LONG
+        };
+
+        let cand_sets: Vec<Vec<SnapCandidate>> = anchors
+            .iter()
+            .map(|a| {
+                if self.edges.is_empty() {
+                    self.nearest_vertex_within(a.x, a.y, SNAP_MAX_DIST_M)
+                        .map(|node| {
+                            let n = self.nodes[node];
+                            vec![SnapCandidate {
+                                node,
+                                snap_dist_m: dist_2d_coords(a.x, a.y, n.x, n.y),
+                                bias_m: 0.0,
+                            }]
+                        })
+                        .unwrap_or_default()
+                } else {
+                    self.snap_candidates(a.x, a.y, SNAP_MAX_DIST_M, k_limit)
+                }
+            })
+            .collect();
+
+        let mut scratch = AStarScratch::new(self.nodes.len());
+        let chosen_nodes = self.select_viterbi_chain(anchors, &cand_sets, loop_route, &mut scratch);
+
+        let snapped_anchors: Vec<RouteAnchor> = anchors
+            .iter()
+            .zip(chosen_nodes.iter())
+            .map(|(a, &node_opt)| {
+                if let Some(idx) = node_opt {
+                    let n = self.nodes[idx];
+                    RouteAnchor {
+                        x: n.x,
+                        y: n.y,
+                        z: Some(n.z),
+                        name: a.name.clone(),
+                    }
+                } else {
+                    a.clone()
+                }
+            })
+            .collect();
 
         let mut geometry: Vec<RoutePoint> = Vec::new();
+        let mut leg_geom_offsets: Vec<usize> = vec![0; anchors.len()];
+        let mut unsnapped_legs: Vec<usize> = Vec::new();
         let mut surface = SurfaceBreakdown::default();
         let mut surface_spans: Vec<SurfaceSpan> = Vec::new();
         let mut surface_cursor_m = 0.0f64;
+
         if anchors.len() == 1 {
             let a = &snapped_anchors[0];
-            geometry.push(RoutePoint {
-                x: a.x,
-                y: a.y,
-                z: a.z.unwrap_or(0.0),
-            });
+            let z = a.z.filter(|z| z.is_finite()).unwrap_or(0.0);
+            geometry.push(RoutePoint { x: a.x, y: a.y, z });
+            leg_geom_offsets[0] = 0;
         } else {
             let mut legs: Vec<(usize, usize)> = Vec::with_capacity(anchors.len());
             for i in 0..(anchors.len() - 1) {
@@ -861,27 +1545,45 @@ impl RoadGraph {
                 legs.push((anchors.len() - 1, 0));
             }
 
-            let mut visited_undirected: HashSet<u64> = HashSet::new();
+            let mut prev_leg_edges: HashSet<u64> = HashSet::new();
+            let mut earlier_leg_edges: HashSet<u64> = HashSet::new();
             let mut prev_arrival_dir: Option<(f32, f32)> = None;
 
-            for (i, j) in legs {
+            for (leg_idx, (i, j)) in legs.into_iter().enumerate() {
+                let is_closing = loop_route && j == 0;
                 let mut routed = false;
-                if let (Some(u), Some(v)) = (snapped_indices[i], snapped_indices[j]) {
+                if let (Some(u), Some(v)) = (chosen_nodes[i], chosen_nodes[j]) {
                     if u == v {
                         let n = self.nodes[u];
+                        if i == 0 && geometry.is_empty() {
+                            leg_geom_offsets[0] = 0;
+                        }
                         push_dedup(&mut geometry, RoutePoint { x: n.x, y: n.y, z: n.z });
+                        if j != 0 {
+                            leg_geom_offsets[j] = geometry.len().saturating_sub(1);
+                        }
                         routed = true;
                     } else {
-                        let visited_opt =
-                            (!visited_undirected.is_empty()).then_some(&visited_undirected);
-                        if let Some(path) =
-                            self.astar_with_penalties(u, v, visited_opt, prev_arrival_dir)
-                        {
+                        let prev_opt = (!prev_leg_edges.is_empty()).then_some(&prev_leg_edges);
+                        let earlier_opt = if is_closing && !earlier_leg_edges.is_empty() {
+                            Some(&earlier_leg_edges)
+                        } else {
+                            None
+                        };
+                        if let Some(path) = self.astar_reconstruct(
+                            &mut scratch,
+                            u,
+                            v,
+                            prev_opt,
+                            earlier_opt,
+                            prev_arrival_dir,
+                        ) {
+                            let mut current_leg_edges: HashSet<u64> = HashSet::new();
                             if path.len() >= 2 {
                                 for pair in path.windows(2) {
                                     let eu = pair[0] as u32;
                                     let ev = pair[1] as u32;
-                                    visited_undirected.insert(undirected_edge_key(eu, ev));
+                                    current_leg_edges.insert(undirected_edge_key(eu, ev));
                                     let seg_len =
                                         edge_length_m(&self.nodes, &self.shapes, eu, ev) as f64;
                                     let class = self.edge_class(eu, ev);
@@ -897,40 +1599,73 @@ impl RoadGraph {
                                 let last = path[path.len() - 1] as u32;
                                 prev_arrival_dir = self.edge_arrival_dir(prev, last);
                             }
+                            earlier_leg_edges.extend(prev_leg_edges.drain());
+                            prev_leg_edges = current_leg_edges;
+
+                            if i == 0 && geometry.is_empty() {
+                                leg_geom_offsets[0] = 0;
+                            }
                             self.expand_path(&path, &mut geometry);
+                            if j != 0 {
+                                leg_geom_offsets[j] = geometry.len().saturating_sub(1);
+                            }
                             routed = true;
                         }
                     }
                 }
                 if !routed {
+                    unsnapped_legs.push(leg_idx);
                     prev_arrival_dir = None;
+                    earlier_leg_edges.extend(prev_leg_edges.drain());
+
                     let a = &snapped_anchors[i];
                     let b = &snapped_anchors[j];
+                    let last_z = geometry.last().map(|p| p.z).filter(|z| z.is_finite());
+                    let za = a
+                        .z
+                        .filter(|z| z.is_finite())
+                        .or_else(|| b.z.filter(|z| z.is_finite()))
+                        .or(last_z)
+                        .unwrap_or(0.0);
+                    let zb = b
+                        .z
+                        .filter(|z| z.is_finite())
+                        .or_else(|| a.z.filter(|z| z.is_finite()))
+                        .or(last_z)
+                        .unwrap_or(za);
                     let pa = RoutePoint {
                         x: a.x,
                         y: a.y,
-                        z: a.z.unwrap_or(0.0),
+                        z: za,
                     };
                     let pb = RoutePoint {
                         x: b.x,
                         y: b.y,
-                        z: b.z.unwrap_or(0.0),
+                        z: zb,
                     };
+                    if i == 0 && geometry.is_empty() {
+                        leg_geom_offsets[0] = 0;
+                    }
                     push_dedup(&mut geometry, pa);
                     push_dedup(&mut geometry, pb);
-                    push_surface_span(
-                        &mut surface,
-                        &mut surface_spans,
-                        &mut surface_cursor_m,
-                        ROAD_CLASS_PAVED,
-                        dist_3d(pa, pb) as f64,
-                    );
+                    if j != 0 {
+                        leg_geom_offsets[j] = geometry.len().saturating_sub(1);
+                    }
+                    // Advance cursor so subsequent surface_spans align with total distance,
+                    // without falsely attributing unsnapped chords to ROAD_CLASS_PAVED.
+                    let chord_m = dist_3d(pa, pb) as f64;
+                    if chord_m.is_finite() && chord_m > 0.0 {
+                        surface_cursor_m += chord_m;
+                    }
                 }
             }
         }
 
-        let waypoints = decimate_to_waypoints(
+        let snapped_to_graph =
+            unsnapped_legs.is_empty() && chosen_nodes.iter().all(|n| n.is_some());
+        let waypoints = decimate_to_waypoints_with_anchors(
             &geometry,
+            &leg_geom_offsets,
             DEFAULT_MIN_WP_SPACING_M,
             DEFAULT_MAX_WP_SPACING_M,
             DEFAULT_TURN_ANGLE_DEG,
@@ -947,7 +1682,328 @@ impl RoadGraph {
             profile_samples,
             surface,
             surface_spans,
+            leg_geom_offsets,
+            snapped_to_graph,
+            unsnapped_legs,
         })
+    }
+
+    fn select_viterbi_chain(
+        &self,
+        anchors: &[RouteAnchor],
+        cand_sets: &[Vec<SnapCandidate>],
+        loop_route: bool,
+        scratch: &mut AStarScratch,
+    ) -> Vec<Option<usize>> {
+        let m = anchors.len();
+        let mut chosen: Vec<Option<usize>> = vec![None; m];
+        if m == 0 {
+            return chosen;
+        }
+        if m == 1 {
+            chosen[0] = cand_sets[0].first().map(|c| c.node);
+            return chosen;
+        }
+
+        // Combined anchor-to-candidate penalty: perpendicular distance & alley bias weighted 2.0x,
+        // plus along/node distance weighted 1.5x so endpoint clicks never jump to the far end of a
+        // long edge while mid-edge clicks continue forward cleanly without backtracking.
+        let snap_penalty = |anchor: &RouteAnchor, c: SnapCandidate| -> f32 {
+            let n = self.nodes[c.node];
+            let d_node = dist_2d_coords(anchor.x, anchor.y, n.x, n.y);
+            2.0 * (c.snap_dist_m + c.bias_m) + 1.5 * d_node
+        };
+
+        // Compute multi-target A* cost matrices for each consecutive leg with non-empty candidates.
+        let mut leg_costs: Vec<Option<Vec<Vec<Option<f32>>>>> = Vec::with_capacity(m - 1);
+        for k in 0..(m - 1) {
+            if cand_sets[k].is_empty() || cand_sets[k + 1].is_empty() {
+                leg_costs.push(None);
+                continue;
+            }
+            let targets: Vec<usize> = cand_sets[k + 1].iter().map(|c| c.node).collect();
+            let mut mat = Vec::with_capacity(cand_sets[k].len());
+            let mut any_reachable = false;
+            for src in &cand_sets[k] {
+                let row = self.astar_multi_target(scratch, src.node, &targets, None, None, None);
+                if row.iter().any(|v| v.is_some()) {
+                    any_reachable = true;
+                }
+                mat.push(row);
+            }
+            leg_costs.push(any_reachable.then_some(mat));
+        }
+
+        let close_costs: Option<Vec<Vec<Option<f32>>>> =
+            if loop_route && !cand_sets[m - 1].is_empty() && !cand_sets[0].is_empty() {
+                let targets: Vec<usize> = cand_sets[0].iter().map(|c| c.node).collect();
+                let mut mat = Vec::with_capacity(cand_sets[m - 1].len());
+                let mut any_reachable = false;
+                for src in &cand_sets[m - 1] {
+                    let row =
+                        self.astar_multi_target(scratch, src.node, &targets, None, None, None);
+                    if row.iter().any(|v| v.is_some()) {
+                        any_reachable = true;
+                    }
+                    mat.push(row);
+                }
+                any_reachable.then_some(mat)
+            } else {
+                None
+            };
+
+        // Partition anchors into contiguous runs connected by reachable legs.
+        let mut run_start = 0usize;
+        let full_loop_dp = loop_route
+            && close_costs.is_some()
+            && (0..(m - 1)).all(|k| leg_costs[k].is_some());
+
+        if full_loop_dp {
+            let close_mat = close_costs.as_ref().unwrap();
+            let k0 = cand_sets[0].len();
+            let mut best_total = f32::INFINITY;
+            let mut best_chain: Option<Vec<usize>> = None;
+
+            for start_idx in 0..k0 {
+                let mut dp: Vec<Vec<f32>> = cand_sets
+                    .iter()
+                    .map(|cs| vec![f32::INFINITY; cs.len()])
+                    .collect();
+                let mut back: Vec<Vec<usize>> = cand_sets
+                    .iter()
+                    .map(|cs| vec![usize::MAX; cs.len()])
+                    .collect();
+                dp[0][start_idx] = snap_penalty(&anchors[0], cand_sets[0][start_idx]);
+
+                for k in 0..(m - 1) {
+                    let mat = leg_costs[k].as_ref().unwrap();
+                    for i in 0..cand_sets[k].len() {
+                        let prev = dp[k][i];
+                        if !prev.is_finite() {
+                            continue;
+                        }
+                        for j in 0..cand_sets[k + 1].len() {
+                            let Some(rc) = mat[i][j] else {
+                                continue;
+                            };
+                            let cand_cost =
+                                prev + rc + snap_penalty(&anchors[k + 1], cand_sets[k + 1][j]);
+                            if cand_cost < dp[k + 1][j] {
+                                dp[k + 1][j] = cand_cost;
+                                back[k + 1][j] = i;
+                            }
+                        }
+                    }
+                }
+
+                for i in 0..cand_sets[m - 1].len() {
+                    let tail = dp[m - 1][i];
+                    if !tail.is_finite() {
+                        continue;
+                    }
+                    let Some(cc) = close_mat[i][start_idx] else {
+                        continue;
+                    };
+                    let total = tail + cc;
+                    if total < best_total {
+                        best_total = total;
+                        let mut chain = vec![0usize; m];
+                        let mut cur = i;
+                        for k in (0..m).rev() {
+                            chain[k] = cur;
+                            if k > 0 {
+                                cur = back[k][cur];
+                            }
+                        }
+                        best_chain = Some(chain);
+                    }
+                }
+            }
+
+            if let Some(chain) = best_chain {
+                for (k, &idx) in chain.iter().enumerate() {
+                    chosen[k] = Some(cand_sets[k][idx].node);
+                }
+                return chosen;
+            }
+        }
+
+        while run_start < m {
+            if cand_sets[run_start].is_empty() {
+                run_start += 1;
+                continue;
+            }
+            let mut run_end = run_start;
+            while run_end + 1 < m && leg_costs[run_end].is_some() {
+                run_end += 1;
+            }
+
+            if run_start == run_end {
+                chosen[run_start] = Some(cand_sets[run_start][0].node);
+            } else {
+                let len = run_end - run_start + 1;
+                let mut dp: Vec<Vec<f32>> = (0..len)
+                    .map(|off| vec![f32::INFINITY; cand_sets[run_start + off].len()])
+                    .collect();
+                let mut back: Vec<Vec<usize>> = (0..len)
+                    .map(|off| vec![usize::MAX; cand_sets[run_start + off].len()])
+                    .collect();
+
+                for (i, &c) in cand_sets[run_start].iter().enumerate() {
+                    dp[0][i] = snap_penalty(&anchors[run_start], c);
+                }
+
+                for off in 0..(len - 1) {
+                    let k = run_start + off;
+                    let mat = leg_costs[k].as_ref().unwrap();
+                    for i in 0..cand_sets[k].len() {
+                        let prev = dp[off][i];
+                        if !prev.is_finite() {
+                            continue;
+                        }
+                        for j in 0..cand_sets[k + 1].len() {
+                            let Some(rc) = mat[i][j] else {
+                                continue;
+                            };
+                            let cand_cost =
+                                prev + rc + snap_penalty(&anchors[k + 1], cand_sets[k + 1][j]);
+                            if cand_cost < dp[off + 1][j] {
+                                dp[off + 1][j] = cand_cost;
+                                back[off + 1][j] = i;
+                            }
+                        }
+                    }
+                }
+
+                let last_dp = &dp[len - 1];
+                if let Some((mut cur, _)) = last_dp
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.is_finite())
+                    .min_by(|a, b| a.1.total_cmp(b.1))
+                {
+                    for off in (0..len).rev() {
+                        let k = run_start + off;
+                        chosen[k] = Some(cand_sets[k][cur].node);
+                        if off > 0 {
+                            cur = back[off][cur];
+                        }
+                    }
+                } else {
+                    for k in run_start..=run_end {
+                        chosen[k] = cand_sets[k].first().map(|c| c.node);
+                    }
+                }
+            }
+
+            run_start = run_end + 1;
+        }
+
+        chosen
+    }
+
+    /// Run multi-target A* from `start` to all `targets` in a single search, stopping as soon
+    /// as every target is settled. Uses `h(u) = min_t dist_2d(u, t)` (admissible & consistent).
+    fn astar_multi_target(
+        &self,
+        scratch: &mut AStarScratch,
+        start: usize,
+        targets: &[usize],
+        prev_leg_edges: Option<&HashSet<u64>>,
+        earlier_leg_edges: Option<&HashSet<u64>>,
+        prev_arrival_dir: Option<(f32, f32)>,
+    ) -> Vec<Option<f32>> {
+        let mut results = vec![None; targets.len()];
+        let n = self.nodes.len();
+        if start >= n || targets.is_empty() {
+            return results;
+        }
+
+        let mut target_coords: Vec<(f32, f32)> = Vec::with_capacity(targets.len());
+        let mut target_slots: HashMap<usize, Vec<usize>> = HashMap::with_capacity(targets.len());
+        for (slot, &t) in targets.iter().enumerate() {
+            if t >= n {
+                continue;
+            }
+            if t == start {
+                results[slot] = Some(0.0);
+                continue;
+            }
+            target_slots.entry(t).or_default().push(slot);
+        }
+
+        if target_slots.is_empty() {
+            return results;
+        }
+        for &t in target_slots.keys() {
+            let tn = self.nodes[t];
+            target_coords.push((tn.x, tn.y));
+        }
+        let mut remaining = target_slots.len();
+
+        let heuristic = |node: usize| -> f32 {
+            let nn = self.nodes[node];
+            let mut best = f32::INFINITY;
+            for &(tx, ty) in &target_coords {
+                let d = dist_2d_coords(nn.x, nn.y, tx, ty);
+                if d < best {
+                    best = d;
+                }
+            }
+            best
+        };
+
+        scratch.reset();
+        scratch.set_g(start, 0.0, u32::MAX);
+        scratch.heap.push(AStarState {
+            node: start as u32,
+            g: 0.0,
+            f: heuristic(start),
+        });
+
+        while let Some(cur) = scratch.heap.pop() {
+            let u = cur.node as usize;
+            if cur.g > scratch.get_g(u) {
+                continue;
+            }
+
+            if let Some(slots) = target_slots.remove(&u) {
+                for slot in slots {
+                    results[slot] = Some(cur.g);
+                }
+                remaining -= 1;
+                if remaining == 0 {
+                    break;
+                }
+            }
+
+            let e_start = self.edge_offsets[u] as usize;
+            let e_end = self.edge_offsets[u + 1] as usize;
+            for &edge in &self.edges[e_start..e_end] {
+                let v = edge.to as usize;
+                let step_cost = self.edge_step_cost(
+                    u as u32,
+                    edge.to,
+                    edge.cost,
+                    prev_leg_edges,
+                    earlier_leg_edges,
+                    start,
+                    prev_arrival_dir,
+                );
+                let tentative_g = cur.g + step_cost;
+                if tentative_g < scratch.get_g(v) {
+                    scratch.set_g(v, tentative_g, u as u32);
+                    let h = heuristic(v);
+                    scratch.heap.push(AStarState {
+                        node: edge.to,
+                        g: tentative_g,
+                        f: tentative_g + h,
+                    });
+                }
+            }
+        }
+
+        results
     }
 
     /// Run binary-heap A* from `start` to `goal` using Euclidean 2D distance heuristic.
@@ -959,13 +2015,33 @@ impl RoadGraph {
     /// optionally penalizing already-traversed undirected edges and immediate U-turns
     /// leaving `start`.
     ///
-    /// Both penalties are strictly non-negative / `>= 1.0`, so the 2D Euclidean heuristic
+    /// All penalties are strictly non-negative / `>= 1.0`, so the 2D Euclidean heuristic
     /// remains admissible.
     pub fn astar_with_penalties(
         &self,
         start: usize,
         goal: usize,
         visited_undirected: Option<&HashSet<u64>>,
+        prev_arrival_dir: Option<(f32, f32)>,
+    ) -> Option<Vec<usize>> {
+        let mut scratch = AStarScratch::new(self.nodes.len());
+        self.astar_reconstruct(
+            &mut scratch,
+            start,
+            goal,
+            visited_undirected,
+            None,
+            prev_arrival_dir,
+        )
+    }
+
+    fn astar_reconstruct(
+        &self,
+        scratch: &mut AStarScratch,
+        start: usize,
+        goal: usize,
+        prev_leg_edges: Option<&HashSet<u64>>,
+        earlier_leg_edges: Option<&HashSet<u64>>,
         prev_arrival_dir: Option<(f32, f32)>,
     ) -> Option<Vec<usize>> {
         let n = self.nodes.len();
@@ -977,31 +2053,28 @@ impl RoadGraph {
         }
 
         let goal_node = self.nodes[goal];
-        let mut g_score = vec![f32::INFINITY; n];
-        let mut came_from = vec![u32::MAX; n];
-        let mut heap = BinaryHeap::new();
-
-        g_score[start] = 0.0;
+        scratch.reset();
+        scratch.set_g(start, 0.0, u32::MAX);
         let h0 = dist_2d_coords(
             self.nodes[start].x,
             self.nodes[start].y,
             goal_node.x,
             goal_node.y,
         );
-        heap.push(AStarState {
+        scratch.heap.push(AStarState {
             node: start as u32,
             g: 0.0,
             f: h0,
         });
 
-        while let Some(cur) = heap.pop() {
+        while let Some(cur) = scratch.heap.pop() {
             let u = cur.node as usize;
             if u == goal {
                 let mut path = Vec::new();
                 let mut step = goal as u32;
                 path.push(goal);
                 while step != start as u32 {
-                    let prev = came_from[step as usize];
+                    let prev = scratch.came_from[step as usize];
                     if prev == u32::MAX {
                         return None;
                     }
@@ -1012,7 +2085,7 @@ impl RoadGraph {
                 return Some(path);
             }
 
-            if cur.g > g_score[u] {
+            if cur.g > scratch.get_g(u) {
                 continue;
             }
 
@@ -1020,31 +2093,21 @@ impl RoadGraph {
             let e_end = self.edge_offsets[u + 1] as usize;
             for &edge in &self.edges[e_start..e_end] {
                 let v = edge.to as usize;
-                let mut step_cost = edge.cost;
-                if self.edge_class(u as u32, edge.to) == ROAD_CLASS_RAIL {
-                    step_cost *= RAIL_EDGE_PENALTY;
-                }
-                if let Some(visited) = visited_undirected {
-                    if visited.contains(&undirected_edge_key(u as u32, edge.to)) {
-                        step_cost *= BACKTRACK_EDGE_PENALTY;
-                    }
-                }
-                if u == start {
-                    if let Some((dx, dy)) = prev_arrival_dir {
-                        if let Some((ox, oy)) = self.edge_departure_dir(u as u32, edge.to) {
-                            if dx * ox + dy * oy < UTURN_DOT_THRESHOLD {
-                                step_cost += UTURN_PENALTY_M;
-                            }
-                        }
-                    }
-                }
+                let step_cost = self.edge_step_cost(
+                    u as u32,
+                    edge.to,
+                    edge.cost,
+                    prev_leg_edges,
+                    earlier_leg_edges,
+                    start,
+                    prev_arrival_dir,
+                );
                 let tentative_g = cur.g + step_cost;
-                if tentative_g < g_score[v] {
-                    g_score[v] = tentative_g;
-                    came_from[v] = u as u32;
+                if tentative_g < scratch.get_g(v) {
+                    scratch.set_g(v, tentative_g, u as u32);
                     let vn = self.nodes[v];
                     let h = dist_2d_coords(vn.x, vn.y, goal_node.x, goal_node.y);
-                    heap.push(AStarState {
+                    scratch.heap.push(AStarState {
                         node: edge.to,
                         g: tentative_g,
                         f: tentative_g + h,
@@ -1368,31 +2431,103 @@ fn push_surface_span(
     });
 }
 
-fn load_optional_meta(meta_path: &Path, expected_nodes: usize) -> Vec<u8> {
+fn compute_components(
+    node_count: usize,
+    edge_offsets: &[u32],
+    edges: &[GraphEdge],
+) -> (Vec<u32>, u32) {
+    let mut comp = vec![u32::MAX; node_count];
+    if node_count == 0 {
+        return (comp, 0);
+    }
+    let mut best_comp = 0u32;
+    let mut best_size = 0usize;
+    let mut next_comp = 0u32;
+    let mut stack: Vec<usize> = Vec::new();
+
+    for start in 0..node_count {
+        if comp[start] != u32::MAX {
+            continue;
+        }
+        let cid = next_comp;
+        next_comp += 1;
+        comp[start] = cid;
+        stack.push(start);
+        let mut size = 0usize;
+
+        while let Some(u) = stack.pop() {
+            size += 1;
+            let e_start = edge_offsets[u] as usize;
+            let e_end = edge_offsets[u + 1] as usize;
+            for &edge in &edges[e_start..e_end] {
+                let v = edge.to as usize;
+                if comp[v] == u32::MAX {
+                    comp[v] = cid;
+                    stack.push(v);
+                }
+            }
+        }
+
+        if size > best_size {
+            best_size = size;
+            best_comp = cid;
+        }
+    }
+
+    (comp, best_comp)
+}
+
+#[inline]
+fn point_to_segment_dist_t_2d(
+    px: f32,
+    py: f32,
+    ax: f32,
+    ay: f32,
+    bx: f32,
+    by: f32,
+) -> (f32, f32) {
+    let abx = bx - ax;
+    let aby = by - ay;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq < 1e-12 {
+        return (dist_2d_coords(px, py, ax, ay), 0.0);
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0);
+    let qx = ax + t * abx;
+    let qy = ay + t * aby;
+    (dist_2d_coords(px, py, qx, qy), t)
+}
+
+fn load_optional_meta(meta_path: &Path, expected_nodes: usize) -> (Vec<u8>, Vec<u16>) {
     let Ok(file) = File::open(meta_path) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let Ok(raw) = serde_json::from_reader::<_, RawRoadMeta>(BufReader::new(file)) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     validate_raw_meta(raw, expected_nodes)
 }
 
-fn parse_optional_meta_str(meta_json: &str, expected_nodes: usize) -> Vec<u8> {
+fn parse_optional_meta_str(meta_json: &str, expected_nodes: usize) -> (Vec<u8>, Vec<u16>) {
     let Ok(raw) = serde_json::from_str::<RawRoadMeta>(meta_json) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     validate_raw_meta(raw, expected_nodes)
 }
 
-fn validate_raw_meta(raw: RawRoadMeta, expected_nodes: usize) -> Vec<u8> {
+fn validate_raw_meta(raw: RawRoadMeta, expected_nodes: usize) -> (Vec<u8>, Vec<u16>) {
     if raw.node_class.len() != expected_nodes {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     if raw.node_count != 0 && raw.node_count != expected_nodes {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
-    raw.node_class
+    let node_flags = if raw.node_flags.len() == expected_nodes {
+        raw.node_flags
+    } else {
+        Vec::new()
+    };
+    (raw.node_class, node_flags)
 }
 
 fn edge_length_m(

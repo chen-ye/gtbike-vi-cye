@@ -18,11 +18,13 @@ import {
 } from './map-common.js';
 import {
   IDLE,
+  SHAPE_DRAG_THRESHOLD_PX,
   canAppendOnClick,
   canShowLineHover,
   canSyncMarkers,
   cancelInteraction,
   commitInteraction,
+  expireCooldown,
   isInteractiveDrag,
   moveAnchorDrag,
   moveLegShape,
@@ -42,6 +44,7 @@ import {
   deserializeDraft,
   draftFromSavedRoute,
   draftSnapKey,
+  effectiveCoursePoints,
   insertControlPoint,
   moveControlPoint,
   orientSurfaceSpans,
@@ -384,6 +387,19 @@ function buildMapStyle(theme) {
           'circle-stroke-opacity': ['interpolate', ['linear'], ['zoom'], 8.5, 0.35, 11, 0.85],
         },
       },
+      {
+        id: 'route-anchors-dot-hover',
+        type: 'circle',
+        source: 'route-anchors-dots',
+        filter: ['==', ['get', 'index'], -1],
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 8.5, 4.5, 11.5, 6.5, 14.5, 8],
+          'circle-color': '#7dd3fc',
+          'circle-opacity': 0.95,
+          'circle-stroke-width': 2,
+          'circle-stroke-color': '#f8fafc',
+        },
+      },
     ],
   };
 }
@@ -625,12 +641,17 @@ export class GtbRoutesView extends LitElement {
   #onMapLineTouchMove = null;
   /** @type {(() => void) | null} */
   #onMapLineTouchEnd = null;
+  /** @type {(() => void) | null} */
+  #onMapLineTouchCancel = null;
   #mapStyleReady = false;
   #mapTileLoaded = false;
   #prevConnected = false;
   #snapSeq = 0;
+  #loadSeq = 0;
   /** @type {string | null} */
   #lastSnapKey = null;
+  /** @type {string | null} */
+  #failedSnapKey = null;
   /** @type {{ key: string; draft: RouteDraft } | null} */
   #pendingSnap = null;
   /** @type {string | null} */
@@ -755,7 +776,12 @@ export class GtbRoutesView extends LitElement {
   willUpdate(changed) {
     const key = draftSnapKey(this.draft);
 
+    if (this.#failedSnapKey !== null && key !== this.#failedSnapKey) {
+      this.#failedSnapKey = null;
+    }
+
     if (changed.has('connected') && Boolean(this.connected) && !this.#prevConnected) {
+      this.#failedSnapKey = null;
       if (
         this.draft.controlPoints.length >= 1 &&
         (!this.derivedSnap ||
@@ -770,22 +796,25 @@ export class GtbRoutesView extends LitElement {
     if (
       changed.has('mapConfig') &&
       this.mapConfig?.graph_loaded &&
-      this.draft.controlPoints.length >= 2 &&
+      this.draft.controlPoints.length >= 1 &&
       this.derivedSnap?.key === key &&
       this.derivedSnap.data.snapped_to_graph === false
     ) {
       this.#lastSnapKey = null;
+      this.#failedSnapKey = null;
     }
 
     if (this.draft.controlPoints.length === 0) {
       if (
         this.#lastSnapKey !== null ||
+        this.#failedSnapKey !== null ||
         this.#pendingSnap !== null ||
         this.derivedSnap !== null ||
         this.snapping
       ) {
         this.#snapSeq += 1;
         this.#lastSnapKey = null;
+        this.#failedSnapKey = null;
         this.#pendingSnap = null;
         this.derivedSnap = null;
         this.snapping = false;
@@ -793,7 +822,7 @@ export class GtbRoutesView extends LitElement {
       return;
     }
 
-    if (this.connected && this.client && key !== this.#lastSnapKey) {
+    if (this.connected && this.client && key !== this.#lastSnapKey && key !== this.#failedSnapKey) {
       this.#lastSnapKey = key;
       this.#pendingSnap = { key, draft: this.draft };
       this.snapping = true;
@@ -829,22 +858,31 @@ export class GtbRoutesView extends LitElement {
       }
     }
     if (this.#map) {
-      if (
-        changed.has('draft') ||
-        changed.has('derivedSnap') ||
-        changed.has('focusedAnchorIdx') ||
-        changed.has('hoveredAnchorIdx')
-      ) {
-        const view = deriveRouteView(this.draft, this.derivedSnap);
+      if (changed.has('draft') || changed.has('derivedSnap') || changed.has('snapping')) {
+        const view = deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping });
         this.#syncMapRouteLayer(view);
         // Never destroy & recreate MapLibre markers while a drag/shape gesture is in flight —
         // defer syncing until `#transition` exits the interactive drag state.
+        if (changed.has('draft') || changed.has('derivedSnap')) {
+          if (canSyncMarkers(this.#interaction)) {
+            this.#markersDirty = false;
+            this.#syncAnchorMarkers(view);
+          } else {
+            this.#markersDirty = true;
+          }
+        }
+      } else if (changed.has('focusedAnchorIdx')) {
         if (canSyncMarkers(this.#interaction)) {
           this.#markersDirty = false;
-          this.#syncAnchorMarkers(view);
+          this.#syncAnchorMarkers(
+            deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping }),
+          );
         } else {
           this.#markersDirty = true;
         }
+      }
+      if (changed.has('hoveredAnchorIdx')) {
+        this.#syncHoveredAnchorDot();
       }
       if (changed.has('activeRouteDef')) {
         this.#syncActiveRouteOverlay();
@@ -985,8 +1023,15 @@ export class GtbRoutesView extends LitElement {
         this.#syncRoadsOverlay();
         this.#syncTrailOverlay();
         this.#syncActiveRouteOverlay();
-        this.#syncMapRouteLayer();
-        this.#syncAnchorMarkers();
+        const view = deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping });
+        this.#syncMapRouteLayer(view);
+        if (canSyncMarkers(this.#interaction)) {
+          this.#markersDirty = false;
+          this.#syncAnchorMarkers(view);
+        } else {
+          this.#markersDirty = true;
+        }
+        this.#syncHoveredAnchorDot();
         this.#syncRiderMarker();
       });
 
@@ -1014,7 +1059,10 @@ export class GtbRoutesView extends LitElement {
           !canShowLineHover(this.#interaction) ||
           this.draft.controlPoints.length < 2 ||
           (ev.originalEvent?.target instanceof Element &&
-            ev.originalEvent.target.closest('.map-anchor-pin'))
+            ev.originalEvent.target.closest('.map-anchor-pin')) ||
+          (map.getLayer('route-anchors-dots-layer') &&
+            map.queryRenderedFeatures(ev.point, { layers: ['route-anchors-dots-layer'] }).length >
+              0)
         ) {
           this.#updateLineHoverMarker(null, false);
           return;
@@ -1037,7 +1085,10 @@ export class GtbRoutesView extends LitElement {
           ev.originalEvent.button !== 0 ||
           this.draft.controlPoints.length < 2 ||
           (ev.originalEvent.target instanceof Element &&
-            ev.originalEvent.target.closest('.map-anchor-pin'))
+            ev.originalEvent.target.closest('.map-anchor-pin')) ||
+          (map.getLayer('route-anchors-dots-layer') &&
+            map.queryRenderedFeatures(ev.point, { layers: ['route-anchors-dots-layer'] }).length >
+              0)
         ) {
           return;
         }
@@ -1049,6 +1100,8 @@ export class GtbRoutesView extends LitElement {
           insertIndex: leg.insertIndex,
           prev: leg.prev,
           next: leg.next,
+          startX: ev.originalEvent.clientX,
+          startY: ev.originalEvent.clientY,
           x: leg.closestX,
           y: leg.closestY,
         });
@@ -1057,26 +1110,34 @@ export class GtbRoutesView extends LitElement {
         ev.preventDefault();
         this.#transition(next);
         map.dragPan.disable();
-        map.getCanvas().style.cursor = 'grabbing';
-        this.#updateLineHoverMarker({ x: leg.closestX, y: leg.closestY }, true);
-        this.#syncRubberBand(this.#rubberBandPts(leg.prev, leg.closestX, leg.closestY, leg.next));
+        this.#updateLineHoverMarker({ x: leg.closestX, y: leg.closestY }, false);
 
         this.#onMapLineMove = (moveEv) => {
           if (this.#interaction.kind !== 'shaping-leg') return;
+          const moved =
+            this.#interaction.moved ||
+            Math.hypot(
+              moveEv.originalEvent.clientX - this.#interaction.startX,
+              moveEv.originalEvent.clientY - this.#interaction.startY,
+            ) >= SHAPE_DRAG_THRESHOLD_PX;
+          if (!moved) return;
           const [mx, my] = lngLatToGame(moveEv.lngLat.lng, moveEv.lngLat.lat);
-          const moved = moveLegShape(this.#interaction, { x: mx, y: my });
-          this.#transition(moved);
-          if (moved.kind !== 'shaping-leg') return;
+          const nextState = moveLegShape(this.#interaction, { x: mx, y: my, moved: true });
+          this.#transition(nextState);
+          if (nextState.kind !== 'shaping-leg') return;
+          map.getCanvas().style.cursor = 'grabbing';
           this.#updateLineHoverMarker({ x: mx, y: my }, true);
-          this.#syncRubberBand(this.#rubberBandPts(moved.prev, mx, my, moved.next));
+          this.#syncRubberBand(this.#rubberBandPts(nextState.prev, mx, my, nextState.next));
         };
 
         this.#onMapLineUp = () => {
           const { state: committed, effect } = commitInteraction(this.#interaction, Date.now());
-          this.#transition(committed);
           if (effect.type === 'insert-anchor') {
-            this.#insertAnchor(effect.insertIndex, effect.x, effect.y);
+            if (this.#insertAnchor(effect.insertIndex, effect.x, effect.y)) {
+              this.#markersDirty = false;
+            }
           }
+          this.#transition(committed);
         };
 
         map.on('mousemove', this.#onMapLineMove);
@@ -1086,7 +1147,7 @@ export class GtbRoutesView extends LitElement {
       map.on('mouseenter', 'route-anchors-dots-layer', (ev) => {
         const idx = ev.features?.[0]?.properties?.index;
         if (typeof idx === 'number' && Number.isFinite(idx)) {
-          map.getCanvas().style.cursor = 'grab';
+          map.getCanvas().style.cursor = 'pointer';
           this.hoveredAnchorIdx = idx;
         }
       });
@@ -1112,7 +1173,10 @@ export class GtbRoutesView extends LitElement {
         if (
           orig.touches.length !== 1 ||
           this.draft.controlPoints.length < 2 ||
-          (orig.target instanceof Element && orig.target.closest('.map-anchor-pin'))
+          (orig.target instanceof Element && orig.target.closest('.map-anchor-pin')) ||
+          (map.getLayer('route-anchors-dots-layer') &&
+            map.queryRenderedFeatures(ev.point, { layers: ['route-anchors-dots-layer'] }).length >
+              0)
         ) {
           return;
         }
@@ -1120,10 +1184,13 @@ export class GtbRoutesView extends LitElement {
         const leg = this.#findClosestLeg(gx, gy);
         if (!leg) return;
 
+        const touch = orig.touches[0];
         const next = startLegShape(this.#interaction, {
           insertIndex: leg.insertIndex,
           prev: leg.prev,
           next: leg.next,
+          startX: touch.clientX,
+          startY: touch.clientY,
           x: leg.closestX,
           y: leg.closestY,
         });
@@ -1132,36 +1199,54 @@ export class GtbRoutesView extends LitElement {
         ev.preventDefault();
         this.#transition(next);
         map.dragPan.disable();
-        this.#updateLineHoverMarker({ x: leg.closestX, y: leg.closestY }, true);
-        this.#syncRubberBand(this.#rubberBandPts(leg.prev, leg.closestX, leg.closestY, leg.next));
+        this.#updateLineHoverMarker({ x: leg.closestX, y: leg.closestY }, false);
 
         this.#onMapLineTouchMove = (moveEv) => {
           if (this.#interaction.kind !== 'shaping-leg') return;
-          if (moveEv.originalEvent.touches.length !== 1) return;
+          if (moveEv.originalEvent.touches.length !== 1) {
+            this.#cancelInteraction();
+            return;
+          }
+          const t = moveEv.originalEvent.touches[0];
+          const moved =
+            this.#interaction.moved ||
+            Math.hypot(
+              t.clientX - this.#interaction.startX,
+              t.clientY - this.#interaction.startY,
+            ) >= SHAPE_DRAG_THRESHOLD_PX;
+          if (!moved) return;
           const [mx, my] = lngLatToGame(moveEv.lngLat.lng, moveEv.lngLat.lat);
-          const moved = moveLegShape(this.#interaction, { x: mx, y: my });
-          this.#transition(moved);
-          if (moved.kind !== 'shaping-leg') return;
+          const nextState = moveLegShape(this.#interaction, { x: mx, y: my, moved: true });
+          this.#transition(nextState);
+          if (nextState.kind !== 'shaping-leg') return;
           this.#updateLineHoverMarker({ x: mx, y: my }, true);
-          this.#syncRubberBand(this.#rubberBandPts(moved.prev, mx, my, moved.next));
+          this.#syncRubberBand(this.#rubberBandPts(nextState.prev, mx, my, nextState.next));
         };
 
         this.#onMapLineTouchEnd = () => {
           const { state: committed, effect } = commitInteraction(this.#interaction, Date.now());
-          this.#transition(committed);
           if (effect.type === 'insert-anchor') {
-            this.#insertAnchor(effect.insertIndex, effect.x, effect.y);
+            if (this.#insertAnchor(effect.insertIndex, effect.x, effect.y)) {
+              this.#markersDirty = false;
+            }
           }
+          this.#transition(committed);
+        };
+
+        this.#onMapLineTouchCancel = () => {
+          this.#cancelInteraction();
         };
 
         map.on('touchmove', this.#onMapLineTouchMove);
         window.addEventListener('touchend', this.#onMapLineTouchEnd, { once: true });
-        window.addEventListener('touchcancel', this.#onMapLineTouchEnd, { once: true });
+        window.addEventListener('touchcancel', this.#onMapLineTouchCancel, { once: true });
       });
 
       map.on('click', (ev) => {
+        const now = Date.now();
+        this.#interaction = expireCooldown(this.#interaction, now);
         if (
-          !canAppendOnClick(this.#interaction, Date.now()) ||
+          !canAppendOnClick(this.#interaction, now) ||
           (ev.originalEvent?.target instanceof Element &&
             ev.originalEvent.target.closest('.map-anchor-pin'))
         ) {
@@ -1209,12 +1294,15 @@ export class GtbRoutesView extends LitElement {
       }
       if (this.#onMapLineTouchEnd) {
         window.removeEventListener('touchend', this.#onMapLineTouchEnd);
-        window.removeEventListener('touchcancel', this.#onMapLineTouchEnd);
+      }
+      if (this.#onMapLineTouchCancel) {
+        window.removeEventListener('touchcancel', this.#onMapLineTouchCancel);
       }
       this.#onMapLineMove = null;
       this.#onMapLineUp = null;
       this.#onMapLineTouchMove = null;
       this.#onMapLineTouchEnd = null;
+      this.#onMapLineTouchCancel = null;
       if (this.#map) {
         this.#map.dragPan.enable();
         this.#map.getCanvas().style.cursor = '';
@@ -1231,7 +1319,9 @@ export class GtbRoutesView extends LitElement {
       }
       if (this.#markersDirty && canSyncMarkers(next)) {
         this.#markersDirty = false;
-        this.#syncAnchorMarkers();
+        this.#syncAnchorMarkers(
+          deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping }),
+        );
       }
     }
   }
@@ -1337,7 +1427,10 @@ export class GtbRoutesView extends LitElement {
       }
     }
 
-    const anchorIdx = anchorGeomIndices(pts, geom, this.draft.loopRoute);
+    const anchorIdx =
+      view.anchorGeomOffsets.length === m
+        ? view.anchorGeomOffsets
+        : anchorGeomIndices(pts, geom, this.draft.loopRoute);
     let legIdx = 0;
     for (let k = 0; k < m - 1; k += 1) {
       if (bestSeg >= anchorIdx[k] && bestSeg < anchorIdx[k + 1]) {
@@ -1461,12 +1554,38 @@ export class GtbRoutesView extends LitElement {
   }
 
   /** @param {RouteView} [view] */
-  #syncMapRouteLayer(view = deriveRouteView(this.draft, this.derivedSnap)) {
+  #syncMapRouteLayer(
+    view = deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping }),
+  ) {
     if (!this.#map || !this.#mapStyleReady) return;
     const src = this.#map.getSource('route-line');
     if (src && 'setData' in src && typeof src.setData === 'function') {
       src.setData(pointsToLineFc(view.geometry));
     }
+    if (this.#map.getLayer('route-stroke')) {
+      this.#map.setPaintProperty(
+        'route-stroke',
+        'line-opacity',
+        view.retainedPriorSnap ? 0.42 : 0.96,
+      );
+    }
+    if (this.#map.getLayer('route-casing')) {
+      this.#map.setPaintProperty(
+        'route-casing',
+        'line-opacity',
+        view.retainedPriorSnap ? 0.36 : 0.86,
+      );
+    }
+  }
+
+  #syncHoveredAnchorDot() {
+    if (!this.#map || !this.#mapStyleReady) return;
+    if (!this.#map.getLayer('route-anchors-dot-hover')) return;
+    this.#map.setFilter('route-anchors-dot-hover', [
+      '==',
+      ['get', 'index'],
+      this.hoveredAnchorIdx ?? -1,
+    ]);
   }
 
   /** @param {RoutePoint[]} pts */
@@ -1503,7 +1622,9 @@ export class GtbRoutesView extends LitElement {
   }
 
   /** @param {RouteView} [view] */
-  #syncAnchorMarkers(view = deriveRouteView(this.draft, this.derivedSnap)) {
+  #syncAnchorMarkers(
+    view = deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping }),
+  ) {
     for (const m of this.#anchorMarkers) {
       m.remove();
     }
@@ -1511,15 +1632,18 @@ export class GtbRoutesView extends LitElement {
     if (!this.#map) return;
 
     const list = view.displayPoints;
-    const clustered = list.length > ANCHOR_CLUSTER_THRESHOLD;
+    const n = list.length;
+    const rev = this.draft.reverseRoute && n > 1;
+    const clustered = n > ANCHOR_CLUSTER_THRESHOLD;
     /** @type {Array<GeoJSON.Feature<GeoJSON.Point>>} */
     const dotFeatures = [];
 
-    for (let i = 0; i < list.length; i += 1) {
+    for (let i = 0; i < n; i += 1) {
       const a = list[i];
-      const isStart = i === 0;
-      const isEnd = i === list.length - 1 && list.length > 1;
-      const isPromoted = this.focusedAnchorIdx === i || this.hoveredAnchorIdx === i;
+      const effIdx = rev ? n - 1 - i : i;
+      const isStart = effIdx === 0;
+      const isEnd = effIdx === n - 1 && n > 1;
+      const isPromoted = this.focusedAnchorIdx === i;
 
       if (clustered && !isStart && !isEnd && !isPromoted) {
         dotFeatures.push({
@@ -1536,9 +1660,13 @@ export class GtbRoutesView extends LitElement {
       const el = document.createElement('div');
       const roleCls = isStart ? ' is-start' : isEnd ? ' is-end' : '';
       const focusCls = this.focusedAnchorIdx === i ? ' is-focused' : '';
+      const labelNum = effIdx + 1;
       el.className = `map-anchor-pin is-draggable${roleCls}${focusCls}`;
-      el.textContent = String(i + 1);
-      el.title = `Point ${i + 1} — drag to move (${Math.round(a.x)}, ${Math.round(a.y)})`;
+      el.title = `Point ${labelNum} — drag to move (${Math.round(a.x)}, ${Math.round(a.y)})`;
+      const inner = document.createElement('span');
+      inner.className = 'map-anchor-pin-inner';
+      inner.textContent = String(labelNum);
+      el.appendChild(inner);
       el.addEventListener('click', (ev) => {
         ev.stopPropagation();
         this.focusedAnchorIdx = i;
@@ -1588,10 +1716,12 @@ export class GtbRoutesView extends LitElement {
           Math.hypot(gx - this.#interaction.startX, gy - this.#interaction.startY) > 0.01;
         const finalState = moveAnchorDrag(this.#interaction, { x: gx, y: gy, moved });
         const { state: committed, effect } = commitInteraction(finalState, Date.now());
-        this.#transition(committed);
         if (effect.type === 'move-anchor') {
-          this.#updateAnchorPosition(effect.index, effect.x, effect.y);
+          if (this.#updateAnchorPosition(effect.index, effect.x, effect.y)) {
+            this.#markersDirty = false;
+          }
         }
+        this.#transition(committed);
       });
 
       this.#anchorMarkers.push(marker);
@@ -1605,6 +1735,7 @@ export class GtbRoutesView extends LitElement {
           : EMPTY_POINT_FC,
       );
     }
+    this.#syncHoveredAnchorDot();
   }
 
   #hasLiveRiderPos() {
@@ -1759,6 +1890,7 @@ export class GtbRoutesView extends LitElement {
   #appendAnchor(x, y) {
     const next = appendControlPoint(this.draft, x, y);
     if (next === this.draft) return;
+    this.#loadSeq += 1;
     this.feedback = null;
     this.draft = next;
     this.focusedAnchorIdx = next.controlPoints.length - 1;
@@ -1768,27 +1900,34 @@ export class GtbRoutesView extends LitElement {
    * @param {number} index
    * @param {number} x
    * @param {number} y
+   * @returns {boolean}
    */
   #updateAnchorPosition(index, x, y) {
     const next = moveControlPoint(this.draft, index, x, y);
-    if (next === this.draft) return;
+    if (next === this.draft) return false;
+    this.#loadSeq += 1;
     this.feedback = null;
     this.draft = next;
     this.focusedAnchorIdx = index;
+    return true;
   }
 
   /**
    * @param {number} index
    * @param {number} x
    * @param {number} y
+   * @returns {boolean}
    */
   #insertAnchor(index, x, y) {
     const clamped = Math.max(0, Math.min(this.draft.controlPoints.length, index));
     const next = insertControlPoint(this.draft, index, x, y);
-    if (next === this.draft) return;
+    if (next === this.draft) return false;
+    this.#loadSeq += 1;
     this.feedback = null;
+    this.hoveredAnchorIdx = null;
     this.draft = next;
     this.focusedAnchorIdx = clamped;
+    return true;
   }
 
   /**
@@ -1798,7 +1937,9 @@ export class GtbRoutesView extends LitElement {
   #moveAnchor(index, delta) {
     const next = reorderControlPoint(this.draft, index, delta);
     if (next === this.draft) return;
+    this.#loadSeq += 1;
     this.feedback = null;
+    this.hoveredAnchorIdx = null;
     this.draft = next;
     this.focusedAnchorIdx = index + delta;
   }
@@ -1807,7 +1948,9 @@ export class GtbRoutesView extends LitElement {
   #removeAnchor(index) {
     const next = removeControlPoint(this.draft, index);
     if (next === this.draft) return;
+    this.#loadSeq += 1;
     this.feedback = null;
+    this.hoveredAnchorIdx = null;
     this.draft = next;
     if (this.focusedAnchorIdx === index) {
       this.focusedAnchorIdx = null;
@@ -1842,7 +1985,9 @@ export class GtbRoutesView extends LitElement {
   #undoAnchor() {
     const next = undoControlPoint(this.draft);
     if (next === this.draft) return;
+    this.#loadSeq += 1;
     this.feedback = null;
+    this.hoveredAnchorIdx = null;
     this.draft = next;
     if (this.focusedAnchorIdx !== null && this.focusedAnchorIdx >= next.controlPoints.length) {
       this.focusedAnchorIdx = null;
@@ -1851,8 +1996,10 @@ export class GtbRoutesView extends LitElement {
 
   #clearBuilder() {
     this.#cancelInteraction();
+    this.#loadSeq += 1;
     this.#snapSeq += 1;
     this.#lastSnapKey = null;
+    this.#failedSnapKey = null;
     this.#pendingSnap = null;
     this.draft = EMPTY_DRAFT;
     this.derivedSnap = null;
@@ -1869,6 +2016,7 @@ export class GtbRoutesView extends LitElement {
   #setLoopRoute(loop) {
     const next = setDraftLoop(this.draft, loop);
     if (next === this.draft) return;
+    this.#loadSeq += 1;
     this.draft = next;
   }
 
@@ -1876,6 +2024,7 @@ export class GtbRoutesView extends LitElement {
   #setReverseRoute(reverse) {
     const next = setDraftReverse(this.draft, reverse);
     if (next === this.draft) return;
+    this.#loadSeq += 1;
     this.draft = next;
   }
 
@@ -1896,9 +2045,16 @@ export class GtbRoutesView extends LitElement {
       }));
       const res = await this.client.snapRoute(reqAnchors, draft.loopRoute);
       if (seq !== this.#snapSeq) return;
+      if (this.#failedSnapKey === key) {
+        this.#failedSnapKey = null;
+      }
       this.derivedSnap = { key, data: res };
     } catch (err) {
       if (seq !== this.#snapSeq) return;
+      if (this.#lastSnapKey === key) {
+        this.#lastSnapKey = null;
+      }
+      this.#failedSnapKey = key;
       const msg = err instanceof Error ? err.message : 'Failed to snap route';
       this.feedback = { tone: 'err', text: msg };
     } finally {
@@ -1918,7 +2074,8 @@ export class GtbRoutesView extends LitElement {
       ...(typeof p.z === 'number' && Number.isFinite(p.z) ? { z: p.z } : {}),
       ...(p.name ? { name: p.name } : {}),
     }));
-    const trimmed = this.draft.name.trim() || `Leonida Route ${this.savedRoutes.length + 1}`;
+    const nameAtSaveStart = this.draft.name;
+    const trimmed = nameAtSaveStart.trim() || `Leonida Route ${this.savedRoutes.length + 1}`;
     this.saving = true;
     this.feedback = null;
     try {
@@ -1936,7 +2093,7 @@ export class GtbRoutesView extends LitElement {
       this.draft = {
         ...this.draft,
         editingRouteId: saved.id,
-        name: saved.name,
+        name: this.draft.name === nameAtSaveStart ? saved.name : this.draft.name,
       };
       this.feedback = { tone: 'ok', text: `Saved "${saved.name}"` };
       await this.#refreshRoutes();
@@ -1950,10 +2107,12 @@ export class GtbRoutesView extends LitElement {
 
   /** @param {RouteDefinition} route */
   #loadRouteIntoBuilder(route) {
+    this.#loadSeq += 1;
     this.#snapSeq += 1;
     const nextDraft = draftFromSavedRoute(route);
     const seededSnap = derivedSnapFromSavedRoute(nextDraft, route);
     this.#pendingSnap = null;
+    this.#failedSnapKey = null;
     if (seededSnap) {
       this.#lastSnapKey = seededSnap.key;
       this.derivedSnap = seededSnap;
@@ -1976,11 +2135,14 @@ export class GtbRoutesView extends LitElement {
   /** @param {string} id */
   async #loadSavedRoute(id) {
     if (!this.client) return;
+    const seq = ++this.#loadSeq;
     this.feedback = null;
     try {
       const route = await this.client.getRoute(id);
+      if (seq !== this.#loadSeq) return;
       this.#loadRouteIntoBuilder(route);
     } catch (err) {
+      if (seq !== this.#loadSeq) return;
       const msg = err instanceof Error ? err.message : 'Failed to load route';
       this.feedback = { tone: 'err', text: msg };
     }
@@ -2218,6 +2380,8 @@ export class GtbRoutesView extends LitElement {
       insertIndex: leg.insertIndex,
       prev: leg.prev,
       next: leg.next,
+      startX: ev.clientX,
+      startY: ev.clientY,
       x: leg.closestX,
       y: leg.closestY,
     });
@@ -2226,12 +2390,13 @@ export class GtbRoutesView extends LitElement {
     svgEl.setPointerCapture(ev.pointerId);
     this.#transition(next);
     this.svgLineHover = { x: leg.closestX, y: leg.closestY };
-    this.svgRubberBand = this.#rubberBandPts(leg.prev, leg.closestX, leg.closestY, leg.next);
   }
 
   /** @param {PointerEvent} ev */
   #onSvgPointerDown(ev) {
     if (ev.button !== 0) return;
+    const now = Date.now();
+    this.#interaction = expireCooldown(this.#interaction, now);
     const next = startPan(
       this.#interaction,
       {
@@ -2240,7 +2405,7 @@ export class GtbRoutesView extends LitElement {
         vx: this.svgView.x,
         vy: this.svgView.y,
       },
-      Date.now(),
+      now,
     );
     if (next === this.#interaction) return;
     const el = /** @type {SVGSVGElement} */ (ev.currentTarget);
@@ -2266,10 +2431,14 @@ export class GtbRoutesView extends LitElement {
         return;
       }
       case 'shaping-leg': {
+        const moved =
+          cur.moved ||
+          Math.hypot(ev.clientX - cur.startX, ev.clientY - cur.startY) >= SHAPE_DRAG_THRESHOLD_PX;
+        if (!moved) return;
         const pt = this.#svgClientToWorld(el, ev.clientX, ev.clientY);
         if (!pt) return;
         const [wx, wy] = pt;
-        const next = moveLegShape(cur, { x: wx, y: wy });
+        const next = moveLegShape(cur, { x: wx, y: wy, moved: true });
         this.#transition(next);
         this.svgLineHover = { x: wx, y: wy };
         this.svgRubberBand = this.#rubberBandPts(cur.prev, wx, wy, cur.next);
@@ -2309,18 +2478,22 @@ export class GtbRoutesView extends LitElement {
     switch (cur.kind) {
       case 'dragging-anchor': {
         const { state: committed, effect } = commitInteraction(cur, Date.now());
-        this.#transition(committed);
         if (effect.type === 'move-anchor') {
-          this.#updateAnchorPosition(effect.index, effect.x, effect.y);
+          if (this.#updateAnchorPosition(effect.index, effect.x, effect.y)) {
+            this.#markersDirty = false;
+          }
         }
+        this.#transition(committed);
         return;
       }
       case 'shaping-leg': {
         const { state: committed, effect } = commitInteraction(cur, Date.now());
-        this.#transition(committed);
         if (effect.type === 'insert-anchor') {
-          this.#insertAnchor(effect.insertIndex, effect.x, effect.y);
+          if (this.#insertAnchor(effect.insertIndex, effect.x, effect.y)) {
+            this.#markersDirty = false;
+          }
         }
+        this.#transition(committed);
         return;
       }
       case 'panning': {
@@ -2525,6 +2698,7 @@ export class GtbRoutesView extends LitElement {
                     points=${geomPts}
                     fill="none"
                     stroke="#0a0e14"
+                    stroke-opacity=${view.retainedPriorSnap ? '0.36' : '1'}
                     stroke-width=${(scaleFactor * 6.5).toFixed(1)}
                     stroke-linecap="round"
                     stroke-linejoin="round"
@@ -2533,6 +2707,7 @@ export class GtbRoutesView extends LitElement {
                     points=${geomPts}
                     fill="none"
                     stroke="#38bdf8"
+                    stroke-opacity=${view.retainedPriorSnap ? '0.42' : '1'}
                     stroke-width=${(scaleFactor * 3.2).toFixed(1)}
                     stroke-linecap="round"
                     stroke-linejoin="round"
@@ -2591,10 +2766,14 @@ export class GtbRoutesView extends LitElement {
           }
 
           ${view.displayPoints.map((a, idx) => {
-            const isStart = idx === 0;
-            const isEnd = idx === view.displayPoints.length - 1 && view.displayPoints.length > 1;
+            const n = view.displayPoints.length;
+            const rev = this.draft.reverseRoute && n > 1;
+            const effIdx = rev ? n - 1 - idx : idx;
+            const isStart = effIdx === 0;
+            const isEnd = effIdx === n - 1 && n > 1;
+            const labelNum = effIdx + 1;
             const isFocused = this.focusedAnchorIdx === idx;
-            const clustered = view.displayPoints.length > ANCHOR_CLUSTER_THRESHOLD;
+            const clustered = n > ANCHOR_CLUSTER_THRESHOLD;
             const cur = this.#interaction;
             const draggingThis = cur.kind === 'dragging-anchor' && cur.index === idx && cur.moved;
             const px = draggingThis && cur.kind === 'dragging-anchor' ? cur.x : a.x;
@@ -2610,12 +2789,13 @@ export class GtbRoutesView extends LitElement {
                   fill="#38bdf8"
                   stroke="#0a0e14"
                   stroke-width=${(scaleFactor * 1.4).toFixed(1)}
+                  @pointerdown=${(/** @type {PointerEvent} */ e) => e.stopPropagation()}
                   @click=${(/** @type {MouseEvent} */ e) => {
                     e.stopPropagation();
                     this.focusedAnchorIdx = idx;
                   }}
                 >
-                  <title>Point ${idx + 1} — click to select</title>
+                  <title>Point ${labelNum} — click to select</title>
                 </circle>
               `;
             }
@@ -2627,7 +2807,7 @@ export class GtbRoutesView extends LitElement {
                 transform="translate(${px.toFixed(1)}, ${(-py).toFixed(1)})"
                 @pointerdown=${(/** @type {PointerEvent} */ e) => this.#onSvgAnchorPointerDown(idx, e)}
               >
-                <title>Point ${idx + 1} — drag to move</title>
+                <title>Point ${labelNum} — drag to move</title>
                 ${
                   isFocused
                     ? svg`<circle r=${(pinR * 1.38).toFixed(1)} fill="none" stroke="#f8fafc" stroke-opacity="0.7" stroke-width=${(scaleFactor * 1.8).toFixed(1)} />`
@@ -2647,7 +2827,7 @@ export class GtbRoutesView extends LitElement {
                   font-family="Bahnschrift, sans-serif"
                   text-anchor="middle"
                   style="pointer-events: none; user-select: none;"
-                >${idx + 1}</text>
+                >${labelNum}</text>
               </g>
             `;
           })}
@@ -2674,37 +2854,39 @@ export class GtbRoutesView extends LitElement {
 
   /** @param {RouteView} view */
   #renderCoursePointsList(view) {
-    const list = view.displayPoints;
-    if (list.length === 0) return null;
-    const metrics = view.legMetrics;
+    const effList = effectiveCoursePoints(view, this.draft.reverseRoute);
+    if (effList.length === 0) return null;
+    const rev = this.draft.reverseRoute && effList.length > 1;
     const isImperial = this.isImperial;
-    const shouldCollapse = list.length > COURSE_POINTS_COLLAPSE_THRESHOLD;
+    const shouldCollapse = effList.length > COURSE_POINTS_COLLAPSE_THRESHOLD;
     const expanded = !shouldCollapse || this.showAllCoursePoints;
 
-    /** @type {Array<{ a: DisplayControlPoint; idx: number } | { toggle: true }>} */
+    /** @type {Array<import('./route-model.js').EffectiveCoursePoint | { toggle: true }>} */
     const rows = [];
     if (expanded) {
-      for (let i = 0; i < list.length; i += 1) {
-        rows.push({ a: list[i], idx: i });
-      }
+      rows.push(...effList);
     } else {
-      rows.push({ a: list[0], idx: 0 });
-      if (
-        this.focusedAnchorIdx !== null &&
-        this.focusedAnchorIdx > 0 &&
-        this.focusedAnchorIdx < list.length - 1
-      ) {
-        rows.push({ a: list[this.focusedAnchorIdx], idx: this.focusedAnchorIdx });
+      rows.push(effList[0]);
+      if (this.focusedAnchorIdx !== null) {
+        const focused = effList.find(
+          (item) =>
+            item.canonicalIndex === this.focusedAnchorIdx &&
+            item.displayIndex > 0 &&
+            item.displayIndex < effList.length - 1,
+        );
+        if (focused) {
+          rows.push(focused);
+        }
       }
       rows.push({ toggle: true });
-      rows.push({ a: list[list.length - 1], idx: list.length - 1 });
+      rows.push(effList[effList.length - 1]);
     }
 
     return html`
       <div class="course-points-section" data-testid="course-points-section">
         <div class="course-points-head">
           <span class="lcd-label">COURSE POINTS</span>
-          <span class="course-points-count">${list.length}</span>
+          <span class="course-points-count">${effList.length}</span>
         </div>
         <div class="course-points-list" data-testid="course-points-list">
           ${rows.map((row) => {
@@ -2719,35 +2901,32 @@ export class GtbRoutesView extends LitElement {
                       this.showAllCoursePoints = true;
                     }}
                   >
-                    Show all ${list.length} points
+                    Show all ${effList.length} points
                   </button>
                 </div>
               `;
             }
 
-            const { a, idx } = row;
-            const isStart = idx === 0;
-            const isEnd = idx === list.length - 1 && list.length > 1;
+            const { point: a, canonicalIndex: idx, displayIndex: dispIdx, isStart, isEnd } = row;
             const isFocused = this.focusedAnchorIdx === idx;
             const dotCls = isStart ? 'is-start' : isEnd ? 'is-end' : '';
             const label =
-              a.name?.trim() || (isStart ? 'Start' : isEnd ? 'Finish' : `Pt ${idx + 1}`);
-            const m = metrics[idx] ?? { cumM: 0, legM: 0, elevM: null };
+              a.name?.trim() || (isStart ? 'Start' : isEnd ? 'Finish' : `Pt ${dispIdx + 1}`);
             const distText =
-              list.length < 2
+              effList.length < 2
                 ? `${Math.round(a.x)}, ${Math.round(a.y)}`
                 : isStart
                   ? formatDistance(0, isImperial)
-                  : `+${formatDistance(m.legM, isImperial)}`;
+                  : `+${formatDistance(row.legM, isImperial)}`;
             const elevText =
-              typeof m.elevM === 'number' && Number.isFinite(m.elevM)
-                ? ` · ${formatElevation(m.elevM, isImperial)}`
+              typeof row.elevM === 'number' && Number.isFinite(row.elevM)
+                ? ` · ${formatElevation(row.elevM, isImperial)}`
                 : '';
 
             return html`
               <div
                 class="course-point-row ${isFocused ? 'is-focused' : ''}"
-                data-testid="course-point-${idx}"
+                data-testid="course-point-${dispIdx}"
               >
                 <button
                   type="button"
@@ -2755,7 +2934,7 @@ export class GtbRoutesView extends LitElement {
                   title="Pan map to ${label}"
                   @click=${() => this.#focusAnchor(idx)}
                 >
-                  <span class="course-point-badge ${dotCls}">${idx + 1}</span>
+                  <span class="course-point-badge ${dotCls}">${dispIdx + 1}</span>
                   <span class="course-point-label">${label}</span>
                   <span class="course-point-meta">${distText}${elevText}</span>
                 </button>
@@ -2765,9 +2944,9 @@ export class GtbRoutesView extends LitElement {
                     class="course-pt-btn"
                     data-testid="btn-point-up-${idx}"
                     title="Move point up"
-                    aria-label="Move point ${idx + 1} up"
-                    ?disabled=${idx === 0}
-                    @click=${() => this.#moveAnchor(idx, -1)}
+                    aria-label="Move point ${dispIdx + 1} up"
+                    ?disabled=${dispIdx === 0}
+                    @click=${() => this.#moveAnchor(idx, rev ? 1 : -1)}
                   >
                     ↑
                   </button>
@@ -2776,9 +2955,9 @@ export class GtbRoutesView extends LitElement {
                     class="course-pt-btn"
                     data-testid="btn-point-down-${idx}"
                     title="Move point down"
-                    aria-label="Move point ${idx + 1} down"
-                    ?disabled=${idx === list.length - 1}
-                    @click=${() => this.#moveAnchor(idx, 1)}
+                    aria-label="Move point ${dispIdx + 1} down"
+                    ?disabled=${dispIdx === effList.length - 1}
+                    @click=${() => this.#moveAnchor(idx, rev ? -1 : 1)}
                   >
                     ↓
                   </button>
@@ -2787,7 +2966,7 @@ export class GtbRoutesView extends LitElement {
                     class="course-pt-btn is-del"
                     data-testid="btn-point-remove-${idx}"
                     title="Remove point"
-                    aria-label="Remove point ${idx + 1}"
+                    aria-label="Remove point ${dispIdx + 1}"
                     @click=${() => this.#removeAnchor(idx)}
                   >
                     ×
@@ -2971,9 +3150,19 @@ export class GtbRoutesView extends LitElement {
       ? `ELEVATION PROFILE${this.draft.reverseRoute ? ' · REV' : ''}`
       : `ACTIVE · ${activeRoute?.name ?? 'ROUTE'}`;
 
+    const hasUnsnappedHint =
+      hasDraft && view.unsnappedLegs.length > 0 && Boolean(this.mapConfig?.graph_loaded);
+    const unsnappedHintText =
+      view.unsnappedLegs.length > 1
+        ? `${view.unsnappedLegs.length} off-road segments: straight line`
+        : 'Off-road segment: straight line';
+
     return html`
       <aside class="routes-card routes-float-profile" aria-label="Route elevation profile">
-        <div class="chart-well routes-profile-well" data-testid="route-profile-chart">
+        <div
+          class="chart-well routes-profile-well ${view.retainedPriorSnap ? 'is-snapping' : ''}"
+          data-testid="route-profile-chart"
+        >
           <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Pre-ride elevation and grade profile">
             ${[0.25, 0.5, 0.75].map(
               (frac) => svg`
@@ -3053,6 +3242,15 @@ export class GtbRoutesView extends LitElement {
               `
             : null
         }
+        ${
+          hasUnsnappedHint
+            ? html`
+                <div class="route-unsnapped-hint" data-testid="route-unsnapped-hint">
+                  ${unsnappedHintText}
+                </div>
+              `
+            : null
+        }
       </aside>
     `;
   }
@@ -3063,7 +3261,8 @@ export class GtbRoutesView extends LitElement {
     const isImperial = this.isImperial;
     const hasRider = this.#hasLiveRiderPos();
     const graphUnavailable = this.mapConfig !== null && !this.mapConfig.graph_loaded;
-    const view = deriveRouteView(this.draft, this.derivedSnap);
+    const view = deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping });
+    const hasUnsnappedLegs = view.unsnappedLegs.length > 0 && Boolean(this.mapConfig?.graph_loaded);
     const pointCount = this.draft.controlPoints.length;
 
     const sortedRoutes = (() => {
@@ -3256,7 +3455,9 @@ export class GtbRoutesView extends LitElement {
                     ? html`<span class="status-token is-warn">SNAPPING</span>`
                     : graphUnavailable
                       ? html`<span class="status-token is-nominal" title="Road graph unavailable — using direct chords">Chord</span>`
-                      : null
+                      : hasUnsnappedLegs
+                        ? html`<span class="status-token is-warn" data-testid="routes-unsnapped-badge" title="Some off-road segments fell back to straight lines">Off-road</span>`
+                        : null
                 }
               </div>
               <button
@@ -3379,10 +3580,13 @@ export class GtbRoutesView extends LitElement {
                   placeholder="Route name…"
                   .value=${this.draft.name}
                   @input=${(/** @type {Event} */ e) => {
-                    this.draft = setDraftName(
+                    const next = setDraftName(
                       this.draft,
                       /** @type {HTMLInputElement} */ (e.currentTarget).value,
                     );
+                    if (next === this.draft) return;
+                    this.#loadSeq += 1;
+                    this.draft = next;
                   }}
                 />
                 <button

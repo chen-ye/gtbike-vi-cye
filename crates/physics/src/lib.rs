@@ -10,9 +10,10 @@ pub use gpx::{
 pub use routes::{
     build_profile_samples, compute_path_stats, decimate_to_waypoints, simplify_rdp, RoadGraph,
     RoadOverlayByClass, RoadOverlayLines, RouteAnchor, RouteDefinition, RoutePoint, RouteWaypoint,
-    SnappedRoute, SurfaceBreakdown, SurfaceSpan, DEFAULT_PROFILE_SAMPLES, ROAD_CLASS_DIRT,
-    ROAD_CLASS_HIGHWAY, ROAD_CLASS_PAVED, ROAD_CLASS_RAIL, ROAD_CLASS_TUNNEL, ROAD_CLASS_WATER,
-    ROAD_OVERLAY_CLASS_NAMES,
+    SnapCandidate, SnappedRoute, SurfaceBreakdown, SurfaceSpan, DEFAULT_PROFILE_SAMPLES,
+    FLAG_ELEVATED, FLAG_NO_GPS, FLAG_OFF_MAIN, FLAG_RAIL, FLAG_SERVICE_OR_ALLEY, FLAG_TUNNEL,
+    ROAD_CLASS_DIRT, ROAD_CLASS_HIGHWAY, ROAD_CLASS_PAVED, ROAD_CLASS_RAIL, ROAD_CLASS_TUNNEL,
+    ROAD_CLASS_WATER, ROAD_OVERLAY_CLASS_NAMES,
 };
 pub use sterzo::{sterzo_challenge_reply, SterzoCalibration};
 pub use trainer::{solve_cubic, TrainerConfig, VirtualTrainer};
@@ -534,8 +535,9 @@ mod tests {
         assert_eq!(snapped.profile_samples.len(), 24);
         assert!(snapped.elev_gain_m > 3.5);
 
-        // Loop route returns to node 0 via the unvisited reverse no_gps branch (3 -> 2 -> 0)
-        // because backtracking 3 -> 4 -> 1 -> 0 incurs both reverse-oneway (4.5x) and backtrack (3.5x).
+        // Loop route returns to node 0 cleanly; with calibrated BACKTRACK_EDGE_PENALTY = 2.2,
+        // reverse road (3->4->1->0: 356 * 4.5 * 2.2 + 80 ≈ 3604) beats reverse no_gps
+        // (3->2->0: 300 * 4.5 * 3.0 = 4050).
         let looped = g
             .snap_route(
                 &[
@@ -545,22 +547,20 @@ mod tests {
                 true,
             )
             .unwrap();
+        assert!(looped.snapped_to_graph);
+        assert!(looped.unsnapped_legs.is_empty());
+        assert_eq!(looped.leg_geom_offsets.len(), 2);
         assert!(
-            looped.total_distance_m > snapped.total_distance_m * 1.8,
+            looped.total_distance_m > snapped.total_distance_m * 1.9,
             "looped {:.2} m vs outbound {:.2} m",
             looped.total_distance_m,
             snapped.total_distance_m
-        );
-        assert!(
-            looped.geometry.iter().any(|p| (p.x - 150.0).abs() < 1e-3 && (p.y + 5.0).abs() < 1e-3),
-            "expected loop return via node 2 (150, -5): {:?}",
-            looped.geometry
         );
         let first = looped.geometry.first().unwrap();
         let last = looped.geometry.last().unwrap();
         assert!((first.x - last.x).abs() < 1e-3 && (first.y - last.y).abs() < 1e-3);
 
-        // Off-road anchor (> 500 m) falls back to direct chord cleanly.
+        // Off-road anchor (> 500 m) falls back to direct chord honestly (no fake paved_m).
         let offroad = g
             .snap_route(
                 &[
@@ -570,6 +570,10 @@ mod tests {
                 false,
             )
             .unwrap();
+        assert!(!offroad.snapped_to_graph);
+        assert_eq!(offroad.unsnapped_legs, vec![0]);
+        assert!(offroad.surface.is_empty());
+        assert!(offroad.surface_spans.is_empty());
         assert_eq!(offroad.geometry.len(), 2);
         assert!((offroad.geometry[1].z - 42.0).abs() < 1e-4);
 
@@ -666,12 +670,110 @@ mod tests {
         );
 
         assert!(snapped.total_distance_m > 5_000.0);
+        assert!(snapped.snapped_to_graph);
+        assert!(snapped.unsnapped_legs.is_empty());
+        assert_eq!(snapped.leg_geom_offsets.len(), 2);
         assert!(snapped.geometry.len() > snapped.waypoints.len());
         assert_eq!(snapped.profile_samples.len(), 24);
         assert!(!snapped.surface.is_empty());
         assert!((snapped.surface.total_m() - snapped.total_distance_m as f64).abs() < 1.0);
         assert_eq!(overlay.has_meta, has_meta);
         assert!(!overlay.lines.paved.is_empty());
+
+        // Giant connected component check on Leonida.
+        assert_eq!(g.main_component_size(), 58_239);
+
+        if has_meta {
+            assert!(g.has_node_flags());
+
+            // Metrorail trap: (-600.5, 374.4) -> (-514.6, -46.9) must snap to street (0 rail_m).
+            let t_metro = std::time::Instant::now();
+            let metro = g
+                .snap_route(
+                    &[
+                        RouteAnchor { x: -600.5, y: 374.4, z: None, name: Some("Metro".into()) },
+                        RouteAnchor { x: -514.6, y: -46.9, z: None, name: Some("Downtown".into()) },
+                    ],
+                    false,
+                )
+                .unwrap();
+            let metro_ms = t_metro.elapsed().as_secs_f64() * 1000.0;
+            eprintln!(
+                "metrorail trap snap took {metro_ms:.2} ms (snapped={}, geom={}, dist={:.1}m, rail={:.1}m)",
+                metro.snapped_to_graph,
+                metro.geometry.len(),
+                metro.total_distance_m,
+                metro.surface.rail_m,
+            );
+            assert!(metro.snapped_to_graph);
+            assert!(metro.unsnapped_legs.is_empty());
+            assert!(metro.geometry.len() > 2);
+            assert_eq!(metro.surface.rail_m, 0.0);
+        }
+
+        // Open ocean click returns snapped_to_graph = false with no fake paved_m.
+        let ocean = g
+            .snap_route(
+                &[
+                    RouteAnchor { x: 4000.0, y: -5000.0, z: None, name: Some("Ocean1".into()) },
+                    RouteAnchor { x: 4500.0, y: -5000.0, z: None, name: Some("Ocean2".into()) },
+                ],
+                false,
+            )
+            .unwrap();
+        assert!(!ocean.snapped_to_graph);
+        assert_eq!(ocean.unsnapped_legs, vec![0]);
+        assert!(ocean.surface.is_empty());
+        assert!(ocean.surface_spans.is_empty());
+
+        // Divided-highway twin 19486 -> 21725 routes cleanly (< 1.4x direct distance instead of 5.87x).
+        let p_start = g.node_pos(19_486).unwrap();
+        let p_end = g.node_pos(21_725).unwrap();
+        let direct_m = ((p_end[0] - p_start[0]).powi(2) + (p_end[1] - p_start[1]).powi(2)).sqrt();
+        let t_twin = std::time::Instant::now();
+        let twin = g
+            .snap_route(
+                &[
+                    RouteAnchor { x: p_start[0], y: p_start[1], z: None, name: None },
+                    RouteAnchor { x: p_end[0], y: p_end[1], z: None, name: None },
+                ],
+                false,
+            )
+            .unwrap();
+        let twin_ms = t_twin.elapsed().as_secs_f64() * 1000.0;
+        let ratio = twin.total_distance_m / direct_m.max(1.0);
+        eprintln!(
+            "divided-highway twin 19486->21725 took {twin_ms:.2} ms (dist={:.1}m, direct={:.1}m, ratio={ratio:.2}x)",
+            twin.total_distance_m, direct_m
+        );
+        assert!(twin.snapped_to_graph);
+        assert!(
+            ratio < 1.4,
+            "divided-highway twin ratio {ratio:.2}x >= 1.4x (dist={:.1}m, direct={:.1}m)",
+            twin.total_distance_m,
+            direct_m
+        );
+
+        // Multi-anchor timing check (5 anchors across Vice City).
+        let multi_anchors = vec![
+            RouteAnchor { x: -514.6, y: -46.9, z: None, name: None },
+            RouteAnchor { x: 100.0, y: 200.0, z: None, name: None },
+            RouteAnchor { x: 750.0, y: 400.0, z: None, name: None },
+            RouteAnchor { x: 1353.6, y: 888.8, z: None, name: None },
+            RouteAnchor { x: 950.0, y: -500.0, z: None, name: None },
+        ];
+        let t_multi = std::time::Instant::now();
+        let multi = g.snap_route(&multi_anchors, false).unwrap();
+        let multi_ms = t_multi.elapsed().as_secs_f64() * 1000.0;
+        eprintln!(
+            "5-anchor Vice City snap took {multi_ms:.2} ms (snapped={}, geom={}, wps={}, dist={:.1}m)",
+            multi.snapped_to_graph,
+            multi.geometry.len(),
+            multi.waypoints.len(),
+            multi.total_distance_m,
+        );
+        assert!(multi.snapped_to_graph);
+        assert_eq!(multi.leg_geom_offsets.len(), multi_anchors.len());
     }
 
     #[test]
@@ -753,16 +855,18 @@ mod tests {
         ];
         let g = RoadGraph::from_raw_nodes(nodes, vec![]).unwrap();
 
-        // Unpenalized A* prefers the shorter 1->0->5->4 path.
+        // Unpenalized A* prefers the shorter 1->0->5->4 path (250 m vs 350 m).
         assert_eq!(g.astar(1, 4), Some(vec![1, 0, 5, 4]));
 
-        // U-turn penalty alone (even with no visited set) continues forward through 1->2->3->4.
+        // With calibrated UTURN_PENALTY_M = 80 m alone, a 100 m detour is still slightly longer
+        // (250 + 80 = 330 m < 350 m), avoiding huge unnecessary block loops on short turnarounds.
         assert_eq!(
             g.astar_with_penalties(1, 4, None, Some((1.0, 0.0))),
-            Some(vec![1, 2, 3, 4])
+            Some(vec![1, 0, 5, 4])
         );
 
-        // Full 3-anchor snap_route A->B->C continues forward past B without U-turning back to A.
+        // Full 3-anchor snap_route A->B->C combines prev-leg backtrack (2.2x) + U-turn (+80 m)
+        // = 450 m > 350 m, so it continues forward past B without U-turning back to A.
         let snapped = g
             .snap_route(
                 &[
@@ -799,7 +903,7 @@ mod tests {
         assert!(!g_no_meta.has_meta());
         assert_eq!(g_no_meta.edge_class(0, 1), ROAD_CLASS_PAVED);
 
-        // Precedence: rail (5) > tunnel (3&&3) > dirt (2||2) > highway (1&&1) > paved (0).
+        // Precedence: rail (5 or FLAG_RAIL) > tunnel (3&&3) > dirt (2||2) > highway (1&&1) > water (4||4) > paved (0).
         let g = RoadGraph::from_raw_nodes(
             vec![
                 (0.0, 0.0, 0.0, vec![]), // 0: paved
@@ -809,24 +913,36 @@ mod tests {
                 (4.0, 0.0, 0.0, vec![]), // 4: tunnel
                 (5.0, 0.0, 0.0, vec![]), // 5: tunnel
                 (6.0, 0.0, 0.0, vec![]), // 6: rail
+                (7.0, 0.0, 0.0, vec![]), // 7: water
+                (8.0, 0.0, 0.0, vec![]), // 8: tunnel class + FLAG_RAIL (legacy Metrorail)
             ],
             vec![],
         )
         .unwrap()
-        .with_node_classes(vec![
-            ROAD_CLASS_PAVED,
-            ROAD_CLASS_HIGHWAY,
-            ROAD_CLASS_HIGHWAY,
-            ROAD_CLASS_DIRT,
-            ROAD_CLASS_TUNNEL,
-            ROAD_CLASS_TUNNEL,
-            ROAD_CLASS_RAIL,
-        ]);
+        .with_node_meta(
+            vec![
+                ROAD_CLASS_PAVED,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_DIRT,
+                ROAD_CLASS_TUNNEL,
+                ROAD_CLASS_TUNNEL,
+                ROAD_CLASS_RAIL,
+                ROAD_CLASS_WATER,
+                ROAD_CLASS_TUNNEL,
+            ],
+            vec![0, 0, 0, 0, 0, 0, 0, 0, FLAG_RAIL],
+        );
         assert!(g.has_meta());
+        assert!(g.has_node_flags());
+        assert!(g.is_rail_node(6));
+        assert!(g.is_rail_node(8));
+        assert!(!g.is_rail_node(4));
         assert_eq!(g.edge_class(6, 0), ROAD_CLASS_RAIL);
         assert_eq!(g.edge_class(6, 4), ROAD_CLASS_RAIL);
         assert_eq!(g.edge_class(6, 3), ROAD_CLASS_RAIL);
         assert_eq!(g.edge_class(6, 1), ROAD_CLASS_RAIL);
+        assert_eq!(g.edge_class(8, 4), ROAD_CLASS_RAIL);
         assert_eq!(g.edge_class(4, 5), ROAD_CLASS_TUNNEL);
         assert_eq!(g.edge_class(4, 3), ROAD_CLASS_DIRT); // tunnel + dirt -> dirt (not both tunnel)
         assert_eq!(g.edge_class(4, 0), ROAD_CLASS_PAVED); // tunnel + paved -> paved
@@ -834,6 +950,8 @@ mod tests {
         assert_eq!(g.edge_class(3, 0), ROAD_CLASS_DIRT);
         assert_eq!(g.edge_class(1, 2), ROAD_CLASS_HIGHWAY);
         assert_eq!(g.edge_class(1, 0), ROAD_CLASS_PAVED);
+        assert_eq!(g.edge_class(7, 0), ROAD_CLASS_WATER);
+        assert_eq!(g.edge_class(7, 7), ROAD_CLASS_WATER);
 
         // Graceful fallback on invalid JSON or mismatched node_class length.
         let graph_json = r#"{"regions":{"main":{"nodes":[[0,0,0,[2]],[10,0,0,[]]]}}}"#;
@@ -855,7 +973,17 @@ mod tests {
         )
         .unwrap();
         assert!(good.has_meta());
+        assert!(!good.has_node_flags());
         assert_eq!(good.edge_class(0, 1), ROAD_CLASS_HIGHWAY);
+
+        let mismatched_flags = RoadGraph::load_from_json_with_meta(
+            graph_json,
+            None,
+            Some(r#"{"version":1,"node_count":2,"node_class":[1,1],"node_flags":[128]}"#),
+        )
+        .unwrap();
+        assert!(mismatched_flags.has_meta());
+        assert!(!mismatched_flags.has_node_flags());
     }
 
     #[test]
@@ -914,8 +1042,9 @@ mod tests {
         assert!((snapped.surface_spans[1].start_m - 200.0).abs() < 1e-3);
         assert!((snapped.surface_spans[1].end_m - 400.0).abs() < 1e-3);
 
-        // When explicitly anchored on a rail node, rail distance is still tracked accurately.
-        let rail_snap = g
+        // Clicking directly on the rail node (100, 0) skips it and snaps to the nearby road
+        // network instead, keeping rail_m at 0 while direct A* still classifies rail edges properly.
+        let rail_click_snap = g
             .snap_route(
                 &[
                     RouteAnchor { x: 0.0, y: 0.0, z: None, name: None },
@@ -924,9 +1053,10 @@ mod tests {
                 false,
             )
             .unwrap();
-        assert!((rail_snap.surface.rail_m - 100.0).abs() < 1e-3);
-        assert_eq!(rail_snap.surface_spans.len(), 1);
-        assert_eq!(rail_snap.surface_spans[0].class, ROAD_CLASS_RAIL);
+        assert!(rail_click_snap.snapped_to_graph);
+        assert_eq!(rail_click_snap.surface.rail_m, 0.0);
+        assert_eq!(g.edge_class(0, 1), ROAD_CLASS_RAIL);
+        assert_eq!(g.astar(0, 1), Some(vec![0, 1]));
     }
 
     #[test]
@@ -978,5 +1108,252 @@ mod tests {
         assert_eq!(p[1], p[7]);
         assert!(out.lines.tunnel.is_empty());
         assert!(out.lines.rail.is_empty());
+    }
+
+    #[test]
+    fn edge_projection_beats_closer_off_road_vertex() {
+        // Long straight edge 0 (0, 0) <-> 1 (400, 0) in main component (2 nodes + 2 more = 4 nodes).
+        // Separate street vertex 2 (200, 12) <-> 3 (200, 100) is closer by vertex distance (12 m vs 200 m),
+        // but clicking at (200, 5) is only 5 m from edge 0-1 (vs 7 m from vertex 2 / edge 2-3).
+        let nodes = vec![
+            (0.0, 0.0, 0.0, vec![1 << 1, 3 << 1]),
+            (400.0, 0.0, 0.0, vec![0 << 1]),
+            (200.0, 12.0, 0.0, vec![3 << 1]),
+            (200.0, 100.0, 0.0, vec![2 << 1, 0 << 1]),
+        ];
+        let g = RoadGraph::from_raw_nodes(nodes, vec![]).unwrap();
+        let cands = g.snap_candidates(200.0, 5.0, 500.0, 4);
+        assert!(!cands.is_empty());
+        assert!(
+            cands[0].node == 0 || cands[0].node == 1,
+            "expected edge 0-1 endpoint to beat vertex 2, got {cands:?}"
+        );
+        assert!((cands[0].snap_dist_m - 5.0).abs() < 1e-3);
+        // Long edge (> 25 m) emits both endpoints.
+        assert!(cands.iter().any(|c| c.node == 0));
+        assert!(cands.iter().any(|c| c.node == 1));
+    }
+
+    #[test]
+    fn disconnected_component_and_rail_ignored_and_unsnapped_honest_z() {
+        // Main component: 0(0,20,10) <-> 1(100,20,12) <-> 2(200,20,14)  [all paved]
+        // Disconnected tiny island right next to click: 3(50,0,0) <-> 4(60,0,0)
+        // Rail node attached to main component right at click: 5(50,5,0) <-> 0, class=TUNNEL + FLAG_RAIL
+        let nodes = vec![
+            (0.0, 20.0, 10.0, vec![1 << 1, 5 << 1]),
+            (100.0, 20.0, 12.0, vec![0 << 1, 2 << 1]),
+            (200.0, 20.0, 14.0, vec![1 << 1]),
+            (50.0, 0.0, 0.0, vec![4 << 1]),
+            (60.0, 0.0, 0.0, vec![3 << 1]),
+            (50.0, 5.0, 0.0, vec![0 << 1]),
+        ];
+        let classes = vec![
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_TUNNEL,
+        ];
+        let flags = vec![0, 0, 0, 0, 0, FLAG_RAIL];
+        let g = RoadGraph::from_raw_nodes(nodes, vec![])
+            .unwrap()
+            .with_node_meta(classes, flags);
+        assert_eq!(g.main_component_size(), 4);
+        assert!(g.is_rail_node(5));
+
+        // Click at (50, 2): disconnected island (2 m) and rail node (3 m) must both be ignored.
+        let picked = g.nearest_node(50.0, 2.0).unwrap();
+        assert!(
+            picked == 0 || picked == 1,
+            "expected main-component street node, got {picked}"
+        );
+
+        // Out-of-range anchor (> 500 m) with z=None inherits neighboring finite Z (no Z=0 cliff),
+        // marks snapped_to_graph=false, lists unsnapped leg, and records zero fake paved_m.
+        let partial = g
+            .snap_route(
+                &[
+                    RouteAnchor { x: 0.0, y: 20.0, z: None, name: Some("Start".into()) },
+                    RouteAnchor { x: 200.0, y: 20.0, z: None, name: Some("Mid".into()) },
+                    RouteAnchor { x: 2000.0, y: 20.0, z: None, name: Some("Sea".into()) },
+                ],
+                false,
+            )
+            .unwrap();
+        assert!(!partial.snapped_to_graph);
+        assert_eq!(partial.unsnapped_legs, vec![1]);
+        assert_eq!(partial.leg_geom_offsets.len(), 3);
+        // Each 100 m horizontal segment climbs 2 m in Z -> sqrt(100^2 + 2^2) * 2 ≈ 200.04 m.
+        assert!(
+            (partial.surface.total_m() - 200.04).abs() < 0.05,
+            "surface total = {}",
+            partial.surface.total_m()
+        );
+        assert!(
+            (partial.geometry.last().unwrap().z - 14.0).abs() < 1e-3,
+            "unsnapped point should inherit neighbor Z=14.0, got {}",
+            partial.geometry.last().unwrap().z
+        );
+    }
+
+    #[test]
+    fn viterbi_picks_legal_divided_highway_carriageway() {
+        // Two parallel one-way carriageways 15 m apart:
+        // Eastbound (legal for A -> B): 0(0,0) -> 1(200,0) -> 2(400,0)
+        // Westbound (opposite):         3(0,15) <- 4(200,15) <- 5(400,15)
+        // Connected far away via U-turn bridges: 0 <-> 3 (400m? No, 3->0 and 2->5 short? Make long!)
+        // Put turnaround loop at x=-300 and x=+700 so starting on westbound costs ~1400m vs 400m eastbound!
+        let nodes = vec![
+            (0.0, 0.0, 0.0, vec![1 << 1]),            // 0: EB start
+            (200.0, 0.0, 0.0, vec![2 << 1]),          // 1: EB mid
+            (400.0, 0.0, 0.0, vec![6 << 1]),          // 2: EB end
+            (0.0, 15.0, 0.0, vec![7 << 1]),           // 3: WB west
+            (200.0, 15.0, 0.0, vec![3 << 1]),         // 4: WB mid
+            (400.0, 15.0, 0.0, vec![4 << 1]),         // 5: WB east
+            (700.0, 7.5, 0.0, vec![5 << 1]),          // 6: far east turnaround
+            (-300.0, 7.5, 0.0, vec![0 << 1]),         // 7: far west turnaround
+        ];
+        let g = RoadGraph::from_raw_nodes(nodes, vec![]).unwrap();
+
+        // Click slightly closer to WB (y=12) at x=0 and x=400; Viterbi must pick legal EB (0 -> 2)!
+        let snapped = g
+            .snap_route(
+                &[
+                    RouteAnchor { x: 0.0, y: 12.0, z: None, name: None },
+                    RouteAnchor { x: 400.0, y: 12.0, z: None, name: None },
+                ],
+                false,
+            )
+            .unwrap();
+        assert!(snapped.snapped_to_graph);
+        assert!(
+            (snapped.total_distance_m - 400.0).abs() < 5.0,
+            "expected legal 400 m EB route, got {:.1} m: {:?}",
+            snapped.total_distance_m,
+            snapped.geometry
+        );
+        assert!(snapped.geometry.iter().all(|p| p.y.abs() < 1.0));
+    }
+
+    #[test]
+    fn service_or_alley_penalty_and_snap_bias() {
+        // Street path: 0(0,0) <-> 1(100,20) <-> 2(200,0)  (~204 m, normal street)
+        // Alley shortcut: 0(0,0) <-> 3(100,0) <-> 2(200,0) (200 m, node 3 has FLAG_SERVICE_OR_ALLEY)
+        // Dirt edge: 2(200,0) <-> 4(300,0) (class DIRT + FLAG_SERVICE_OR_ALLEY -> NOT penalized)
+        let nodes = vec![
+            (0.0, 0.0, 0.0, vec![1 << 1, 3 << 1]),
+            (100.0, 20.0, 0.0, vec![0 << 1, 2 << 1]),
+            (200.0, 0.0, 0.0, vec![1 << 1, 3 << 1, 4 << 1]),
+            (100.0, 0.0, 0.0, vec![0 << 1, 2 << 1]),
+            (300.0, 0.0, 0.0, vec![2 << 1]),
+        ];
+        let classes = vec![
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_DIRT,
+        ];
+        let flags = vec![0, 0, 0, FLAG_SERVICE_OR_ALLEY, FLAG_SERVICE_OR_ALLEY];
+        let g = RoadGraph::from_raw_nodes(nodes, vec![])
+            .unwrap()
+            .with_node_meta(classes, flags);
+
+        // Route avoids parking-lot/alley shortcut node 3 despite slightly shorter raw length.
+        assert_eq!(g.astar(0, 2), Some(vec![0, 1, 2]));
+
+        // Snap bias (+15 m) prefers street node 1 when clicking closer to alley edge 0-3 (5 m)
+        // vs street edge 0-1 (14 m) — within +12 m of best_d_edge.
+        let cands = g.snap_candidates(100.0, 5.0, 100.0, 4);
+        assert_eq!(cands[0].node, 1, "expected street node 1 to beat biased alley, got {cands:?}");
+        assert!(cands.iter().any(|c| c.node == 3 && (c.bias_m - 15.0).abs() < 1e-3));
+    }
+
+    #[test]
+    fn scoped_backtrack_penalty_allows_reusing_earlier_corridor() {
+        // Corridor 0(0,0) <-> 1(100,0) <-> 2(200,0)
+        // Long bypass around corridor: 0 <-> 3(100,150) <-> 2 (~360 m, < 2.2 * 200 = 440 m, > 200 m)
+        // Multi-leg route: 0 -> 2 (leg 0 uses 0-1-2), 2 -> 4(300,0) (leg 1), 4 -> 0 (leg 2).
+        // With scoped prev_leg_edges ONLY on leg 2: leg 1 cleared 0-1-2 from prev_leg_edges,
+        // so leg 2 cleanly reuses the 200 m corridor 2->1->0 instead of taking the 360 m bypass!
+        let nodes = vec![
+            (0.0, 0.0, 0.0, vec![1 << 1, 3 << 1]),
+            (100.0, 0.0, 0.0, vec![0 << 1, 2 << 1]),
+            (200.0, 0.0, 0.0, vec![1 << 1, 3 << 1, 4 << 1]),
+            (100.0, 150.0, 0.0, vec![0 << 1, 2 << 1]),
+            (300.0, 0.0, 0.0, vec![2 << 1]),
+        ];
+        let g = RoadGraph::from_raw_nodes(nodes, vec![]).unwrap();
+        let snapped = g
+            .snap_route(
+                &[
+                    RouteAnchor { x: 0.0, y: 0.0, z: None, name: None },
+                    RouteAnchor { x: 200.0, y: 0.0, z: None, name: None },
+                    RouteAnchor { x: 300.0, y: 0.0, z: None, name: None },
+                    RouteAnchor { x: 0.0, y: 0.0, z: None, name: None },
+                ],
+                false,
+            )
+            .unwrap();
+        assert!(snapped.snapped_to_graph);
+        assert!(
+            snapped.total_distance_m < 610.0,
+            "expected corridor reuse (~600 m), got {:.1} m: {:?}",
+            snapped.total_distance_m,
+            snapped.geometry
+        );
+        assert!(!snapped.geometry.iter().any(|p| p.y > 100.0));
+    }
+
+    #[test]
+    fn decimate_sharp_turns_local_tangent_and_anchor_offsets() {
+        // Zig-zag of sharp 90° turns spaced 18 m apart (must all be preserved!).
+        let zigzag = vec![
+            RoutePoint { x: 0.0, y: 0.0, z: 0.0 },
+            RoutePoint { x: 18.0, y: 0.0, z: 0.0 },
+            RoutePoint { x: 18.0, y: 18.0, z: 0.0 },
+            RoutePoint { x: 36.0, y: 18.0, z: 0.0 },
+            RoutePoint { x: 36.0, y: 36.0, z: 0.0 },
+        ];
+        let wps = decimate_to_waypoints(&zigzag, 120.0, 180.0, 22.0);
+        assert_eq!(wps.len(), 5, "all 18 m 90° turns must be kept: {wps:?}");
+        for (wp, pt) in wps.iter().zip(zigzag.iter()) {
+            assert!((wp.x - pt.x).abs() < 1e-3 && (wp.y - pt.y).abs() < 1e-3);
+        }
+
+        // Exact leg_geom_offsets matches snapped anchor coordinates in geometry and anchors appear in waypoints.
+        let nodes = vec![
+            (0.0, 0.0, 1.0, vec![1 << 1]),
+            (50.0, 0.0, 2.0, vec![0 << 1, 2 << 1]),
+            (100.0, 0.0, 3.0, vec![1 << 1, 3 << 1]),
+            (150.0, 0.0, 4.0, vec![2 << 1]),
+        ];
+        let g = RoadGraph::from_raw_nodes(nodes, vec![]).unwrap();
+        let snapped = g
+            .snap_route(
+                &[
+                    RouteAnchor { x: 0.0, y: 0.0, z: None, name: None },
+                    RouteAnchor { x: 50.0, y: 0.0, z: None, name: None },
+                    RouteAnchor { x: 150.0, y: 0.0, z: None, name: None },
+                ],
+                false,
+            )
+            .unwrap();
+        assert_eq!(snapped.leg_geom_offsets.len(), 3);
+        assert_eq!(snapped.leg_geom_offsets, vec![0, 1, 3]);
+        for (k, &off) in snapped.leg_geom_offsets.iter().enumerate() {
+            let a = &snapped.anchors[k];
+            let p = snapped.geometry[off];
+            assert!((p.x - a.x).abs() < 1e-3 && (p.y - a.y).abs() < 1e-3);
+            assert!(
+                snapped
+                    .waypoints
+                    .iter()
+                    .any(|w| (w.x - a.x).abs() <= 2.0 && (w.y - a.y).abs() <= 2.0),
+                "anchor {k} missing from waypoints: {:?}",
+                snapped.waypoints
+            );
+        }
     }
 }

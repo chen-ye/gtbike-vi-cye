@@ -11,7 +11,7 @@
  * @typedef {{ kind: 'idle' }
  *   | { kind: 'panning'; startX: number; startY: number; vx: number; vy: number; moved: boolean }
  *   | { kind: 'dragging-anchor'; index: number; startX: number; startY: number; x: number; y: number; moved: boolean; prev: AnchorPoint | null; next: AnchorPoint | null }
- *   | { kind: 'shaping-leg'; insertIndex: number; prev: AnchorPoint; next: AnchorPoint | null; x: number; y: number }
+ *   | { kind: 'shaping-leg'; insertIndex: number; prev: AnchorPoint; next: AnchorPoint | null; startX: number; startY: number; x: number; y: number; moved: boolean }
  *   | { kind: 'just-committed'; untilMs: number }} MapInteraction
  */
 
@@ -21,10 +21,24 @@
  *   | { type: 'insert-anchor'; insertIndex: number; x: number; y: number }} CommitEffect
  */
 
-export const COMMIT_COOLDOWN_MS = 80;
+export const COMMIT_COOLDOWN_MS = 250;
+export const SHAPE_DRAG_THRESHOLD_PX = 5;
 
 /** @type {Readonly<{ kind: 'idle' }>} */
 export const IDLE = Object.freeze({ kind: 'idle' });
+
+/**
+ * Reset an expired `just-committed` cooldown back to `IDLE`.
+ * @param {MapInteraction} state
+ * @param {number} nowMs
+ * @returns {MapInteraction}
+ */
+export function expireCooldown(state, nowMs) {
+  if (state.kind === 'just-committed' && nowMs >= state.untilMs) {
+    return IDLE;
+  }
+  return state;
+}
 
 /**
  * Whether it is safe to tear down and recreate anchor markers without breaking an active drag.
@@ -138,30 +152,38 @@ export function moveAnchorDrag(state, { x, y, moved }) {
 /**
  * Begin shaping a route leg by inserting a new anchor. Refuses if already dragging/shaping/panning.
  * @param {MapInteraction} state
- * @param {{ insertIndex: number; prev: AnchorPoint; next: AnchorPoint | null; x: number; y: number }} params
+ * @param {{ insertIndex: number; prev: AnchorPoint; next: AnchorPoint | null; startX: number; startY: number; x: number; y: number }} params
  * @returns {MapInteraction}
  */
-export function startLegShape(state, { insertIndex, prev, next, x, y }) {
+export function startLegShape(state, { insertIndex, prev, next, startX, startY, x, y }) {
   if (state.kind !== 'idle' && state.kind !== 'just-committed') return state;
   return {
     kind: 'shaping-leg',
     insertIndex,
     prev,
     next,
+    startX,
+    startY,
     x,
     y,
+    moved: false,
   };
 }
 
 /**
  * Update the current leg-shaping coordinates. No-op unless `shaping-leg`.
  * @param {MapInteraction} state
- * @param {{ x: number; y: number }} params
+ * @param {{ x: number; y: number; moved: boolean }} params
  * @returns {MapInteraction}
  */
-export function moveLegShape(state, { x, y }) {
+export function moveLegShape(state, { x, y, moved }) {
   if (state.kind !== 'shaping-leg') return state;
-  return { ...state, x, y };
+  return {
+    ...state,
+    x,
+    y,
+    moved: state.moved || moved,
+  };
 }
 
 /**
@@ -184,12 +206,14 @@ export function commitInteraction(state, nowMs) {
     case 'shaping-leg':
       return {
         state: next,
-        effect: {
-          type: 'insert-anchor',
-          insertIndex: state.insertIndex,
-          x: state.x,
-          y: state.y,
-        },
+        effect: state.moved
+          ? {
+              type: 'insert-anchor',
+              insertIndex: state.insertIndex,
+              x: state.x,
+              y: state.y,
+            }
+          : { type: 'none' },
       };
     case 'panning':
     case 'idle':

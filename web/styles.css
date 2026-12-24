@@ -2208,6 +2208,19 @@ gtb-routes-view {
   height: 92px;
 }
 
+.routes-profile-well.is-snapping svg {
+  opacity: 0.55;
+  transition: opacity var(--dur-fast) var(--ease-out);
+}
+
+.route-unsnapped-hint {
+  padding: 5px 2px 1px;
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  color: var(--amber-text);
+  line-height: 1.3;
+}
+
 /* Route surface breakdown under elevation profile */
 .route-surface-summary {
   display: grid;
@@ -2279,6 +2292,15 @@ gtb-routes-view {
 .map-anchor-pin {
   width: 24px;
   height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  user-select: none;
+}
+
+.map-anchor-pin-inner {
+  width: 100%;
+  height: 100%;
   border-radius: 50%;
   background: #161a21;
   border: 2px solid var(--sky);
@@ -2291,7 +2313,7 @@ gtb-routes-view {
   align-items: center;
   justify-content: center;
   box-shadow: 0 2px 7px rgba(0, 0, 0, 0.72);
-  user-select: none;
+  pointer-events: none;
   transition: transform var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
 }
 
@@ -2299,7 +2321,7 @@ gtb-routes-view {
   cursor: grab;
 }
 
-.map-anchor-pin.is-draggable:hover {
+.map-anchor-pin.is-draggable:hover .map-anchor-pin-inner {
   transform: scale(1.12);
   box-shadow: 0 0 0 3px rgba(248, 250, 252, 0.25), 0 3px 10px rgba(0, 0, 0, 0.78);
 }
@@ -2308,18 +2330,24 @@ gtb-routes-view {
   cursor: grabbing;
 }
 
-.map-anchor-pin.is-focused {
+.map-anchor-pin.is-focused .map-anchor-pin-inner {
   box-shadow: 0 0 0 3px rgba(248, 250, 252, 0.78), 0 3px 10px rgba(0, 0, 0, 0.8);
 }
 
 .map-anchor-pin.is-start {
-  border-color: var(--green);
   z-index: 4;
 }
 
+.map-anchor-pin.is-start .map-anchor-pin-inner {
+  border-color: var(--green);
+}
+
 .map-anchor-pin.is-end {
-  border-color: var(--amber);
   z-index: 4;
+}
+
+.map-anchor-pin.is-end .map-anchor-pin-inner {
+  border-color: var(--amber);
 }
 
 .map-line-hover-dot {
@@ -3814,7 +3842,8 @@ dialog h3 {
   .course-point-row,
   .course-pt-btn,
   .course-points-expand-btn,
-  .map-anchor-pin,
+  .map-anchor-pin-inner,
+  .routes-profile-well.is-snapping svg,
   .settings-advanced-disclosure summary::after,
   .settings-hotkeys-disclosure summary::after,
   input[type="range"]::-webkit-slider-thumb,

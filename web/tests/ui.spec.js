@@ -1255,8 +1255,8 @@ test('Routes drag anchor then click appends third point cleanly', async ({ page 
 
   await expect.poll(() => handle0.getAttribute('transform')).not.toBe(beforeTransform);
 
-  // Wait past the 80 ms just-committed cooldown, then click the map to append point 3.
-  await page.waitForTimeout(120);
+  // Wait past the 250 ms just-committed cooldown, then click the map to append point 3.
+  await page.waitForTimeout(300);
   await page.mouse.click(box.x + box.width * 0.66, box.y + box.height * 0.58);
   await expect(page.getByTestId('course-point-2')).toBeVisible();
   await expect(page.getByTestId('course-point-2')).toContainText('Finish');

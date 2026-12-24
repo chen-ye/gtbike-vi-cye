@@ -134,7 +134,11 @@ pub struct SnappedRouteResponse {
     pub surface: SurfaceBreakdown,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_spans: Vec<SurfaceSpan>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub leg_geom_offsets: Vec<usize>,
     pub snapped_to_graph: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsnapped_legs: Vec<usize>,
 }
 
 /// GPX recording file metadata returned by `GET /api/recordings`.
@@ -674,7 +678,9 @@ pub fn snap_route_with_graph(
             profile_samples: snapped.profile_samples,
             surface: snapped.surface,
             surface_spans: snapped.surface_spans,
-            snapped_to_graph: true,
+            leg_geom_offsets: snapped.leg_geom_offsets,
+            snapped_to_graph: snapped.snapped_to_graph,
+            unsnapped_legs: snapped.unsnapped_legs,
         });
     }
 
@@ -701,6 +707,16 @@ pub fn snap_route_with_graph(
         geometry.push(first);
     }
 
+    let leg_geom_offsets: Vec<usize> = (0..normalized_anchors.len()).collect();
+    let leg_count = if normalized_anchors.len() < 2 {
+        0
+    } else if loop_route {
+        normalized_anchors.len()
+    } else {
+        normalized_anchors.len() - 1
+    };
+    let unsnapped_legs: Vec<usize> = (0..leg_count).collect();
+
     let waypoints = decimate_to_waypoints(
         &geometry,
         DEFAULT_MIN_WP_SPACING_M,
@@ -719,7 +735,9 @@ pub fn snap_route_with_graph(
         profile_samples,
         surface: SurfaceBreakdown::default(),
         surface_spans: Vec::new(),
+        leg_geom_offsets,
         snapped_to_graph: false,
+        unsnapped_legs,
     })
 }
 

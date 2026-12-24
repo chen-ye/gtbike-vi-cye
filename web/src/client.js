@@ -175,6 +175,8 @@
  * @property {number[]} profile_samples
  * @property {RouteSurface | null} [surface]
  * @property {SurfaceSpan[]} [surface_spans]
+ * @property {number[]} [leg_geom_offsets]
+ * @property {number[]} [unsnapped_legs]
  * @property {boolean} [snapped_to_graph]
  */
 

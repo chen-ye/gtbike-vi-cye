@@ -28,7 +28,7 @@ GTBikeVI runs as two local processes:
 
 - GTA VI running under VODKA (if launching through AmericasLauncher, set `LARP_NO_MODS=0`)
 - [ViceHook](https://github.com/0x000NULL/vicehook/releases) installed in VODKA's `mods\` folder
-- [Rust toolchain](https://rustup.rs/) (`cargo`) and [Bun](https://bun.sh/) (or Node.js) for building from source, or download a prebuilt release zip from GitHub Releases
+- [Rust toolchain](https://rustup.rs/) (`cargo`) and [Bun](https://bun.sh/) (or Node.js) for building from source, or download a prebuilt zip from [GitHub Releases](https://github.com/chen-ye/gtbike-vi-cye/releases/latest)
 
 ### 1. Build and deploy
 
@@ -66,7 +66,7 @@ Browsers restrict Web Bluetooth to `localhost` or HTTPS origins. To pair sensors
 
 1. Open `http://127.0.0.1:47612` on your PC, or open your HTTPS URL on a phone or tablet.
 2. Launch GTA VI.
-3. Press `F11` in game (or open `Menu` -> `Respawn Bike` in `#ride`, including `At Last Ride Pos` when resuming a previous ride) to mount a bicycle, then pedal.
+3. Press `F11` in game (or open `Menu` -> `Respawn Bike` in `#ride`) to mount a bicycle, then pedal.
 
 ## Riding guide
 
@@ -127,9 +127,9 @@ Open `#routes` to plan rides across Leonida:
 
 #### Leonida road graph and surface data
 
-On first startup, `gtbikevi-bridge.exe` automatically downloads the Leonida road graph, curved shapes, region labels, and tile metadata (`road-graph.json`, `road-shapes.json`, `regions.json`, and `tile-versions.json`) from GTAVIMap into `~/.config/gtbikevi/leonida-map/` to power 59,186-node A\* road snapping. You can refresh these files manually at any time with `gtbikevi-bridge.exe map sync --force`.
+`gtbikevi-bridge.exe` stores Leonida road graph, curved shape, region, and tile metadata files in `~/.config/gtbikevi/leonida-map/` to power A\* road snapping. Refresh them manually at any time with `gtbikevi-bridge.exe map sync --force`.
 
-Only `road-meta.json` (which enables the `Roads` surface overlay and route surface mix) is an optional local build step using [`vicerpf`](https://github.com/0x000NULL/vicerpf/releases). Both `--game-dir` and `--vicerpf` auto-detect on Windows (pass `--game-dir` / `GTAVI_DIR` or `--vicerpf` / `VICERPF` if auto-detection misses):
+Only `road-meta.json` (for the `Roads` surface overlay and route surface mix) is an optional local build step using [`vicerpf`](https://github.com/0x000NULL/vicerpf/releases). Both `--game-dir` and `--vicerpf` auto-detect on Windows (pass `--game-dir` / `GTAVI_DIR` or `--vicerpf` / `VICERPF` if auto-detection misses):
 
 ```powershell
 uv run python scripts/build-road-meta.py --validate
@@ -138,17 +138,13 @@ uv run python scripts/build-road-meta.py --validate-only
 
 ## Configuration, persistence, and CLI reference
 
-`#settings` covers all riding, physics, steering, and autopilot controls, and includes a collapsed `Advanced` accordion for BLE name filters (`trainer_filter`, `hrm_filter`, `sterzo_filter`), recordings output folder, auto-save minimum distance, and web bind address.
-
 ### Persistence layout
 
-| Path | Purpose |
-|---|---|
-| `~/.config/gtbikevi/config.toml` | Persistent settings from `#settings` (weights, FTP, difficulty, slope scale, units, autopilot mode, Sterzo calibration, BLE name filters `trainer_filter` / `hrm_filter` / `sterzo_filter`, output folder, auto-save min distance, and web bind address). Precedence is `defaults < config.toml < explicit CLI flags`; mock toggles are never saved. |
-| `~/.config/gtbikevi/active-session.jsonl` | Append-only active ride journal so rides resume across crashes or restarts until `Reset Ride`. Skip once with `--no-resume`. |
-| `~/.config/gtbikevi/routes/` | Internal route storage in JSON (keeps editable control points, loop/reverse flags, surface breakdown, and pre-snapped world coordinates). Standard GPX 1.1 is used for import and export interchange. |
-| `~/.config/gtbikevi/leonida-map/` | Auto-synced Leonida road graph, curved shapes, region labels, and tile metadata cache, plus optional local `road-meta.json` and offline basemap files. |
-| `recordings/` | Exported GPX 1.1 rides (`GTBikeVI_YYYYMMDD_HHMMSS.gpx`). |
+- **`~/.config/gtbikevi/config.toml`.** Stores persistent settings edited in `#settings`. Precedence is `defaults < config.toml < explicit CLI flags`; mock toggles are never saved.
+- **`~/.config/gtbikevi/active-session.jsonl`.** Append-only active ride journal so rides resume across crashes or restarts until `Reset Ride`. Skip once with `--no-resume`.
+- **`~/.config/gtbikevi/routes/`.** Internal route storage in JSON (control points, loop/reverse flags, surface breakdown, and pre-snapped world coordinates). Standard GPX 1.1 is used for import and export interchange.
+- **`~/.config/gtbikevi/leonida-map/`.** Cached Leonida road graph, curved shapes, regions, and tile metadata, plus optional local `road-meta.json` and offline basemap files.
+- **`recordings/`.** Exported GPX 1.1 rides (`GTBikeVI_YYYYMMDD_HHMMSS.gpx`).
 
 Pass `--no-config` to run in memory without reading or writing `config.toml` or `active-session.jsonl`.
 

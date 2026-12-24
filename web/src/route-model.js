@@ -69,6 +69,18 @@
 
 /**
  * @typedef {{
+ *   point: DisplayControlPoint;
+ *   canonicalIndex: number;
+ *   displayIndex: number;
+ *   isStart: boolean;
+ *   isEnd: boolean;
+ *   legM: number;
+ *   elevM: number | null;
+ * }} EffectiveCoursePoint
+ */
+
+/**
+ * @typedef {{
  *   snapKey: string;
  *   displayPoints: DisplayControlPoint[];
  *   canonicalGeometry: RoutePoint[];
@@ -80,6 +92,9 @@
  *   elevGainM: number;
  *   waypointCount: number;
  *   isStale: boolean;
+ *   retainedPriorSnap: boolean;
+ *   anchorGeomOffsets: number[];
+ *   unsnappedLegs: number[];
  *   legMetrics: LegMetric[];
  * }} RouteView
  */
@@ -519,13 +534,17 @@ export function anchorGeomIndices(points, geom, loopRoute) {
   const indices = [0];
   let searchStart = 0;
   const maxEnd = geom.length - 1;
-  const limit = loopRoute ? geom.length - 2 : geom.length - 1;
+  const isDuplicateClosing =
+    loopRoute &&
+    m >= 2 &&
+    Math.hypot(points[m - 1].x - points[0].x, points[m - 1].y - points[0].y) <= 1;
   for (let k = 1; k < m; k += 1) {
     const a = points[k];
-    if (!loopRoute && k === m - 1) {
-      indices.push(geom.length - 1);
+    if (k === m - 1 && (!loopRoute || isDuplicateClosing)) {
+      indices.push(maxEnd);
       continue;
     }
+    const limit = loopRoute ? Math.max(searchStart, geom.length - 2) : maxEnd;
     let bestIdx = Math.min(searchStart, maxEnd);
     let bestD2 = Number.POSITIVE_INFINITY;
     for (let j = searchStart; j <= limit; j += 1) {
@@ -544,16 +563,63 @@ export function anchorGeomIndices(points, geom, loopRoute) {
 }
 
 /**
+ * Derive course points in effective ridden order (Start -> Finish), keeping canonical
+ * `controlPoints` indices attached for mutations and matching leg distances when reversed.
+ * @param {RouteView} view
+ * @param {boolean} reverse
+ * @returns {EffectiveCoursePoint[]}
+ */
+export function effectiveCoursePoints(view, reverse) {
+  const list = view.displayPoints;
+  const n = list.length;
+  if (n === 0) return [];
+  const rev = Boolean(reverse) && n > 1;
+  const metrics = view.legMetrics;
+  /** @type {EffectiveCoursePoint[]} */
+  const out = [];
+  for (let dispIdx = 0; dispIdx < n; dispIdx += 1) {
+    const canonicalIndex = rev ? n - 1 - dispIdx : dispIdx;
+    const point = list[canonicalIndex];
+    const legM =
+      dispIdx === 0
+        ? 0
+        : rev
+          ? (metrics[canonicalIndex + 1]?.legM ?? 0)
+          : (metrics[canonicalIndex]?.legM ?? 0);
+    const elevM = metrics[canonicalIndex]?.elevM ?? point.z ?? null;
+    out.push({
+      point,
+      canonicalIndex,
+      displayIndex: dispIdx,
+      isStart: dispIdx === 0,
+      isEnd: dispIdx === n - 1 && n > 1,
+      legM: Number.isFinite(legM) ? Math.max(0, legM) : 0,
+      elevM,
+    });
+  }
+  return out;
+}
+
+/**
  * Derive the full rendered route view purely from `draft` and the latest `DerivedSnap`.
  * Never mutates `draft` or `draft.controlPoints`.
  * @param {RouteDraft} draft
  * @param {DerivedSnap | null} snapped
+ * @param {{ snapping?: boolean }} [options]
  * @returns {RouteView}
  */
-export function deriveRouteView(draft, snapped) {
+export function deriveRouteView(draft, snapped, options = {}) {
   const snapKey = draftSnapKey(draft);
   const isMatching = snapped !== null && snapped.key === snapKey;
   const isStale = draft.controlPoints.length >= 1 && !isMatching;
+  const retainedPriorSnap =
+    !isMatching &&
+    Boolean(options?.snapping) &&
+    draft.controlPoints.length >= 2 &&
+    snapped !== null &&
+    Array.isArray(snapped.data.geometry) &&
+    snapped.data.geometry.length >= 2;
+  const useSnapVisuals = isMatching || retainedPriorSnap;
 
   const snapAnchors =
     isMatching &&
@@ -584,13 +650,24 @@ export function deriveRouteView(draft, snapped) {
   });
 
   /** @type {RoutePoint[]} */
-  let canonicalGeometry = [];
-  if (isMatching && Array.isArray(snapped.data.geometry) && snapped.data.geometry.length >= 2) {
-    canonicalGeometry = snapped.data.geometry;
-  } else if (draft.controlPoints.length >= 2) {
+  let chordGeometry = [];
+  if (draft.controlPoints.length >= 2) {
     const pts = draft.controlPoints.map((cp) => ({ x: cp.x, y: cp.y, z: 0 }));
     if (draft.loopRoute) pts.push(pts[0]);
-    canonicalGeometry = pts;
+    chordGeometry = pts;
+  }
+
+  /** @type {RoutePoint[]} */
+  let canonicalGeometry = [];
+  if (
+    useSnapVisuals &&
+    snapped &&
+    Array.isArray(snapped.data.geometry) &&
+    snapped.data.geometry.length >= 2
+  ) {
+    canonicalGeometry = snapped.data.geometry;
+  } else if (chordGeometry.length >= 2) {
+    canonicalGeometry = chordGeometry;
   }
 
   const geometry =
@@ -601,35 +678,50 @@ export function deriveRouteView(draft, snapped) {
         : canonicalGeometry;
 
   const profileSamples =
-    isMatching && Array.isArray(snapped.data.profile_samples)
+    useSnapVisuals && snapped && Array.isArray(snapped.data.profile_samples)
       ? draft.reverseRoute
         ? [...snapped.data.profile_samples].reverse()
         : [...snapped.data.profile_samples]
       : [];
 
   let chordDistM = 0;
-  for (let i = 1; i < canonicalGeometry.length; i += 1) {
-    const a = canonicalGeometry[i - 1];
-    const b = canonicalGeometry[i];
+  for (let i = 1; i < chordGeometry.length; i += 1) {
+    const a = chordGeometry[i - 1];
+    const b = chordGeometry[i];
     const step = Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
     if (Number.isFinite(step)) chordDistM += step;
   }
 
   const totalDistanceM =
-    isMatching && Number.isFinite(snapped.data.total_distance_m)
+    useSnapVisuals && snapped && Number.isFinite(snapped.data.total_distance_m)
       ? snapped.data.total_distance_m
       : chordDistM;
 
   const elevGainM =
-    isMatching && Number.isFinite(snapped.data.elev_gain_m) ? snapped.data.elev_gain_m : 0;
+    useSnapVisuals && snapped && Number.isFinite(snapped.data.elev_gain_m)
+      ? snapped.data.elev_gain_m
+      : 0;
 
   const waypointCount =
-    isMatching && Array.isArray(snapped.data.waypoints) ? snapped.data.waypoints.length : 0;
+    useSnapVisuals && snapped && Array.isArray(snapped.data.waypoints)
+      ? snapped.data.waypoints.length
+      : 0;
 
-  const surface = isMatching && snapped.data.surface ? snapped.data.surface : null;
-  const surfaceSpans = isMatching
-    ? orientSurfaceSpans(snapped.data.surface_spans, totalDistanceM, draft.reverseRoute)
-    : [];
+  const surface = useSnapVisuals && snapped?.data.surface ? snapped.data.surface : null;
+  const surfaceSpans =
+    useSnapVisuals && snapped
+      ? orientSurfaceSpans(snapped.data.surface_spans, totalDistanceM, draft.reverseRoute)
+      : [];
+
+  /** @type {number[]} */
+  let anchorGeomOffsets = [];
+  /** @type {number[]} */
+  const unsnappedLegs =
+    isMatching && Array.isArray(snapped.data.unsnapped_legs)
+      ? snapped.data.unsnapped_legs.filter(
+          (idx) => typeof idx === 'number' && Number.isInteger(idx) && idx >= 0,
+        )
+      : [];
 
   /** @type {LegMetric[]} */
   let legMetrics = [];
@@ -639,6 +731,19 @@ export function deriveRouteView(draft, snapped) {
       legM: 0,
       elevM: p.z,
     }));
+  } else if (retainedPriorSnap) {
+    // Prior geometry belongs to an earlier draft; compute per-leg chord estimates for current points.
+    let cumM = 0;
+    legMetrics = displayPoints.map((p, k) => {
+      if (k === 0) {
+        return { cumM: 0, legM: 0, elevM: p.z };
+      }
+      const prev = displayPoints[k - 1];
+      const step = Math.hypot(p.x - prev.x, p.y - prev.y);
+      const legM = Number.isFinite(step) ? step : 0;
+      cumM += legM;
+      return { cumM, legM, elevM: p.z };
+    });
   } else if (displayPoints.length >= 2) {
     /** @type {number[]} */
     const cumAtGeom = [0];
@@ -648,11 +753,21 @@ export function deriveRouteView(draft, snapped) {
       const step = Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
       cumAtGeom.push(cumAtGeom[i - 1] + (Number.isFinite(step) ? step : 0));
     }
-    const anchorIdx = anchorGeomIndices(displayPoints, canonicalGeometry, draft.loopRoute);
+    const maxGeomIdx = canonicalGeometry.length - 1;
+    const rawOffsets = isMatching ? snapped.data.leg_geom_offsets : undefined;
+    if (
+      Array.isArray(rawOffsets) &&
+      rawOffsets.length === displayPoints.length &&
+      rawOffsets.every((idx) => typeof idx === 'number' && Number.isInteger(idx) && idx >= 0)
+    ) {
+      anchorGeomOffsets = rawOffsets.map((idx) => Math.min(maxGeomIdx, idx));
+    } else {
+      anchorGeomOffsets = anchorGeomIndices(displayPoints, canonicalGeometry, draft.loopRoute);
+    }
     legMetrics = displayPoints.map((p, k) => {
-      const gIdx = anchorIdx[k] ?? 0;
+      const gIdx = anchorGeomOffsets[k] ?? 0;
       const cumM = cumAtGeom[gIdx] ?? 0;
-      const prevCum = k > 0 ? (cumAtGeom[anchorIdx[k - 1] ?? 0] ?? 0) : 0;
+      const prevCum = k > 0 ? (cumAtGeom[anchorGeomOffsets[k - 1] ?? 0] ?? 0) : 0;
       const geomZ = isMatching ? canonicalGeometry[gIdx]?.z : undefined;
       const elevM =
         p.z !== null ? p.z : typeof geomZ === 'number' && Number.isFinite(geomZ) ? geomZ : null;
@@ -672,6 +787,9 @@ export function deriveRouteView(draft, snapped) {
     elevGainM,
     waypointCount,
     isStale,
+    retainedPriorSnap,
+    anchorGeomOffsets,
+    unsnappedLegs,
     legMetrics,
   };
 }
