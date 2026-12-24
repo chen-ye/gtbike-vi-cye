@@ -164,4 +164,6 @@ npm run test:e2e
 
 ## Documentation
 
-- [docs/RESEARCH.md](docs/RESEARCH.md) — GTA VI (`1.0.2.1` + ViceHook `0.29.2`) and GTBikeV (`0.8.0.4`) technical research, verified model keys, native/export mappings, driving-style flags, BLE protocols, and live-verified findings.
+- [AGENTS.md](AGENTS.md) — Repository index, key invariants, and build/test workflows for contributors and agents.
+- [docs/STATUS.md](docs/STATUS.md) — Verification matrix (live-verified vs. tested vs. untested vs. backlog) and known `1.0.2.1` limitations.
+- [docs/RESEARCH.md](docs/RESEARCH.md) — GTA VI (`1.0.2.1` + ViceHook `0.29.2`) and GTBikeV (`0.8.0.4`) technical research, verified model keys, native/export mappings, driving-style flags, UDP v2 wire protocol, BLE protocols, and live-verified findings.

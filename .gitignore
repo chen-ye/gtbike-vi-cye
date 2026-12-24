@@ -11,3 +11,6 @@ test-results/
 playwright-report/
 blob-report/
 playwright/.cache/
+
+# Local machine references
+docs/LOCAL_REFERENCES.md

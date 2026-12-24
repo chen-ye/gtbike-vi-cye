@@ -123,6 +123,11 @@ From `0x000NULL/vicehook` (`sdk/inc/types.h`, `docs/SPAWNING.md`, `docs/DRIVING.
 | Prevent knock-off | `KnockOffVehicleType` | `PED::SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE(ped, 1)` (`0xE4B883B7859ACA96`) | Verified |
 | Invincible / wanted | `IsInvincible`, `WantedLevel` | `ENTITY::SET_ENTITY_INVINCIBLE`, `PLAYER::CLEAR_PLAYER_WANTED_LEVEL` | Verified |
 | Wind speed | `GET_WIND_SPEED` | `MISC::GET_WIND_SPEED()` (`0xFBEEAF5B004818B1`) | Verified (`GET_WIND_DIRECTION` missing) |
+| Ground Z & material | `World.GetGroundHeight` | `PATHFIND::_GET_GROUND_Z_AND_MATERIAL_FOR_3D_COORD` (`0x004F7197441A49C1`) | Deferred (for surface $C_{rr}$) |
+| Bicycle model check | `Model.IsBicycle` | `IS_THIS_MODEL_A_BICYCLE` | Missing in `1.0.2.1` (use `IS_PED_ON_ANY_BIKE` / `kM1` keys) |
+| Wind direction | `GET_WIND_DIRECTION` | — | Missing in `1.0.2.1` |
+| Pedaling anim speed | `SET_ENTITY_ANIM_SPEED` | — | Missing in `1.0.2.1` |
+| Disabled control read | `GET_DISABLED_CONTROL_NORMAL` | — | Missing in `1.0.2.1` |
 | 2D HUD overlay | `LemonUI` / sprites | `drawRect`, `drawTextFont`, `showNotification` | Built into ViceHook |
 
 ### 3.4 Driving Style Flags (`docs/DRIVING.md`, GTA VI `1.0.2.1`)
@@ -155,10 +160,66 @@ Verified by ViceHook's `drive` tests (on a `banshee`) and script analysis (1,796
 4. **Why not pure `vehiclePedal(VH_PEDAL_GAS)` in `native_ai`:** ViceHook's `vehiclePedal` **replaces** the driver's pedal input for `ms`, so injecting gas fights the AI's own corner/obstacle braking. Meanwhile, GTA's bicycle drivetrain caps out low on steep climbs and high-watt efforts. Hence the 4-layer hybrid (`VH_HANDLING_SPEED_CAP` + synced `SET_DRIVE_TASK_CRUISE_SPEED` + yaw/brake-gated gentle CoM assist + `AI_SLOWING` / `sync_external_decel`).
 5. **ViceHook overlay/input notes:** Avoid `F1`–`F3` and `F5`–`F10` (used by VODKA/larp) and `F4` (ViceMenu). `F11`, `F12`, `[`, `]`, `\` are conflict-free and non-numpad friendly.
 6. **In-process UDP:** Localhost UDP (`127.0.0.1:47610` ↔ `47611`) works inside the VODKA runner process with zero stalls. On hot-reload, if `47610` is still briefly held, `GTBikeVI.asi` falls back to an ephemeral port and the bridge replies to the active telemetry source address.
+7. **End-to-end `native_ai` (`0x023C`) + 4-layer controller proof:** Confirmed live in `ViceHook.log` on a ~9.5 km waypoint ride to `(-2982.9, 8101.0)`: AI braked on arrival (`dv=-8.39`, `assist=+0.00`, `slow=true`, virtual speed bled `10.8 → 7.1 m/s`), automatically transitioned to `wander (style=0x23c)`, and smoothly accelerated back up (`7.0/7.1 → 9.1/9.1`, then `assist=+1.12..+1.30` at higher target speed).
 
 ---
 
-## 4. Upstream References
+## 4. UDP v2 Wire Protocol (`crates/protocol`)
+
+Fixed little-endian binary packets exchanged over localhost UDP:
+
+- `MAGIC = 0x4754_4236` (`"GTB6"`), `PROTOCOL_VERSION = 2`
+- Default ports: Bridge → Plugin `127.0.0.1:47610`, Plugin → Bridge `127.0.0.1:47611`
+- **Stale-link fail-safes:**
+  - If `GTBikeVI.asi` receives no `CommandPacket` for `> 1000 ms`, it releases speed/steering override and displays offline status on the HUD.
+  - If `gtbikevi-bridge` receives no `TelemetryPacket` for `> 1000 ms`, it sends `0%` grade to any connected FTMS smart trainer (and forces `0%` whenever FTMS is mocked).
+
+### 4.1 `CommandPacket` (Bridge → Plugin, 56 bytes, ~30 Hz)
+
+| Offset | Type | Field | Notes |
+|---|---|---|---|
+| `0..4` | `u32` | `magic` | `0x4754_4236` |
+| `4..6` | `u16` | `version` | `2` |
+| `6..8` | `u16` | `flags` | `cmd_flags` bitmask (below) |
+| `8..12` | `u32` | `seq` | Monotonic sequence number |
+| `12..16` | `f32` | `target_speed_mps` | `VirtualTrainer` solved speed |
+| `16..20` | `f32` | `power_w` | Instantaneous watts |
+| `20..24` | `f32` | `cadence_rpm` | Cadence RPM |
+| `24..28` | `f32` | `heart_rate_bpm` | Heart rate BPM (`0` if unavailable) |
+| `28..32` | `f32` | `steer_norm` | Normalized steering (`-1.0..1.0`) |
+| `32..36` | `f32` | `steer_angle_deg` | Raw/calibrated Sterzo angle (deg) |
+| `36..40` | `f32` | `brake` | Brake (`0.0..1.0`) |
+| `40..44` | `f32` | `distance_m` | Recorded ride distance (m) |
+| `44..48` | `u32` | `elapsed_s` | Moving time (s) |
+| `48..52` | `u32` | `action_seq` | Incremented on each Web UI action |
+| `52` | `u8` | `action_code` | `plugin_action` code (below) |
+| `53` | `u8` | `action_arg` | Optional arg (e.g., bike index) |
+| `54..56` | `[u8; 2]` | *(reserved)* | Zero padding |
+
+- **`cmd_flags`:** `ACTIVE (1<<0)`, `AUTOPILOT (1<<1)`, `TRAINER_OK (1<<2)`, `STERZO_OK (1<<3)`, `RECORDING (1<<4)`, `MOCK_MODE (1<<5)`, `NATIVE_STEER (1<<6)`, `AUTO_NATIVE_AI (1<<7)`, `IMPERIAL_UNITS (1<<8)`.
+- **`plugin_action`:** `NONE (0)`, `SPAWN_BIKE (1)`, `CYCLE_BIKE (2)`, `TOGGLE_OVERRIDE (3)`, `TOGGLE_AUTOPILOT (4)`, `TOGGLE_HUD (5)`, `SELECT_BIKE (6)`.
+
+### 4.2 `TelemetryPacket` (Plugin → Bridge, 40 bytes, ~20 Hz)
+
+| Offset | Type | Field | Notes |
+|---|---|---|---|
+| `0..4` | `u32` | `magic` | `0x4754_4236` |
+| `4..6` | `u16` | `version` | `2` |
+| `6..8` | `u16` | `flags` | `tel_flags` bitmask (below) |
+| `8..12` | `u32` | `seq` | Monotonic sequence number |
+| `12..16` | `f32` | `grade_pct` | Smoothed road grade (`%`) |
+| `16..20` | `f32` | `actual_speed_mps` | `GET_ENTITY_SPEED(veh)` |
+| `20..24` | `f32` | `wind_speed_mps` | `GET_WIND_SPEED()` |
+| `24..28` | `f32` | `pos_x` | World X |
+| `28..32` | `f32` | `pos_y` | World Y |
+| `32..36` | `f32` | `pos_z` | World Z |
+| `36..40` | `f32` | `heading_rad` | Heading in radians |
+
+- **`tel_flags`:** `ON_BIKE (1<<0)`, `IN_AIR (1<<1)`, `IN_WATER (1<<2)`, `OVERRIDE_ON (1<<3)`, `AUTOPILOT_ON (1<<4)`, `HUD_ON (1<<5)`, `AI_SLOWING (1<<6)`, `BIKE_IDX_MASK (0x0F00, shift 8)`.
+
+---
+
+## 5. Upstream References
 
 - **ViceHook:** https://github.com/0x000NULL/vicehook (`docs/DRIVING.md`, `docs/SPAWNING.md`, `sdk/inc/main.h`, `menu/spawnlist.h`, `menu/menu.cpp`)
 - **GTBikeV:** Decompiled reference `GTBikeV.dll` (`0.8.0.4`) and `BLE_Receiver.dll` (`1.3.0.7`) (`VirtualTrainer.cs`, `GTBikeVScript.cs`, `Utils.cs`, `Config.cs`, `FTMService.cs`)
