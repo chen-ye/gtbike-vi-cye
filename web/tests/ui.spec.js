@@ -225,11 +225,11 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await expect(page.getByTestId('val-hr')).toContainText('--');
   await expect(page.locator('body')).not.toContainText('Searching for HRM');
   await expect(page.getByTestId('val-steer')).toContainText('+0.0');
-  await expect(page.getByTestId('hud-sensor-ftms')).toHaveText('SCAN');
-  await expect(page.getByTestId('hud-sensor-ftms')).toHaveClass(/is-warn/);
-  await expect(page.getByTestId('hud-sensor-hrm')).toHaveText('SCAN');
-  await expect(page.getByTestId('hud-sensor-hrm')).toHaveClass(/is-warn/);
-  await expect(page.getByTestId('hud-sensor-sterzo')).toHaveText('SCAN');
+  await expect(page.getByTestId('ble-scan-status')).toHaveText('BLE SCAN');
+  await expect(page.getByTestId('ble-scan-status')).toHaveClass(/is-warn/);
+  await expect(page.getByTestId('hud-sensor-ftms')).toBeHidden();
+  await expect(page.getByTestId('hud-sensor-hrm')).toBeHidden();
+  await expect(page.getByTestId('hud-sensor-sterzo')).toBeHidden();
 
   // Restore Mock All & verify two-step Respawn Bike popover + 0-CLS Reset Ride on #ride.
   await page.getByTestId('nav-settings').click();
@@ -364,7 +364,7 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
     'true',
   );
   await expect(page.locator('label[for="rider-weight"]')).toHaveText('Rider (lb)');
-  await expect(page.locator('label[for="bike-weight"]')).toHaveText('Bike (lb)');
+  await expect(page.getByTestId('active-bike-weight')).toContainText('lb');
   await page.getByTestId('nav-ride').click();
   await expect(page.getByTestId('val-speed')).toContainText('mph');
   await expect(page.getByTestId('val-distance')).toContainText('mi');
@@ -376,7 +376,7 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
     'true',
   );
   await expect(page.locator('label[for="rider-weight"]')).toHaveText('Rider (kg)');
-  await expect(page.locator('label[for="bike-weight"]')).toHaveText('Bike (kg)');
+  await expect(page.getByTestId('active-bike-weight')).toContainText('kg');
 
   // Segmented Autosteer Mode switches cleanly.
   const segAutosteerMode = page.getByTestId('seg-autosteer-mode');
@@ -1552,6 +1552,9 @@ test('Advanced settings accordion patches fields over WS and At Last Ride Pos re
   await expect(advanced).toHaveAttribute('open', '');
   const trainerInput = page.getByTestId('input-trainer-filter');
   const minDistInput = page.getByTestId('input-min-distance');
+  const bikeOverrideInput = page.getByTestId('input-bike-weight-override');
+  await expect(bikeOverrideInput).toBeVisible();
+  await expect(bikeOverrideInput).toHaveAttribute('placeholder', 'Auto by bike');
   await expect(trainerInput).toBeVisible();
   await expect(page.getByTestId('input-hrm-filter')).toBeVisible();
   await expect(page.getByTestId('input-sterzo-filter')).toBeVisible();
@@ -1560,6 +1563,22 @@ test('Advanced settings accordion patches fields over WS and At Last Ride Pos re
   await expect(page.getByTestId('input-web-addr')).toBeVisible();
   await expect(advanced).toContainText('Optional substring match');
   await expect(advanced).toContainText('Takes effect after restarting the bridge.');
+
+  // Setting bike weight override sends numeric patch; clearing sends null.
+  await bikeOverrideInput.focus();
+  await bikeOverrideInput.fill('9.5');
+  await bikeOverrideInput.dispatchEvent('change');
+  await bikeOverrideInput.blur();
+  await expect
+    .poll(() => sentPatches.some((p) => p.patch?.bike_weight_override_kg === 9.5))
+    .toBe(true);
+  await bikeOverrideInput.focus();
+  await bikeOverrideInput.fill('');
+  await bikeOverrideInput.dispatchEvent('change');
+  await bikeOverrideInput.blur();
+  await expect
+    .poll(() => sentPatches.some((p) => p.patch?.bike_weight_override_kg === null))
+    .toBe(true);
 
   // Editing BLE filter sends patch over WS; clearing sends empty string.
   await trainerInput.focus();
@@ -1690,4 +1709,273 @@ test('Upcoming 2 km terrain profile renders in #ride Band 3 when active route in
   await expect(page.getByTestId('elev-chart-upcoming')).toContainText('Δ 50 m');
 
   expect(errors).toEqual([]);
+});
+
+test('desktop mode (?desktop=1) hides Web Bluetooth controls, ownership tags, and insecure notice', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(window, 'isSecureContext', {
+      configurable: true,
+      value: false,
+    });
+  });
+
+  await page.routeWebSocket('**/ws', (ws) => {
+    const server = ws.connectToServer();
+    ws.onMessage((msg) => server.send(msg));
+    server.onMessage((msg) => {
+      if (typeof msg === 'string') {
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed?.type !== 'welcome' && parsed?.type !== 'sensor_released') {
+            parsed.ftms_status = {
+              source: 'webbt',
+              connected: true,
+              device_name: 'Phone Trainer',
+              native_scanning: false,
+              owner_client_id: 99,
+              native_target: 'auto',
+              pinned_device_name: null,
+            };
+            ws.send(JSON.stringify(parsed));
+            return;
+          }
+        } catch {
+          // Pass through unmodified.
+        }
+      }
+      ws.send(msg);
+    });
+  });
+
+  await page.goto('/?desktop=1#settings');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await page.getByTestId('btn-live-all').click();
+
+  await expect(page.getByTestId('webbt-notice')).toHaveCount(0);
+  await expect(page.getByTestId('btn-pair-ftms')).toHaveCount(0);
+  await expect(page.getByTestId('btn-pair-hrm')).toHaveCount(0);
+  await expect(page.getByTestId('btn-pair-sterzo')).toHaveCount(0);
+  await expect(page.getByTestId('btn-release-webbt-ftms')).toHaveCount(0);
+  await expect(page.getByTestId('meta-ftms')).not.toContainText('another tab');
+  await expect(page.getByTestId('meta-ftms')).not.toContainText('this tab');
+  await expect(page.getByTestId('btn-scan-ble')).toBeVisible();
+  await expect(page.getByTestId('btn-scan-sterzo')).toBeVisible();
+});
+
+test('first-run Rider Setup screen shows when config_exists is false and confirms profile', async ({
+  page,
+}) => {
+  /** @type {Array<{ type?: string; action?: string; patch?: Record<string, unknown> }>} */
+  const sent = [];
+
+  await page.routeWebSocket('**/ws', (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((msg) => {
+      if (typeof msg === 'string') {
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed?.type !== 'welcome' && parsed?.type !== 'sensor_released') {
+            parsed.config_exists = false;
+            ws.send(JSON.stringify(parsed));
+            return;
+          }
+        } catch {
+          // Pass through unmodified.
+        }
+      }
+      ws.send(msg);
+    });
+    ws.onMessage((msg) => {
+      if (typeof msg === 'string') {
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed?.type === 'patch' || parsed?.type === 'action') {
+            sent.push(parsed);
+          }
+        } catch {
+          // Ignore non-JSON frames.
+        }
+      }
+      server.send(msg);
+    });
+  });
+
+  await page.goto('/');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  const setupCard = page.getByTestId('rider-setup-screen');
+  await expect(setupCard).toBeVisible();
+  await expect(setupCard.getByRole('heading', { name: 'Rider Setup' })).toBeVisible();
+
+  await page.getByTestId('input-setup-rider-weight').fill('80');
+  await page.getByTestId('input-setup-ftp-w').fill('320');
+  await expect(page.getByTestId('setup-ftp-wkg')).toHaveText('4.00 W/kg');
+
+  await page.getByTestId('setup-seg-units').getByRole('button', { name: 'Imperial' }).click();
+  await page.getByTestId('btn-save-rider-setup').click();
+
+  await expect(page.getByTestId('rider-setup-screen')).toBeHidden();
+  await expect(page.getByTestId('val-power')).toBeVisible();
+  await expect
+    .poll(() =>
+      sent.some(
+        (m) =>
+          m.type === 'patch' &&
+          m.patch?.units === 'imperial' &&
+          m.patch?.rider_weight_kg === 80 &&
+          m.patch?.ftp_w === 320,
+      ),
+    )
+    .toBe(true);
+  await expect
+    .poll(() => sent.some((m) => m.type === 'action' && m.action === 'confirm_profile'))
+    .toBe(true);
+});
+
+test('routes shows inline download banner when road graph is missing and road-meta note when absent', async ({
+  page,
+}) => {
+  let synced = false;
+  let syncPosts = 0;
+
+  await page.addInitScript(() => {
+    // @ts-ignore
+    window.__forceSvgMap = true;
+  });
+
+  await page.route('**/api/map/config', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        graph_loaded: synced,
+        graph_loading: false,
+        graph_nodes: synced ? 59186 : 0,
+        has_basemap: false,
+        has_road_meta: false,
+        map_sync_status: 'idle',
+        map_sync_error: null,
+      }),
+    });
+  });
+
+  await page.route('**/api/map/sync', async (route) => {
+    syncPosts += 1;
+    synced = true;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ ok: true, map_sync_status: 'syncing' }),
+    });
+  });
+
+  await page.route('**/api/map/roads', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        has_meta: false,
+        classes: ['paved', 'highway', 'dirt', 'tunnel', 'rail'],
+        lines: { paved: [[0, 0, 1000, 1000]] },
+      }),
+    });
+  });
+
+  await page.goto('/#routes');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('routes-map-download-banner')).toBeVisible();
+  await expect(page.getByTestId('btn-download-road-graph')).toContainText('Download (~8 MB)');
+
+  await page.getByTestId('toggle-roads-layer').click();
+  await expect(page.getByTestId('roads-meta-note')).toContainText(
+    'Download road graph to view roads',
+  );
+
+  await page.getByTestId('btn-download-road-graph').click();
+  await expect.poll(() => syncPosts).toBe(1);
+  await expect(page.getByTestId('routes-map-download-banner')).toBeHidden();
+  await expect(page.getByTestId('roads-meta-note')).toContainText(
+    'Surface types unavailable (showing all as paved).',
+  );
+});
+
+test('settings Remote Phone Access toggles quick tunnel and renders QR code and error state', async ({
+  page,
+}) => {
+  /** @type {{ state: string; public_url?: string | null; connect_url?: string | null; error?: string | null }} */
+  let tunnelState = { state: 'off', public_url: null, connect_url: null, error: null };
+  let startCalls = 0;
+  let stopCalls = 0;
+
+  await page.route('**/api/tunnel/start', async (route) => {
+    startCalls += 1;
+    tunnelState = {
+      state: 'running',
+      public_url: 'https://demo-ride.trycloudflare.com',
+      connect_url: 'https://demo-ride.trycloudflare.com/?token=0123456789abcdef0123456789abcdef',
+      error: null,
+    };
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(tunnelState),
+    });
+  });
+
+  await page.route('**/api/tunnel/stop', async (route) => {
+    stopCalls += 1;
+    tunnelState = { state: 'off', public_url: null, connect_url: null, error: null };
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(tunnelState),
+    });
+  });
+
+  await page.routeWebSocket('**/ws', (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((msg) => {
+      if (typeof msg === 'string') {
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed?.type !== 'welcome' && parsed?.type !== 'sensor_released') {
+            parsed.remote_tunnel = tunnelState;
+            ws.send(JSON.stringify(parsed));
+            return;
+          }
+        } catch {
+          // Pass through unmodified.
+        }
+      }
+      ws.send(msg);
+    });
+  });
+
+  await page.goto('/#settings');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  const card = page.getByTestId('settings-remote-access');
+  await expect(card).toBeVisible();
+  await expect(page.getByTestId('btn-tunnel-toggle')).toHaveText('Start Quick Tunnel');
+
+  await page.getByTestId('btn-tunnel-toggle').click();
+  await expect.poll(() => startCalls).toBe(1);
+  await expect(page.getByTestId('remote-tunnel-live')).toHaveText('LIVE');
+  await expect(page.getByTestId('remote-tunnel-url')).toContainText(
+    'https://demo-ride.trycloudflare.com',
+  );
+  await expect(page.getByTestId('btn-tunnel-toggle')).toHaveText('Stop Tunnel');
+  await expect(page.getByTestId('remote-tunnel-qr')).toBeVisible();
+  await expect(page.getByTestId('btn-copy-tunnel-url')).toBeVisible();
+  await expect(card).toContainText('per-session token');
+  const firstActionTestId = await card
+    .locator('.remote-access-actions button')
+    .first()
+    .getAttribute('data-testid');
+  expect(firstActionTestId).toBe('btn-copy-tunnel-url');
+
+  await page.getByTestId('btn-tunnel-toggle').click();
+  await expect.poll(() => stopCalls).toBe(1);
+  await expect(page.getByTestId('remote-tunnel-qr')).toBeHidden();
+  await expect(page.getByTestId('btn-tunnel-toggle')).toHaveText('Start Quick Tunnel');
 });

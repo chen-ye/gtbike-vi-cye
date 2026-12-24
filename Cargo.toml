@@ -5,6 +5,7 @@ members = [
     "crates/physics",
     "crates/bridge",
     "crates/plugin",
+    "crates/desktop",
 ]
 
 [profile.release]

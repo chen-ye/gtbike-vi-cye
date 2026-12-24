@@ -1,0 +1,19 @@
+[package]
+name = "gtbikevi-desktop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[[bin]]
+name = "GTBikeVI"
+path = "src/main.rs"
+
+[dependencies]
+gtbikevi-bridge = { path = "../bridge" }
+anyhow = "1"
+tauri = { version = "2", features = ["tray-icon", "image-png"] }
+tauri-plugin-single-instance = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }

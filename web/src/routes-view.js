@@ -614,6 +614,8 @@ export class GtbRoutesView extends LitElement {
     roadsLoading: { state: true },
     roadsData: { state: true },
     roadsError: { state: true },
+    mapSyncing: { state: true },
+    mapSyncError: { state: true },
   };
 
   /** @type {import('maplibre-gl').Map | null} */
@@ -651,6 +653,7 @@ export class GtbRoutesView extends LitElement {
   #onMapLineTouchCancel = null;
   #mapStyleReady = false;
   #mapTileLoaded = false;
+  #hasAutoFramed = false;
   #prevConnected = false;
   #snapSeq = 0;
   #loadSeq = 0;
@@ -668,6 +671,8 @@ export class GtbRoutesView extends LitElement {
   #lastElapsedS = null;
   /** @type {number | null} */
   #deleteTimer = null;
+  /** @type {number | null} */
+  #mapSyncPollTimer = null;
   /** @type {(ev: KeyboardEvent) => void} */
   #onKeyDown;
   /** @type {() => void} */
@@ -731,6 +736,9 @@ export class GtbRoutesView extends LitElement {
     this.roadsData = null;
     /** @type {string | null} */
     this.roadsError = null;
+    this.mapSyncing = false;
+    /** @type {string | null} */
+    this.mapSyncError = null;
     this.svgView = {
       x: SVG_WORLD_DEFAULT.minX,
       y: -SVG_WORLD_DEFAULT.maxY,
@@ -770,6 +778,7 @@ export class GtbRoutesView extends LitElement {
     window.removeEventListener('blur', this.#onWindowBlur);
     this.#cancelInteraction();
     this.#disarmDelete();
+    this.#stopMapSyncPoll();
     this.#destroyMap();
     super.disconnectedCallback();
   }
@@ -902,13 +911,17 @@ export class GtbRoutesView extends LitElement {
       }
       if (changed.has('activeRouteDef')) {
         this.#syncActiveRouteOverlay();
+        this.#maybeAutoFrame();
       }
       if (changed.has('trail')) {
         this.#syncTrailOverlay();
+        this.#maybeAutoFrame();
       }
       if (changed.has('showRoads') || changed.has('roadsData') || changed.has('mapTheme')) {
         this.#syncRoadsOverlay();
       }
+    } else if (changed.has('activeRouteDef') || changed.has('trail')) {
+      this.#maybeAutoFrame();
     }
   }
 
@@ -921,6 +934,17 @@ export class GtbRoutesView extends LitElement {
     ]);
     if (cfgRes.status === 'fulfilled') {
       this.mapConfig = cfgRes.value;
+      if (cfgRes.value.map_sync_status === 'syncing') {
+        this.mapSyncing = true;
+        this.#startMapSyncPoll();
+      } else if (cfgRes.value.map_sync_status === 'error') {
+        this.mapSyncing = false;
+        this.mapSyncError = cfgRes.value.map_sync_error ?? 'Road graph download failed.';
+      } else if (cfgRes.value.graph_loaded) {
+        this.mapSyncing = false;
+        this.mapSyncError = null;
+        this.#stopMapSyncPoll();
+      }
     }
     if (listRes.status === 'fulfilled') {
       this.savedRoutes = listRes.value.routes ?? [];
@@ -933,6 +957,7 @@ export class GtbRoutesView extends LitElement {
     if (this.mapMode === 'svg' && this.mapConfig?.has_basemap) {
       void this.#loadBasemap();
     }
+    this.#maybeAutoFrame();
   }
 
   async #loadBasemap() {
@@ -945,6 +970,110 @@ export class GtbRoutesView extends LitElement {
     } catch {
       // Grid-only fallback remains fully functional if basemap JSON isn't installed.
     }
+  }
+
+  #stopMapSyncPoll() {
+    if (this.#mapSyncPollTimer !== null) {
+      window.clearInterval(this.#mapSyncPollTimer);
+      this.#mapSyncPollTimer = null;
+    }
+  }
+
+  #startMapSyncPoll() {
+    if (this.#mapSyncPollTimer !== null) return;
+    this.#mapSyncPollTimer = window.setInterval(() => {
+      void this.#pollMapConfigOnce();
+    }, 1000);
+  }
+
+  async #pollMapConfigOnce() {
+    if (!this.client) {
+      this.#stopMapSyncPoll();
+      return;
+    }
+    try {
+      const cfg = await this.client.getMapConfig();
+      const prevLoaded = Boolean(this.mapConfig?.graph_loaded);
+      this.mapConfig = cfg;
+      if (cfg.graph_loaded) {
+        this.mapSyncing = false;
+        this.mapSyncError = null;
+        this.#stopMapSyncPoll();
+        if (!prevLoaded && this.showRoads) {
+          this.roadsData = null;
+          void this.#loadRoads();
+        }
+        return;
+      }
+      if (cfg.map_sync_status === 'syncing' || cfg.graph_loading) {
+        this.mapSyncing = true;
+        return;
+      }
+      if (cfg.map_sync_status === 'error') {
+        this.mapSyncing = false;
+        this.mapSyncError = cfg.map_sync_error ?? 'Road graph download failed.';
+        this.#stopMapSyncPoll();
+        return;
+      }
+      this.mapSyncing = false;
+      this.#stopMapSyncPoll();
+    } catch {
+      // Keep polling on transient network blip while user waits.
+    }
+  }
+
+  async #triggerMapSync() {
+    if (!this.client || this.mapSyncing) return;
+    this.mapSyncing = true;
+    this.mapSyncError = null;
+    try {
+      const res = await this.client.syncMapData(false);
+      if (res?.map_sync_status === 'error') {
+        this.mapSyncing = false;
+        this.mapSyncError = res.error ?? 'Road graph download failed.';
+        return;
+      }
+      this.#startMapSyncPoll();
+      void this.#pollMapConfigOnce();
+    } catch (err) {
+      this.mapSyncing = false;
+      this.mapSyncError = err instanceof Error ? err.message : 'Road graph download failed.';
+    }
+  }
+
+  /** @param {boolean} floating */
+  #renderMapDownloadBanner(floating) {
+    if (!this.mapConfig || this.mapConfig.graph_loaded || this.mapConfig.graph_loading) {
+      return null;
+    }
+    const busy = this.mapSyncing || this.mapConfig.map_sync_status === 'syncing';
+    const errText =
+      this.mapSyncError ??
+      (this.mapConfig.map_sync_status === 'error'
+        ? (this.mapConfig.map_sync_error ?? 'Road graph download failed.')
+        : null);
+    return html`
+      <div
+        class="routes-map-download ${floating ? 'routes-card is-floating' : ''}"
+        data-testid="routes-map-download-banner"
+      >
+        <div class="routes-map-download-row">
+          <span class="routes-map-download-text">
+            Road graph not downloaded (straight-line routing).
+          </span>
+          <button
+            type="button"
+            class="keycap compact"
+            data-testid="btn-download-road-graph"
+            ?disabled=${busy}
+            @click=${() => this.#triggerMapSync()}
+          >
+            ${busy ? 'Downloading…' : 'Download (~8 MB)'}
+          </button>
+        </div>
+        ${errText ? html`<p class="routes-map-download-err" role="alert">${errText}</p>` : null}
+      </div>
+    `;
   }
 
   async #refreshRoutes() {
@@ -1048,6 +1177,17 @@ export class GtbRoutesView extends LitElement {
         }
         this.#syncHoveredAnchorDot();
         this.#syncRiderMarker();
+        this.#maybeAutoFrame();
+      });
+
+      map.on('dragstart', () => {
+        this.#hasAutoFramed = true;
+      });
+
+      map.on('zoomstart', (ev) => {
+        if (ev?.originalEvent) {
+          this.#hasAutoFramed = true;
+        }
       });
 
       map.on('load', () => {
@@ -1467,6 +1607,21 @@ export class GtbRoutesView extends LitElement {
     const prev = pts[legIdx];
     const next = insertIndex < m ? pts[insertIndex] : this.draft.loopRoute ? pts[0] : null;
     return { insertIndex, prev, next, closestX, closestY, distSq: bestD2 };
+  }
+
+  #maybeAutoFrame() {
+    if (this.#hasAutoFramed || this.viewMode !== 'view') return;
+    if (this.#map && !this.#mapStyleReady) return;
+    const activeGeom = this.#activeOverlayGeometry();
+    if (activeGeom.length >= 2) {
+      this.#hasAutoFramed = true;
+      this.#fitPoints(activeGeom);
+      return;
+    }
+    if (this.trail.length >= 2) {
+      this.#hasAutoFramed = true;
+      this.#fitPoints(this.trail);
+    }
   }
 
   #activeOverlayGeometry() {
@@ -1894,7 +2049,7 @@ export class GtbRoutesView extends LitElement {
               left: this.builderCollapsed ? 64 : 352,
               right: this.savedCollapsed ? 64 : 332,
             }
-          : { top: 64, bottom: 132, left: 48, right: 48 };
+          : { top: 88, bottom: 28, left: 28, right: 28 };
         this.#map.fitBounds([sw, ne], {
           padding,
           maxZoom: 14.5,
@@ -2348,6 +2503,7 @@ export class GtbRoutesView extends LitElement {
 
   /** @param {WheelEvent} ev */
   #onSvgWheel(ev) {
+    this.#hasAutoFramed = true;
     ev.preventDefault();
     const factor = ev.deltaY > 0 ? 1.2 : 0.82;
     this.#svgZoom(factor);
@@ -2510,6 +2666,7 @@ export class GtbRoutesView extends LitElement {
           this.#transition(next);
         }
         if (viewBox) {
+          this.#hasAutoFramed = true;
           this.svgView = {
             ...this.svgView,
             x: viewBox.x,
@@ -3087,9 +3244,17 @@ export class GtbRoutesView extends LitElement {
             ? html`<span class="roads-legend-note">Loading…</span>`
             : this.roadsError
               ? html`<span class="roads-legend-note is-err">${this.roadsError}</span>`
-              : !hasLines
-                ? html`<span class="roads-legend-note">No road data</span>`
-                : null
+              : this.mapConfig && !this.mapConfig.graph_loaded
+                ? html`<span class="roads-legend-note is-wrap" data-testid="roads-meta-note">
+                    Download road graph to view roads
+                  </span>`
+                : !hasLines
+                  ? html`<span class="roads-legend-note">No road data</span>`
+                  : this.mapConfig?.graph_loaded && !this.mapConfig.has_road_meta
+                    ? html`<span class="roads-legend-note is-wrap" data-testid="roads-meta-note">
+                        Surface types unavailable (showing all as paved).
+                      </span>`
+                    : null
         }
       </aside>
     `;
@@ -3123,7 +3288,7 @@ export class GtbRoutesView extends LitElement {
 
     const W = 560;
     const H = 96;
-    const padTop = 22;
+    const padTop = 28;
     const stripH = surfaceSpans.length > 0 ? 3 : 0;
     const padBot = stripH > 0 ? 9 : 6;
     const padLeft = 6;
@@ -3462,6 +3627,7 @@ export class GtbRoutesView extends LitElement {
         data-mobile-panel=${this.mobileTab}
         data-mobile-sheet-collapsed=${String(this.mobileSheetCollapsed)}
       >
+        <h1 class="sr-only">Leonida Routes</h1>
         <input
           id="route-gpx-file"
           type="file"
@@ -3676,6 +3842,7 @@ export class GtbRoutesView extends LitElement {
                       ${renderChevronIcon(this.mobileSheetCollapsed)}
                     </button>
                   </div>
+                  ${this.#renderMapDownloadBanner(true)}
                 `
           }
 
@@ -3688,11 +3855,11 @@ export class GtbRoutesView extends LitElement {
                   >
                     <div class="routes-card-head">
                       <div class="routes-card-title">
-                        <h1>Route Builder</h1>
+                        <h2>Route Builder</h2>
                         ${
                           this.snapping
                             ? html`<span class="status-token is-warn">SNAPPING</span>`
-                            : graphUnavailable
+                            : graphUnavailable && this.builderCollapsed
                               ? html`<span class="status-token is-nominal" title="Road graph unavailable — using direct chords">Chord</span>`
                               : hasUnsnappedLegs
                                 ? html`<span class="status-token is-warn" data-testid="routes-unsnapped-badge" title="Some off-road segments fell back to straight lines">Off-road</span>`
@@ -3725,6 +3892,7 @@ export class GtbRoutesView extends LitElement {
                     </div>
 
             <div class="routes-card-body">
+              ${this.#renderMapDownloadBanner(false)}
               <div class="routes-builder-switches">
                 <div
                   class="seg-control is-full"
@@ -3986,9 +4154,11 @@ export class GtbRoutesView extends LitElement {
                                 <div class="route-card-title">
                                   <h3>${r.name}</h3>
                                   <span class="route-card-meta">
-                                    ${formatDistance(r.total_distance_m, isImperial)} ·
-                                    +${formatElevation(r.elev_gain_m, isImperial)} ·
-                                    ${r.waypoint_count} WP${r.loop_route ? ' · LOOP' : ''}${r.reverse ? ' · REV' : ''}
+                                    <span>${formatDistance(r.total_distance_m, isImperial)}</span>
+                                    <span>+${formatElevation(r.elev_gain_m, isImperial)}</span>
+                                    <span>${r.waypoint_count} WP</span>
+                                    ${r.loop_route ? html`<span>LOOP</span>` : null}
+                                    ${r.reverse ? html`<span>REV</span>` : null}
                                   </span>
                                   ${
                                     isActive && activeRoute

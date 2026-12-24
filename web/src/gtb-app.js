@@ -1,5 +1,6 @@
 import { LitElement, html, svg } from 'lit';
 import { BridgeClient } from './client.js';
+import { encodeQr, qrToSvgPath } from './qr.js';
 import './ride-minimap.js';
 import './routes-view.js';
 import { WebBtManager } from './webbt.js';
@@ -84,6 +85,17 @@ const ZONES = [
   { idx: 5, short: 'Z6', tag: 'Z6 ANA', color: '#f43f5e' },
   { idx: 6, short: 'Z7', tag: 'Z7 NEU', color: '#c084fc' },
 ];
+
+/** @returns {boolean} */
+function isDesktopWebView() {
+  const host = /** @type {{ __TAURI_INTERNALS__?: unknown }} */ (globalThis);
+  if (host.__TAURI_INTERNALS__) return true;
+  try {
+    return new URLSearchParams(globalThis.location?.search ?? '').get('desktop') === '1';
+  } catch {
+    return false;
+  }
+}
 
 /** @returns {NavTab} */
 function parseHashTab() {
@@ -308,6 +320,13 @@ export class GtbApp extends LitElement {
     selectedBikeIndex: { state: true },
     ridePage: { state: true },
     isDualPane: { state: true },
+    riderSetupDismissed: { state: true },
+    setupUnits: { state: true },
+    setupRiderWeightKg: { state: true },
+    setupFtpW: { state: true },
+    tunnelBusy: { state: true },
+    tunnelError: { state: true },
+    tunnelCopied: { state: true },
   };
 
   /** @type {MediaQueryList | null} */
@@ -318,6 +337,16 @@ export class GtbApp extends LitElement {
   #editingNumberField = null;
   /** @type {string | null} */
   #editingTextField = null;
+  /** @type {boolean} */
+  #setupInitialized = false;
+  /** @type {number | null} */
+  #tunnelCopyTimer = null;
+  /** @type {boolean} */
+  #desktopMode = false;
+  /** @type {string} */
+  #qrCacheUrl = '';
+  /** @type {{ path: string; viewSize: number }} */
+  #qrCache = { path: '', viewSize: 0 };
   /** @type {Map<string, { value: number; until: number }>} */
   #localSliderOverrides = new Map();
   /** @type {HistorySample[]} */
@@ -361,6 +390,16 @@ export class GtbApp extends LitElement {
     /** @type {'data' | 'map' | 'menu'} */
     this.ridePage = 'data';
     this.isDualPane = false;
+    this.riderSetupDismissed = false;
+    /** @type {'metric' | 'imperial'} */
+    this.setupUnits = 'metric';
+    this.setupRiderWeightKg = 75;
+    this.setupFtpW = DEFAULT_FTP_W;
+    this.tunnelBusy = false;
+    /** @type {string | null} */
+    this.tunnelError = null;
+    this.tunnelCopied = false;
+    this.#desktopMode = isDesktopWebView();
 
     this.client = new BridgeClient();
     this.webbt = new WebBtManager();
@@ -394,6 +433,17 @@ export class GtbApp extends LitElement {
       if (snap.bike_index !== this.#lastServerBikeIndex) {
         this.#lastServerBikeIndex = snap.bike_index;
         this.selectedBikeIndex = snap.bike_index;
+      }
+      if (snap.config_exists === false && !this.#setupInitialized) {
+        this.#setupInitialized = true;
+        this.setupUnits = snap.control?.units === 'imperial' ? 'imperial' : 'metric';
+        this.setupRiderWeightKg = snap.control?.rider_weight_kg ?? 75;
+        this.setupFtpW = snap.control?.ftp_w ?? DEFAULT_FTP_W;
+      } else if (snap.config_exists === true) {
+        this.#setupInitialized = false;
+      }
+      if (snap.remote_tunnel?.state && snap.remote_tunnel.state !== 'error') {
+        this.tunnelError = null;
       }
       this.snapshot = snap;
       if (snap.sim_target) {
@@ -476,6 +526,10 @@ export class GtbApp extends LitElement {
     window.removeEventListener('hashchange', this.#onHashChange);
     window.removeEventListener('keydown', this.#onKeyDown);
     this.#disarmReset();
+    if (this.#tunnelCopyTimer !== null) {
+      window.clearTimeout(this.#tunnelCopyTimer);
+      this.#tunnelCopyTimer = null;
+    }
     this.webbt.dispose();
     this.client.disconnect();
     super.disconnectedCallback();
@@ -779,6 +833,94 @@ export class GtbApp extends LitElement {
     this.webbt.disconnect(sensor);
   }
 
+  async #saveRiderSetup() {
+    const ctrl = this.snapshot?.control;
+    /** @type {import('./client.js').ControlPatch} */
+    const patch = {};
+    const clampedWeightKg = Math.max(30, Math.min(200, this.setupRiderWeightKg));
+    const clampedFtpW = Math.max(50, Math.min(1000, this.setupFtpW));
+    if (!ctrl || ctrl.units !== this.setupUnits) {
+      patch.units = this.setupUnits;
+    }
+    if (!ctrl || Math.abs(clampedWeightKg - ctrl.rider_weight_kg) > 1e-4) {
+      patch.rider_weight_kg = Number(clampedWeightKg.toFixed(1));
+    }
+    if (!ctrl || Math.abs(clampedFtpW - ctrl.ftp_w) > 1e-4) {
+      patch.ftp_w = Math.round(clampedFtpW);
+    }
+    if (Object.keys(patch).length > 0) {
+      this.patchControl(patch);
+    }
+    try {
+      await this.client.confirmProfile();
+    } catch {
+      // Proceed locally so user isn't trapped on setup if confirm hits a transient error.
+    }
+    this.riderSetupDismissed = true;
+    this.#navigate('ride');
+  }
+
+  async #toggleTunnel() {
+    if (this.tunnelBusy) return;
+    const state = this.snapshot?.remote_tunnel?.state ?? 'off';
+    if (state === 'installing' || state === 'starting') return;
+    this.tunnelBusy = true;
+    this.tunnelError = null;
+    try {
+      if (state === 'running') {
+        await this.client.stopTunnel();
+      } else {
+        const res = await this.client.startTunnel();
+        if (res?.state === 'error') {
+          this.tunnelError = res.error ?? 'Failed to start quick tunnel.';
+        }
+      }
+    } catch (err) {
+      this.tunnelError = err instanceof Error ? err.message : 'Quick tunnel request failed.';
+    } finally {
+      this.tunnelBusy = false;
+    }
+  }
+
+  /** @param {string} url */
+  async #copyTunnelUrl(url) {
+    let ok = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(url);
+        ok = true;
+      }
+    } catch {
+      ok = false;
+    }
+    if (!ok) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = url;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        ta.style.pointerEvents = 'none';
+        document.body.appendChild(ta);
+        ta.select();
+        ok = document.execCommand('copy');
+        ta.remove();
+      } catch {
+        ok = false;
+      }
+    }
+    if (ok) {
+      this.tunnelCopied = true;
+      if (this.#tunnelCopyTimer !== null) {
+        window.clearTimeout(this.#tunnelCopyTimer);
+      }
+      this.#tunnelCopyTimer = window.setTimeout(() => {
+        this.tunnelCopied = false;
+        this.#tunnelCopyTimer = null;
+      }, 2000);
+    }
+  }
+
   /** @param {Event} event */
   #numValue(event) {
     return Number(/** @type {HTMLInputElement} */ (event.currentTarget).value);
@@ -823,9 +965,10 @@ export class GtbApp extends LitElement {
     const sterzo = snap?.sterzo_status;
     const scan = snap?.ble_scan;
     const hasError = Boolean(
-      this.webbtStates.ftms.error ||
-        this.webbtStates.hrm.error ||
-        this.webbtStates.sterzo.error ||
+      (!this.#desktopMode &&
+        (this.webbtStates.ftms.error ||
+          this.webbtStates.hrm.error ||
+          this.webbtStates.sterzo.error)) ||
         scan?.error,
     );
     if (hasError) {
@@ -1052,7 +1195,7 @@ export class GtbApp extends LitElement {
   #renderElevGradeChart(samples, isImperial, activeRoute = null) {
     const W = 420;
     const H = 96;
-    const padTop = 24;
+    const padTop = 28;
     const padBot = 6;
     const padLeft = 4;
     const padRight = 7;
@@ -1249,6 +1392,11 @@ export class GtbApp extends LitElement {
               style="left: ${((nowX / W) * 100).toFixed(2)}%; top: ${((nowY / H) * 100).toFixed(2)}%; --dot-color: ${nowCol}"
               aria-hidden="true"
             ></span>
+            <span
+              class="chart-now-tag"
+              style="left: ${((nowX / W) * 100).toFixed(2)}%"
+              aria-hidden="true"
+            >NOW</span>
             <span class="chart-tag chart-tag-tl">ELEV / GRADE</span>
             <span class="chart-tag chart-tag-tr" data-testid="elev-chart-upcoming">NEXT ${distLabel} · Δ ${spanVal.toFixed(0)} ${elevUnit}</span>
           </div>
@@ -1413,6 +1561,9 @@ export class GtbApp extends LitElement {
     }
 
     if (status?.source === 'webbt') {
+      if (this.#desktopMode) {
+        return null;
+      }
       const ownedByMe = this.clientId !== null && status.owner_client_id === this.clientId;
       return html`
         <div class="sensor-hw-actions">
@@ -1444,11 +1595,16 @@ export class GtbApp extends LitElement {
     }
 
     const isInlineFtmsHrm = sensor === 'hrm' && status?.source === 'ftms';
+    const showAutoScan = status?.native_target === 'disconnected' && nativeAvailable;
+    const showWebbt = !this.#desktopMode;
+    if (!showAutoScan && !nativeAvailable && !showWebbt) {
+      return null;
+    }
 
     return html`
       <div class="sensor-hw-actions">
         ${
-          status?.native_target === 'disconnected' && nativeAvailable
+          showAutoScan
             ? html`
                 <button
                   type="button"
@@ -1476,7 +1632,7 @@ export class GtbApp extends LitElement {
             : null
         }
         ${
-          bt.canReconnect && bt.status === 'disconnected'
+          showWebbt && bt.canReconnect && bt.status === 'disconnected'
             ? html`
                 <button
                   type="button"
@@ -1489,15 +1645,21 @@ export class GtbApp extends LitElement {
               `
             : null
         }
-        <button
-          type="button"
-          class="keycap compact"
-          data-testid="btn-pair-${sensor}"
-          ?disabled=${!supported || busy}
-          @click=${() => this.#pairSensor(sensor)}
-        >
-          ${busy ? 'Pairing…' : isInlineFtmsHrm ? 'Pair Separate HRM' : 'Pair WebBT'}
-        </button>
+        ${
+          showWebbt
+            ? html`
+                <button
+                  type="button"
+                  class="keycap compact"
+                  data-testid="btn-pair-${sensor}"
+                  ?disabled=${!supported || busy}
+                  @click=${() => this.#pairSensor(sensor)}
+                >
+                  ${busy ? 'Pairing…' : isInlineFtmsHrm ? 'Pair Separate HRM' : 'Pair WebBT'}
+                </button>
+              `
+            : null
+        }
       </div>
     `;
   }
@@ -1624,6 +1786,9 @@ export class GtbApp extends LitElement {
       return mockNote;
     }
     if (status?.source === 'webbt') {
+      if (this.#desktopMode) {
+        return status.device_name?.trim() || '';
+      }
       const ownerTag =
         this.clientId !== null && status.owner_client_id === this.clientId
           ? 'this tab'
@@ -1676,7 +1841,7 @@ export class GtbApp extends LitElement {
   #renderRouteSparkline(samples, progress) {
     const W = 240;
     const H = 64;
-    const yTop = 26;
+    const yTop = 30;
     const yBot = 62;
     const spanY = yBot - yTop;
     const clampedP = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
@@ -1795,9 +1960,19 @@ export class GtbApp extends LitElement {
     const steerPct = Math.min(50, Math.abs(steerNorm) * 50);
 
     // Quiet-dark cockpit sensor tokens: null (silent) when nominal live; compact bare dot + token only when non-nominal.
-    const ftmsToken = formatHudSensorToken(snap?.ftms_status, mockFtms, 'FTMS Trainer');
-    const hrmToken = formatHudSensorToken(snap?.hrm_status, mockHrm, 'Heart Rate Monitor', true);
-    const sterzoToken = formatSteeringModeToken(snap, mockSterzo);
+    // When >= 2 sensors are simultaneously scanning, collapse the repeated cell SCAN tags into one topbar BLE SCAN token.
+    const ftmsTokenRaw = formatHudSensorToken(snap?.ftms_status, mockFtms, 'FTMS Trainer');
+    const hrmTokenRaw = formatHudSensorToken(snap?.hrm_status, mockHrm, 'Heart Rate Monitor', true);
+    const sterzoTokenRaw = formatSteeringModeToken(snap, mockSterzo);
+    const scanningCount =
+      (ftmsTokenRaw?.label === 'SCAN' ? 1 : 0) +
+      (hrmTokenRaw?.label === 'SCAN' ? 1 : 0) +
+      (sterzoTokenRaw?.label === 'SCAN' ? 1 : 0);
+    const suppressCellScan = scanningCount >= 2;
+    const ftmsToken = suppressCellScan && ftmsTokenRaw?.label === 'SCAN' ? null : ftmsTokenRaw;
+    const hrmToken = suppressCellScan && hrmTokenRaw?.label === 'SCAN' ? null : hrmTokenRaw;
+    const sterzoToken =
+      suppressCellScan && sterzoTokenRaw?.label === 'SCAN' ? null : sterzoTokenRaw;
     const gradeToken = mockGradeOverride
       ? { label: 'OVERRIDE', cls: 'is-warn', title: 'Road grade overridden — open Settings' }
       : null;
@@ -2481,7 +2656,13 @@ export class GtbApp extends LitElement {
             <div class="panel-header">
               <div class="panel-title-group">
                 <h2>Sensors &amp; Inputs</h2>
-                <span class="panel-sub">Bridge native BLE, browser Web Bluetooth &amp; simulator inputs</span>
+                <span class="panel-sub">
+                  ${
+                    this.#desktopMode
+                      ? 'Bridge native Windows BLE & simulator inputs'
+                      : 'Bridge native BLE, browser Web Bluetooth & simulator inputs'
+                  }
+                </span>
               </div>
               <div class="header-actions">
                 <button
@@ -2520,7 +2701,7 @@ export class GtbApp extends LitElement {
               </div>
             </div>
             ${
-              !btSupport.supported
+              !this.#desktopMode && !btSupport.supported
                 ? html`
                     <div class="notice-banner info" data-testid="webbt-notice">
                       ${btSupport.message}
@@ -2581,9 +2762,9 @@ export class GtbApp extends LitElement {
                 </div>
               </div>
             </div>
-            ${ftmsBt.error ? html`<p class="sensor-error" role="alert">${ftmsBt.error}</p>` : null}
+            ${!this.#desktopMode && ftmsBt.error ? html`<p class="sensor-error" role="alert">${ftmsBt.error}</p>` : null}
             ${
-              ftmsBt.notice
+              !this.#desktopMode && ftmsBt.notice
                 ? html`<p class="sensor-notice" data-testid="notice-ftms">${ftmsBt.notice}</p>`
                 : null
             }
@@ -2715,9 +2896,9 @@ export class GtbApp extends LitElement {
                 </div>
               </div>
             </div>
-            ${hrmBt.error ? html`<p class="sensor-error" role="alert">${hrmBt.error}</p>` : null}
+            ${!this.#desktopMode && hrmBt.error ? html`<p class="sensor-error" role="alert">${hrmBt.error}</p>` : null}
             ${
-              hrmBt.notice
+              !this.#desktopMode && hrmBt.notice
                 ? html`<p class="sensor-notice" data-testid="notice-hrm">${hrmBt.notice}</p>`
                 : null
             }
@@ -2811,12 +2992,12 @@ export class GtbApp extends LitElement {
               </div>
             </div>
             ${
-              sterzoBt.error
+              !this.#desktopMode && sterzoBt.error
                 ? html`<p class="sensor-error" role="alert">${sterzoBt.error}</p>`
                 : null
             }
             ${
-              sterzoBt.notice
+              !this.#desktopMode && sterzoBt.notice
                 ? html`<p class="sensor-notice" data-testid="notice-sterzo">${sterzoBt.notice}</p>`
                 : null
             }
@@ -3101,6 +3282,257 @@ export class GtbApp extends LitElement {
     `;
   }
 
+  /** @param {UiSnapshot | null} snap */
+  #renderRemoteAccessCard(snap) {
+    const tunnel = snap?.remote_tunnel;
+    const state = tunnel?.state ?? 'off';
+    const connectUrl = tunnel?.connect_url ?? '';
+    const publicUrl = tunnel?.public_url?.trim() || '';
+    const isRunning = state === 'running' && Boolean(connectUrl);
+    const isBusy = this.tunnelBusy || state === 'installing' || state === 'starting';
+    const errText =
+      this.tunnelError ?? (state === 'error' ? (tunnel?.error ?? 'Quick tunnel error.') : null);
+
+    let btnLabel = 'Start Quick Tunnel';
+    if (state === 'installing') btnLabel = 'Installing cloudflared…';
+    else if (state === 'starting' || (this.tunnelBusy && state !== 'running')) {
+      btnLabel = 'Starting…';
+    } else if (state === 'running') {
+      btnLabel = this.tunnelBusy ? 'Stopping…' : 'Stop Tunnel';
+    }
+
+    let qrPath = '';
+    let qrViewSize = 0;
+    if (isRunning) {
+      if (this.#qrCacheUrl !== connectUrl) {
+        try {
+          const quietZone = 4;
+          const qr = encodeQr(connectUrl, 'M');
+          this.#qrCache = {
+            path: qrToSvgPath(qr, { quietZone }),
+            viewSize: qr.size + quietZone * 2,
+          };
+          this.#qrCacheUrl = connectUrl;
+        } catch {
+          this.#qrCache = { path: '', viewSize: 0 };
+          this.#qrCacheUrl = connectUrl;
+        }
+      }
+      qrPath = this.#qrCache.path;
+      qrViewSize = this.#qrCache.viewSize;
+    }
+
+    return html`
+      <section
+        class="panel"
+        aria-label="Remote phone access"
+        data-testid="settings-remote-access"
+      >
+        <div class="panel-header">
+          <div class="panel-title-group">
+            <div class="panel-title-line">
+              <h2>Remote Phone Access</h2>
+              ${isRunning ? html`<span class="status-token is-ok" data-testid="remote-tunnel-live">LIVE</span>` : null}
+            </div>
+            <span class="panel-sub">
+              Pair sensors from a phone or tablet over HTTPS (required for Web Bluetooth).
+            </span>
+          </div>
+        </div>
+
+        <div class="remote-access-actions">
+          ${
+            isRunning
+              ? html`
+                  <button
+                    type="button"
+                    class="keycap primary"
+                    data-testid="btn-copy-tunnel-url"
+                    @click=${() => this.#copyTunnelUrl(connectUrl)}
+                  >
+                    ${this.tunnelCopied ? 'Copied' : 'Copy Link'}
+                  </button>
+                  <button
+                    type="button"
+                    class="keycap danger"
+                    data-testid="btn-tunnel-toggle"
+                    ?disabled=${isBusy}
+                    @click=${() => this.#toggleTunnel()}
+                  >
+                    ${btnLabel}
+                  </button>
+                `
+              : html`
+                  <button
+                    type="button"
+                    class="keycap primary"
+                    data-testid="btn-tunnel-toggle"
+                    ?disabled=${isBusy}
+                    @click=${() => this.#toggleTunnel()}
+                  >
+                    ${btnLabel}
+                  </button>
+                `
+          }
+        </div>
+
+        ${
+          errText
+            ? html`<p class="sensor-error" role="alert" data-testid="remote-tunnel-error">${errText}</p>`
+            : null
+        }
+
+        ${
+          isRunning && qrPath
+            ? html`
+                <div class="remote-qr-block">
+                  <div class="remote-qr-frame" data-testid="remote-tunnel-qr">
+                    <svg
+                      class="remote-qr-svg"
+                      viewBox="0 0 ${qrViewSize} ${qrViewSize}"
+                      width="160"
+                      height="160"
+                      shape-rendering="crispEdges"
+                      role="img"
+                      aria-label="QR code for remote HTTPS phone access"
+                    >
+                      <path d=${qrPath} fill="currentColor" />
+                    </svg>
+                  </div>
+                  <div class="remote-qr-meta">
+                    ${
+                      publicUrl
+                        ? html`<code class="remote-tunnel-url" data-testid="remote-tunnel-url">${publicUrl}</code>`
+                        : null
+                    }
+                    <p class="control-caption">
+                      Protected by a per-session token; resets when stopped.
+                    </p>
+                  </div>
+                </div>
+              `
+            : null
+        }
+      </section>
+    `;
+  }
+
+  #renderRiderSetupView() {
+    const isImperial = this.setupUnits === 'imperial';
+    const displayWeight = isImperial
+      ? Number((this.setupRiderWeightKg * KG_TO_LB).toFixed(1))
+      : Number(this.setupRiderWeightKg.toFixed(1));
+    const ftpWkg = this.setupRiderWeightKg > 0 ? this.setupFtpW / this.setupRiderWeightKg : 0;
+    const rangeHint = isImperial ? '66–440 lb · 50–1000 W' : '30–200 kg · 50–1000 W';
+
+    return html`
+      <div class="rider-setup-stage">
+        <form
+          class="panel rider-setup-card"
+          data-testid="rider-setup-screen"
+          aria-labelledby="rider-setup-title"
+          @submit=${(/** @type {SubmitEvent} */ e) => {
+            e.preventDefault();
+            void this.#saveRiderSetup();
+          }}
+        >
+          <div class="rider-setup-head">
+            <h1 id="rider-setup-title" class="view-heading">Rider Setup</h1>
+            <p class="panel-sub">
+              Set your units, weight, and FTP for accurate speed and trainer resistance.
+            </p>
+          </div>
+
+          <div class="control-row">
+            <span class="control-label" id="lbl-setup-units">Display Units</span>
+            <div
+              class="seg-control is-full"
+              role="group"
+              aria-labelledby="lbl-setup-units"
+              data-testid="setup-seg-units"
+            >
+              <button
+                type="button"
+                class="seg-btn"
+                aria-pressed=${String(!isImperial)}
+                @click=${() => {
+                  this.setupUnits = 'metric';
+                }}
+              >
+                Metric
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                aria-pressed=${String(isImperial)}
+                @click=${() => {
+                  this.setupUnits = 'imperial';
+                }}
+              >
+                Imperial
+              </button>
+            </div>
+          </div>
+
+          <div class="fields-2col">
+            <div class="control-row">
+              <label for="setup-rider-weight">Rider Weight (${isImperial ? 'lb' : 'kg'})</label>
+              <input
+                id="setup-rider-weight"
+                type="number"
+                data-testid="input-setup-rider-weight"
+                min=${isImperial ? '66' : '30'}
+                max=${isImperial ? '440' : '200'}
+                step=${isImperial ? '0.1' : '0.5'}
+                .value=${String(displayWeight)}
+                @input=${(/** @type {Event} */ e) => {
+                  const val = this.#numValue(e);
+                  if (Number.isFinite(val) && val > 0) {
+                    this.setupRiderWeightKg = isImperial ? val / KG_TO_LB : val;
+                  }
+                }}
+              />
+            </div>
+
+            <div class="control-row">
+              <div class="control-head">
+                <label for="setup-ftp-w">FTP (W)</label>
+                <span class="control-readout muted" data-testid="setup-ftp-wkg">
+                  ${ftpWkg.toFixed(2)} W/kg
+                </span>
+              </div>
+              <input
+                id="setup-ftp-w"
+                type="number"
+                data-testid="input-setup-ftp-w"
+                min="50"
+                max="1000"
+                step="5"
+                .value=${String(this.setupFtpW)}
+                @input=${(/** @type {Event} */ e) => {
+                  const val = this.#numValue(e);
+                  if (Number.isFinite(val) && val > 0) {
+                    this.setupFtpW = val;
+                  }
+                }}
+              />
+            </div>
+          </div>
+
+          <p class="control-caption rider-setup-hint">${rangeHint}</p>
+
+          <button
+            type="submit"
+            class="keycap primary rider-setup-cta"
+            data-testid="btn-save-rider-setup"
+          >
+            Save &amp; Start Riding
+          </button>
+        </form>
+      </div>
+    `;
+  }
+
   /**
    * @param {UiSnapshot | null} snap
    * @param {boolean} isImperial
@@ -3110,9 +3542,22 @@ export class GtbApp extends LitElement {
     const riderDisplayWeight = isImperial
       ? Number(((ctrl?.rider_weight_kg ?? 75) * KG_TO_LB).toFixed(1))
       : (ctrl?.rider_weight_kg ?? 75);
+    const bikeOverrideKg =
+      ctrl?.bike_weight_override_kg != null && ctrl.bike_weight_override_kg > 0
+        ? ctrl.bike_weight_override_kg
+        : null;
+    const effectiveBikeKg = snap?.effective_bike_weight_kg ?? bikeOverrideKg ?? 7.5;
     const bikeDisplayWeight = isImperial
-      ? Number(((ctrl?.bike_weight_kg ?? 7.5) * KG_TO_LB).toFixed(1))
-      : (ctrl?.bike_weight_kg ?? 7.5);
+      ? Number((effectiveBikeKg * KG_TO_LB).toFixed(1))
+      : Number(effectiveBikeKg.toFixed(1));
+    const activeBikeName =
+      snap?.active_bike_name?.trim() || BIKE_MODELS[snap?.bike_index ?? 0]?.label || 'Tribike';
+    const bikeOverrideDisplay =
+      bikeOverrideKg !== null
+        ? isImperial
+          ? Number((bikeOverrideKg * KG_TO_LB).toFixed(1))
+          : Number(bikeOverrideKg.toFixed(1))
+        : null;
     const riderWeightKg = ctrl?.rider_weight_kg ?? 75;
     const ftpW = ctrl?.ftp_w ?? DEFAULT_FTP_W;
     const ftpWkg = riderWeightKg > 0 ? ftpW / riderWeightKg : 0;
@@ -3134,7 +3579,10 @@ export class GtbApp extends LitElement {
       <div class="subpage-stack">
         <h1 class="view-heading">Settings</h1>
         <div class="settings-layout">
-          ${this.#renderSensorsCard(snap)}
+          <div class="settings-main-stack">
+            ${this.#renderSensorsCard(snap)}
+            ${this.#renderRemoteAccessCard(snap)}
+          </div>
 
           <div class="settings-side-stack">
             <section class="panel" aria-label="Physics and trainer settings">
@@ -3171,28 +3619,10 @@ export class GtbApp extends LitElement {
               />
             </div>
             <div class="control-row">
-              <label for="bike-weight">Bike (${isImperial ? 'lb' : 'kg'})</label>
-              <input
-                id="bike-weight"
-                type="number"
-                min=${isImperial ? '7' : '3'}
-                max=${isImperial ? '88' : '40'}
-                step=${isImperial ? '0.1' : '0.5'}
-                .value=${this.#numberVal('bike_weight_kg', '#bike-weight', bikeDisplayWeight)}
-                @focus=${() => {
-                  this.#editingNumberField = 'bike_weight_kg';
-                }}
-                @blur=${() => {
-                  this.#editingNumberField = null;
-                }}
-                @change=${(/** @type {Event} */ e) =>
-                  this.#commitNumber(
-                    'bike_weight_kg',
-                    ctrl?.bike_weight_kg ?? 7.5,
-                    e,
-                    isImperial ? 1 / KG_TO_LB : 1,
-                  )}
-              />
+              <span class="control-label">Active Bike</span>
+              <div class="bike-weight-readout" data-testid="active-bike-weight">
+                <span>${activeBikeName} · ${bikeDisplayWeight.toFixed(1)} ${isImperial ? 'lb' : 'kg'}${bikeOverrideKg !== null ? ' (override)' : ''}</span>
+              </div>
             </div>
           </div>
 
@@ -3327,6 +3757,67 @@ export class GtbApp extends LitElement {
         <details class="panel settings-advanced-disclosure" data-testid="settings-advanced">
           <summary>Advanced</summary>
           <div class="settings-advanced-body">
+            <h2 class="sr-only">Advanced Settings</h2>
+            <div class="settings-advanced-group">
+              <div class="settings-advanced-head">
+                <h3>Physics</h3>
+                <p class="control-caption">
+                  Leave blank to use the active bike model's default weight.
+                </p>
+              </div>
+              <div class="control-row">
+                <label for="adv-bike-weight-override">Bike Weight Override (${isImperial ? 'lb' : 'kg'})</label>
+                <input
+                  id="adv-bike-weight-override"
+                  type="number"
+                  data-testid="input-bike-weight-override"
+                  placeholder="Auto by bike"
+                  min=${isImperial ? '7' : '3'}
+                  max=${isImperial ? '88' : '40'}
+                  step=${isImperial ? '0.1' : '0.5'}
+                  .value=${
+                    this.#editingNumberField === 'bike_weight_override_kg'
+                      ? (
+                          () => {
+                            const el = this.querySelector('#adv-bike-weight-override');
+                            return el instanceof HTMLInputElement
+                              ? el.value
+                              : bikeOverrideDisplay !== null
+                                ? String(bikeOverrideDisplay)
+                                : '';
+                          }
+                        )()
+                      : bikeOverrideDisplay !== null
+                        ? String(bikeOverrideDisplay)
+                        : ''
+                  }
+                  @focus=${() => {
+                    this.#editingNumberField = 'bike_weight_override_kg';
+                  }}
+                  @blur=${() => {
+                    this.#editingNumberField = null;
+                  }}
+                  @change=${(/** @type {Event} */ e) => {
+                    this.#editingNumberField = null;
+                    const input = /** @type {HTMLInputElement} */ (e.currentTarget);
+                    const raw = input.value.trim();
+                    if (raw === '') {
+                      this.patchControl({ bike_weight_override_kg: null });
+                      return;
+                    }
+                    const val = Number(raw);
+                    if (!Number.isFinite(val)) return;
+                    if (val <= 0) {
+                      this.patchControl({ bike_weight_override_kg: null });
+                      return;
+                    }
+                    const nextKg = isImperial ? val / KG_TO_LB : val;
+                    this.patchControl({ bike_weight_override_kg: Number(nextKg.toFixed(2)) });
+                  }}
+                />
+              </div>
+            </div>
+
             <div class="settings-advanced-group">
               <div class="settings-advanced-head">
                 <h3>BLE Name Filters</h3>
@@ -3544,18 +4035,58 @@ export class GtbApp extends LitElement {
         </span>
       `);
     }
+    const ftmsTokenTop = formatHudSensorToken(snap?.ftms_status, mockFtms, 'FTMS Trainer');
+    const hrmTokenTop = formatHudSensorToken(snap?.hrm_status, mockHrm, 'Heart Rate Monitor', true);
+    const sterzoTokenTop = formatSteeringModeToken(snap, mockSterzo);
+    const multiBleScanning =
+      (ftmsTokenTop?.label === 'SCAN' ? 1 : 0) +
+        (hrmTokenTop?.label === 'SCAN' ? 1 : 0) +
+        (sterzoTokenTop?.label === 'SCAN' ? 1 : 0) >=
+      2;
+
     if (snap?.recording) {
       visibleStatusTokens.push(
         html`<span class="status-token is-rec" data-testid="rec-status">REC</span>`,
       );
     }
+    if (this.activeTab === 'ride' && multiBleScanning) {
+      visibleStatusTokens.push(
+        html`<span class="status-token is-warn" data-testid="ble-scan-status" title="Multiple sensors scanning — open Settings">BLE SCAN</span>`,
+      );
+    }
 
-    const shellClass =
-      this.activeTab === 'routes'
+    const showRiderSetup =
+      snap !== null && snap.config_exists === false && !this.riderSetupDismissed;
+
+    const shellClass = showRiderSetup
+      ? 'shell is-setup-view'
+      : this.activeTab === 'routes'
         ? 'shell is-routes-immersive'
         : this.activeTab === 'ride'
           ? 'shell is-ride-view'
           : 'shell';
+
+    if (showRiderSetup) {
+      return html`
+        <div class=${shellClass}>
+          <header class="topbar is-minimal">
+            <div class="topbar-row">
+              <span class="brand-title">GTBikeVI</span>
+              <div class="topbar-status">
+                ${
+                  this.connected
+                    ? html`<span class="sr-only" data-testid="ws-status">CONNECTED</span>`
+                    : html`<span class="status-token is-err" data-testid="ws-status">RECONNECTING</span>`
+                }
+              </div>
+            </div>
+          </header>
+          <main class="view-stage">
+            ${this.#renderRiderSetupView()}
+          </main>
+        </div>
+      `;
+    }
 
     return html`
       <div class=${shellClass}>

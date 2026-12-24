@@ -70,9 +70,9 @@ function buildMinimapStyle() {
         source: 'ride-trail',
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
-          'line-color': '#22c55e',
+          'line-color': '#e879f9',
           'line-width': 2.5,
-          'line-opacity': 0.78,
+          'line-opacity': 0.82,
         },
       },
       {
@@ -535,7 +535,7 @@ export class GtbRideMinimap extends LitElement {
                   <polyline
                     points=${trailPts}
                     fill="none"
-                    stroke="#22c55e"
+                    stroke="#e879f9"
                     stroke-width="7"
                     stroke-opacity="0.82"
                     stroke-linecap="round"

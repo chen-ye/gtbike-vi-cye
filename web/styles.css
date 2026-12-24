@@ -88,6 +88,8 @@
   --red-border: rgba(239, 68, 68, 0.42);
   --hr-coral: #fda4af;
   --hr-trace: #fb7185;
+  --qr-paper: #ffffff;
+  --qr-ink: #000000;
 
   /* 4px spacing scale */
   --space-1: 4px;
@@ -206,6 +208,112 @@ gtb-app {
 .shell.is-ride-view {
   min-height: 100dvh;
   grid-template-rows: auto minmax(0, 1fr);
+}
+
+.shell.is-setup-view {
+  min-height: 100dvh;
+  grid-template-rows: auto minmax(0, 1fr);
+}
+
+.shell.is-setup-view > .view-stage {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-block: var(--space-4);
+}
+
+.topbar.is-minimal {
+  grid-template-columns: 1fr;
+}
+
+.rider-setup-stage {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.rider-setup-card {
+  width: min(440px, 100%);
+  gap: var(--space-5);
+}
+
+.rider-setup-head {
+  display: grid;
+  gap: 6px;
+}
+
+.rider-setup-hint {
+  margin: -10px 0 0;
+}
+
+.keycap.rider-setup-cta {
+  width: 100%;
+  min-height: 44px;
+}
+
+.bike-weight-readout {
+  min-height: var(--control-h);
+  display: flex;
+  align-items: center;
+  padding: 6px var(--space-3);
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-lcd);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-sm);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.remote-access-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.remote-qr-block {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+}
+
+.remote-qr-frame {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--space-2);
+  border-radius: var(--radius-sm);
+  background: var(--qr-paper);
+  color: var(--qr-ink);
+  line-height: 0;
+}
+
+.remote-qr-svg {
+  display: block;
+  width: 160px;
+  height: 160px;
+}
+
+.remote-qr-meta {
+  flex: 1 1 160px;
+  min-width: 0;
+  display: grid;
+  gap: 6px;
+}
+
+.remote-tunnel-url {
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+  line-height: 1.35;
 }
 
 .shell.is-ride-view > .view-stage {
@@ -922,6 +1030,26 @@ gtb-app {
   right: 7px;
 }
 
+.chart-now-tag {
+  position: absolute;
+  bottom: 8px;
+  transform: translateX(4px);
+  font-family: var(--font-mono);
+  font-size: var(--text-2xs);
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1;
+  color: var(--text-secondary);
+  pointer-events: none;
+}
+
+.routes-profile-well .chart-tag-tl {
+  max-width: calc(100% - 180px);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* Lower Riding Strip (4 crisp LCD cells) */
 .lcd-riding-strip {
   display: grid;
@@ -951,6 +1079,7 @@ gtb-app {
   inset: 0;
   width: 100%;
   height: 100%;
+  opacity: 0.72;
   pointer-events: none;
   z-index: 0;
 }
@@ -961,6 +1090,9 @@ gtb-app {
 }
 
 .route-name-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
   font-family: var(--font-display);
   font-stretch: condensed;
   font-size: var(--text-2xs);
@@ -1502,18 +1634,15 @@ gtb-ride-minimap {
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.95fr);
   gap: var(--space-4);
-  align-items: stretch;
+  align-items: start;
 }
 
+.settings-main-stack,
 .settings-side-stack {
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
   min-width: 0;
-}
-
-.settings-side-stack > .panel:last-child {
-  flex: 1 1 auto;
 }
 
 .panel.settings-advanced-disclosure {
@@ -1799,6 +1928,54 @@ gtb-routes-view {
   color: var(--red-text);
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+.roads-legend-note.is-wrap {
+  white-space: normal;
+  line-height: 1.35;
+  overflow-wrap: break-word;
+}
+
+.routes-map-download {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-lcd);
+  border: 1px solid var(--border-strong);
+}
+
+.routes-map-download.is-floating {
+  position: absolute;
+  top: 66px;
+  left: 14px;
+  z-index: 11;
+  width: min(340px, calc(100% - 28px));
+  background: var(--card-glass);
+  border: 1px solid var(--border-strong);
+}
+
+.routes-map-download-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.routes-map-download-text {
+  font-size: var(--text-xs);
+  color: var(--text-secondary);
+  line-height: 1.35;
+  min-width: 0;
+  flex: 1 1 160px;
+}
+
+.routes-map-download-err {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--red-text);
+  line-height: 1.35;
 }
 
 /* Desktop/Tablet: sheet chrome dissolves so cards float independently over map */
@@ -2503,6 +2680,7 @@ gtb-routes-view {
   overflow-y: auto;
   border-top: 1px solid var(--border);
   margin: 0 -12px -10px;
+  padding-bottom: 14px;
   mask-image: linear-gradient(to bottom, #000 calc(100% - 14px), transparent);
 }
 
@@ -2589,6 +2767,10 @@ gtb-routes-view {
 }
 
 .route-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 8px;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: var(--text-xs);
@@ -2655,7 +2837,16 @@ gtb-routes-view {
   min-width: 0;
 }
 
+.panel-title-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
 .panel-sub {
+  margin: 0;
   font-size: var(--text-xs);
   color: var(--label);
 }
@@ -3023,6 +3214,11 @@ input[type="number"],
 
 .settings-advanced-body input[type="text"]::placeholder {
   color: var(--muted);
+}
+
+.settings-advanced-group > .control-row > input[type="number"],
+.settings-advanced-group > .control-row > input[type="text"] {
+  max-width: 340px;
 }
 
 input[type="number"]:hover,
@@ -3491,8 +3687,9 @@ dialog h3 {
   }
 
   .roads-legend {
-    top: 72px;
+    top: 80px;
     right: 10px;
+    max-width: 176px;
     padding: 6px 8px;
     gap: 3px;
   }
@@ -3532,6 +3729,10 @@ dialog h3 {
     overflow: hidden;
   }
 
+  .routes-stage[data-view-mode="edit"] .routes-sheet-chrome {
+    max-height: 44dvh;
+  }
+
   .routes-view-bar {
     position: static;
     top: auto;
@@ -3547,6 +3748,20 @@ dialog h3 {
     border-radius: 0;
     box-shadow: none;
     background: transparent;
+    flex: 0 0 auto;
+  }
+
+  .routes-map-download.is-floating {
+    position: static;
+    top: auto;
+    left: auto;
+    width: 100%;
+    border: none;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+    box-shadow: none;
+    background: var(--surface-lcd);
+    padding: 8px 12px;
     flex: 0 0 auto;
   }
 
@@ -3732,8 +3947,25 @@ dialog h3 {
 }
 
 @media (max-width: 640px), (pointer: coarse) {
+  .brand-title {
+    min-height: 44px;
+    margin-block: -6px;
+  }
+
+  .hud-token {
+    min-height: 44px;
+    margin-block: -10px;
+  }
+
+  .route-name-link {
+    min-height: 44px;
+    margin-block: -6px;
+  }
+
   .nav-item,
   .seg-btn,
+  .routes-builder-switches .seg-btn,
+  .route-point-focus,
   .keycap.compact,
   .bezel-btn,
   .routes-map-tools .keycap.compact,
@@ -3755,7 +3987,8 @@ dialog h3 {
   .route-pt-btn,
   .routes-collapse-btn,
   .routes-sheet-collapse-btn,
-  .routes-map-tools .routes-zoom-btn {
+  .routes-map-tools .routes-zoom-btn,
+  .hud-route-stop {
     min-width: 44px;
   }
 
@@ -3909,6 +4142,15 @@ dialog h3 {
   .settings-advanced-body .fields-2col,
   .settings-advanced-body .fields-3col {
     grid-template-columns: 1fr;
+  }
+
+  .remote-qr-block {
+    justify-content: center;
+  }
+
+  .remote-qr-meta {
+    flex-basis: 100%;
+    text-align: center;
   }
 }
 

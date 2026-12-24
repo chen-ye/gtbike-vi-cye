@@ -10,6 +10,21 @@ pub const PLUGIN_UDP_ADDR: &str = "127.0.0.1:47610";
 pub const BRIDGE_UDP_ADDR: &str = "127.0.0.1:47611";
 
 pub const BIKE_MODELS: [&str; 5] = ["tribike", "scorcher", "erode", "cruiser", "bmx"];
+pub const BIKE_WEIGHTS_KG: [f32; 5] = [7.5, 13.5, 11.5, 16.0, 11.0];
+
+pub fn bike_model_name(bike_idx: u8) -> &'static str {
+    BIKE_MODELS
+        .get(bike_idx as usize)
+        .copied()
+        .unwrap_or(BIKE_MODELS[0])
+}
+
+pub fn bike_model_weight_kg(bike_idx: u8) -> f32 {
+    BIKE_WEIGHTS_KG
+        .get(bike_idx as usize)
+        .copied()
+        .unwrap_or(BIKE_WEIGHTS_KG[0])
+}
 
 pub mod cmd_flags {
     pub const ACTIVE: u16 = 1 << 0;
@@ -475,6 +490,25 @@ mod tests {
             tel_flags::decode_bike_idx(0x0F00),
             BIKE_MODELS.len() - 1
         );
+    }
+
+    #[test]
+    fn bike_model_weight_and_name_match_order() {
+        let expected = [
+            (0u8, "tribike", 7.5f32),
+            (1u8, "scorcher", 13.5f32),
+            (2u8, "erode", 11.5f32),
+            (3u8, "cruiser", 16.0f32),
+            (4u8, "bmx", 11.0f32),
+        ];
+        for (idx, name, weight) in expected {
+            assert_eq!(BIKE_MODELS[idx as usize], name);
+            assert_eq!(bike_model_name(idx), name);
+            assert!((bike_model_weight_kg(idx) - weight).abs() < 1e-6);
+        }
+        // Out-of-range index falls back to tribike (index 0).
+        assert_eq!(bike_model_name(99), "tribike");
+        assert!((bike_model_weight_kg(99) - 7.5).abs() < 1e-6);
     }
 
     #[test]

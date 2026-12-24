@@ -513,7 +513,8 @@ pub fn clear_active_session(path: &Path) -> io::Result<()> {
 pub struct PersistedConfig {
     // Player & physics
     pub rider_weight_kg: f32,
-    pub bike_weight_kg: f32,
+    #[serde(default)]
+    pub bike_weight_override_kg: Option<f32>,
     pub ftp_w: f32,
     pub trainer_difficulty_pct: f32,
     pub slope_scale: f32,
@@ -538,7 +539,7 @@ impl Default for PersistedConfig {
     fn default() -> Self {
         Self {
             rider_weight_kg: 75.0,
-            bike_weight_kg: 7.5,
+            bike_weight_override_kg: None,
             ftp_w: 250.0,
             trainer_difficulty_pct: 100.0,
             slope_scale: 0.5,
@@ -563,7 +564,7 @@ impl Default for PersistedConfig {
 #[derive(Debug, Clone, Default)]
 pub struct CliConfigOverrides {
     pub weight: Option<f32>,
-    pub bike_weight: Option<f32>,
+    pub bike_weight_override: Option<f32>,
     pub ftp: Option<f32>,
     pub difficulty: Option<f32>,
     pub slope_scale: Option<f32>,
@@ -582,7 +583,7 @@ impl PersistedConfig {
     /// Clamp numeric fields and validate enum strings after loading from disk or CLI.
     pub fn sanitize(&mut self) {
         self.rider_weight_kg = clamp_finite(self.rider_weight_kg, 30.0, 200.0, 75.0);
-        self.bike_weight_kg = clamp_finite(self.bike_weight_kg, 3.0, 40.0, 7.5);
+        self.bike_weight_override_kg = sanitize_bike_weight_override(self.bike_weight_override_kg);
         self.ftp_w = clamp_finite(self.ftp_w, 50.0, 1000.0, 250.0);
         self.trainer_difficulty_pct = clamp_finite(self.trainer_difficulty_pct, 0.0, 100.0, 100.0);
         self.slope_scale = clamp_finite(self.slope_scale, 0.0, 2.0, 0.5);
@@ -619,8 +620,8 @@ impl PersistedConfig {
         if let Some(v) = cli.weight {
             self.rider_weight_kg = v;
         }
-        if let Some(v) = cli.bike_weight {
-            self.bike_weight_kg = v;
+        if let Some(v) = cli.bike_weight_override {
+            self.bike_weight_override_kg = sanitize_bike_weight_override(Some(v));
         }
         if let Some(v) = cli.ftp {
             self.ftp_w = v;
@@ -671,8 +672,8 @@ impl PersistedConfig {
         if next.rider_weight_kg != prev.rider_weight_kg {
             self.rider_weight_kg = next.rider_weight_kg;
         }
-        if next.bike_weight_kg != prev.bike_weight_kg {
-            self.bike_weight_kg = next.bike_weight_kg;
+        if next.bike_weight_override_kg != prev.bike_weight_override_kg {
+            self.bike_weight_override_kg = next.bike_weight_override_kg;
         }
         if next.ftp_w != prev.ftp_w {
             self.ftp_w = next.ftp_w;
@@ -729,6 +730,13 @@ fn sanitize_filter(opt: &mut Option<String>) {
         .take()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty());
+}
+
+/// Sanitize an optional manual bike weight override: `None` or non-positive/non-finite becomes `None`,
+/// positive finite values clamp to `3.0..=40.0` kg.
+pub fn sanitize_bike_weight_override(v: Option<f32>) -> Option<f32> {
+    v.filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| w.clamp(3.0, 40.0))
 }
 
 fn clamp_finite(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
@@ -833,7 +841,7 @@ mod tests {
 
         let mut disk_cfg = PersistedConfig {
             rider_weight_kg: 82.0,
-            bike_weight_kg: 8.5,
+            bike_weight_override_kg: Some(8.5),
             ftp_w: 290.0,
             trainer_difficulty_pct: 65.0,
             slope_scale: 0.75,
@@ -862,8 +870,25 @@ mod tests {
         assert_eq!(partial.ftp_w, 310.0);
         assert_eq!(partial.units, "imperial");
         assert_eq!(partial.rider_weight_kg, 75.0);
+        assert_eq!(partial.bike_weight_override_kg, None);
         assert_eq!(partial.sterzo_center_deg, 0.0);
         assert_eq!(partial.autopilot_mode, "native_ai");
+
+        // Legacy config.toml containing bike_weight_kg parses cleanly and ignores the unknown key.
+        write_atomic(&cfg_path, b"bike_weight_kg = 9.2\nftp_w = 270.0\n").unwrap();
+        let legacy = load_config(&cfg_path).unwrap().expect("legacy exists");
+        assert_eq!(legacy.bike_weight_override_kg, None);
+        assert_eq!(legacy.ftp_w, 270.0);
+
+        // bike_weight_override_kg sanitizes positive finite to 3..=40, non-positive/non-finite to None.
+        assert_eq!(sanitize_bike_weight_override(None), None);
+        assert_eq!(sanitize_bike_weight_override(Some(0.0)), None);
+        assert_eq!(sanitize_bike_weight_override(Some(-4.0)), None);
+        assert_eq!(sanitize_bike_weight_override(Some(f32::NAN)), None);
+        assert_eq!(sanitize_bike_weight_override(Some(f32::INFINITY)), None);
+        assert_eq!(sanitize_bike_weight_override(Some(1.5)), Some(3.0));
+        assert_eq!(sanitize_bike_weight_override(Some(99.0)), Some(40.0));
+        assert_eq!(sanitize_bike_weight_override(Some(8.25)), Some(8.25));
 
         // Verify sterzo_center_deg sanitizes finite and clamps to -45.0..=45.0.
         let mut clamp_cfg = PersistedConfig {
@@ -1129,7 +1154,7 @@ mod tests {
             mock_grade_override: false,
             mock_grade_pct: 0.0,
             rider_weight_kg: effective.rider_weight_kg,
-            bike_weight_kg: effective.bike_weight_kg,
+            bike_weight_override_kg: effective.bike_weight_override_kg,
             ftp_w: effective.ftp_w,
             trainer_difficulty_pct: effective.trainer_difficulty_pct,
             slope_scale: effective.slope_scale,

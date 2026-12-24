@@ -766,7 +766,7 @@ mod tests {
             mock_grade_override: false,
             mock_grade_pct: 0.0,
             rider_weight_kg: 75.0,
-            bike_weight_kg: 7.5,
+            bike_weight_override_kg: None,
             ftp_w: 250.0,
             trainer_difficulty_pct: 100.0,
             slope_scale: 0.5,

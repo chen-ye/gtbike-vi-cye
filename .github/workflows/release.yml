@@ -56,8 +56,8 @@ jobs:
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Build release bridge and plugin
-        run: cargo build --release -p gtbikevi-bridge -p gtbikevi-plugin
+      - name: Build release bridge, plugin, and desktop app
+        run: cargo build --release -p gtbikevi-bridge -p gtbikevi-plugin -p gtbikevi-desktop
 
       - name: Install web dependencies
         working-directory: web
@@ -79,6 +79,7 @@ jobs:
           # Copy compiled Windows binaries
           Copy-Item -LiteralPath "target\release\gtbikevi_plugin.dll" -Destination (Join-Path $stage "GTBikeVI.asi") -Force
           Copy-Item -LiteralPath "target\release\gtbikevi-bridge.exe" -Destination (Join-Path $stage "gtbikevi-bridge.exe") -Force
+          Copy-Item -LiteralPath "target\release\GTBikeVI.exe" -Destination (Join-Path $stage "GTBikeVI.exe") -Force
 
           # Copy Web UI static assets
           Copy-Item -LiteralPath "web\index.html" -Destination (Join-Path $stage "web\index.html") -Force

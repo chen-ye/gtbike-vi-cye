@@ -12,7 +12,7 @@
  * @property {boolean} mock_grade_override
  * @property {number} mock_grade_pct
  * @property {number} rider_weight_kg
- * @property {number} bike_weight_kg
+ * @property {number | null} [bike_weight_override_kg]
  * @property {number} ftp_w
  * @property {number} trainer_difficulty_pct
  * @property {number} slope_scale
@@ -199,11 +199,22 @@
  */
 
 /**
+ * @typedef {Object} RemoteTunnelStatus
+ * @property {'off' | 'installing' | 'starting' | 'running' | 'error'} state
+ * @property {string | null} [public_url]
+ * @property {string | null} [connect_url]
+ * @property {string | null} [error]
+ */
+
+/**
  * @typedef {Object} MapConfig
  * @property {boolean} graph_loaded
+ * @property {boolean} [graph_loading]
  * @property {number} graph_nodes
  * @property {boolean} has_basemap
  * @property {boolean} [has_road_meta]
+ * @property {'idle' | 'syncing' | 'error'} [map_sync_status]
+ * @property {string | null} [map_sync_error]
  * @property {Record<string, string>} [tile_versions]
  * @property {Array<{ name?: string; x?: number; y?: number }>} [regions]
  */
@@ -287,13 +298,17 @@
  * @property {ActiveRouteSummary | null} [active_route]
  * @property {HistorySample[]} [history]
  * @property {string | null} [config_path]
+ * @property {boolean} [config_exists]
+ * @property {number} [effective_bike_weight_kg]
+ * @property {string} [active_bike_name]
+ * @property {RemoteTunnelStatus} [remote_tunnel]
  * @property {boolean} [session_resumed]
  * @property {[number, number, number] | null} [last_ride_pos]
  * @property {ControlState} control
  */
 
 /**
- * @typedef {'save_gpx' | 'reset_ride' | 'zero_sterzo' | 'spawn_bike' | 'cycle_bike' | 'select_bike' | 'toggle_override' | 'toggle_autopilot' | 'toggle_hud' | 'set_hud_mode'} BridgeAction
+ * @typedef {'save_gpx' | 'reset_ride' | 'zero_sterzo' | 'spawn_bike' | 'cycle_bike' | 'select_bike' | 'toggle_override' | 'toggle_autopilot' | 'toggle_hud' | 'set_hud_mode' | 'confirm_profile'} BridgeAction
  */
 
 export class BridgeClient extends EventTarget {
@@ -485,6 +500,48 @@ export class BridgeClient extends EventTarget {
       throw new Error(msg);
     }
     return /** @type {T} */ (data);
+  }
+
+  /**
+   * Confirm the first-run rider profile and persist config.toml.
+   * Uses the active WebSocket when open so ordering after control patches is guaranteed;
+   * falls back to POST /api/config/confirm when disconnected.
+   * @returns {Promise<{ ok?: boolean }>}
+   */
+  confirmProfile() {
+    if (this.#ws?.readyState === WebSocket.OPEN) {
+      this.#ws.send(JSON.stringify({ type: 'action', action: 'confirm_profile' }));
+      return Promise.resolve({ ok: true });
+    }
+    return this.#requestJson('/api/config/confirm', { method: 'POST' });
+  }
+
+  /**
+   * Trigger background download/sync of Leonida road graph assets.
+   * @param {boolean} [force]
+   * @returns {Promise<{ ok?: boolean; status?: string; map_sync_status?: string; error?: string | null }>}
+   */
+  syncMapData(force = false) {
+    return this.#requestJson('/api/map/sync', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ force }),
+    });
+  }
+
+  /** @returns {Promise<RemoteTunnelStatus>} */
+  startTunnel() {
+    return this.#requestJson('/api/tunnel/start', { method: 'POST' });
+  }
+
+  /** @returns {Promise<RemoteTunnelStatus>} */
+  stopTunnel() {
+    return this.#requestJson('/api/tunnel/stop', { method: 'POST' });
+  }
+
+  /** @returns {Promise<RemoteTunnelStatus>} */
+  getTunnelStatus() {
+    return this.#requestJson('/api/tunnel/status');
   }
 
   /** @returns {Promise<MapConfig>} */

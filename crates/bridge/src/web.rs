@@ -4,13 +4,15 @@ use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{DefaultBodyLimit, Path as AxumPath, State};
-use axum::http::{header, StatusCode};
-use axum::response::IntoResponse;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use gtbikevi_physics::{
@@ -31,6 +33,7 @@ use crate::sensors::{
     SimTargetSnapshot, WebBtSensorEvent,
 };
 use crate::storage;
+use crate::tunnel::{TunnelManager, TunnelStatus};
 
 static NEXT_WS_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -48,7 +51,7 @@ pub struct ControlState {
     pub mock_grade_override: bool,
     pub mock_grade_pct: f32,
     pub rider_weight_kg: f32,
-    pub bike_weight_kg: f32,
+    pub bike_weight_override_kg: Option<f32>,
     pub ftp_w: f32,
     pub trainer_difficulty_pct: f32,
     pub slope_scale: f32,
@@ -73,6 +76,13 @@ where
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
+fn deserialize_optional_f32<'de, D>(deserializer: D) -> Result<Option<Option<f32>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<f32>::deserialize(deserializer).map(Some)
+}
+
 fn normalize_filter(raw: Option<String>) -> Option<String> {
     raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
@@ -91,7 +101,8 @@ pub struct ControlPatch {
     pub mock_grade_override: Option<bool>,
     pub mock_grade_pct: Option<f32>,
     pub rider_weight_kg: Option<f32>,
-    pub bike_weight_kg: Option<f32>,
+    #[serde(default, deserialize_with = "deserialize_optional_f32")]
+    pub bike_weight_override_kg: Option<Option<f32>>,
     pub ftp_w: Option<f32>,
     pub trainer_difficulty_pct: Option<f32>,
     pub slope_scale: Option<f32>,
@@ -167,10 +178,13 @@ impl ControlState {
                 self.rider_weight_kg = v.clamp(30.0, 200.0);
             }
         }
-        if let Some(v) = patch.bike_weight_kg {
-            if v.is_finite() {
-                self.bike_weight_kg = v.clamp(3.0, 40.0);
-            }
+        if let Some(v) = patch.bike_weight_override_kg {
+            self.bike_weight_override_kg = match v {
+                None => None,
+                Some(w) if w.is_finite() && w <= 0.0 => None,
+                Some(w) if w.is_finite() => Some(w.clamp(3.0, 40.0)),
+                Some(_) => self.bike_weight_override_kg,
+            };
         }
         if let Some(v) = patch.ftp_w {
             if v.is_finite() {
@@ -260,6 +274,7 @@ pub enum ActionKind {
     ToggleHud,
     SetHudMode,
     RespawnAtLastPos { bike_index: Option<u8> },
+    ConfirmProfile,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -276,6 +291,7 @@ enum ActionWireKind {
     ToggleHud,
     SetHudMode,
     RespawnAtLastPos,
+    ConfirmProfile,
 }
 
 impl ActionWireKind {
@@ -292,6 +308,7 @@ impl ActionWireKind {
             Self::ToggleHud => ActionKind::ToggleHud,
             Self::SetHudMode => ActionKind::SetHudMode,
             Self::RespawnAtLastPos => ActionKind::RespawnAtLastPos { bike_index },
+            Self::ConfirmProfile => ActionKind::ConfirmProfile,
         }
     }
 }
@@ -320,7 +337,9 @@ pub struct UiSnapshot {
     pub show_hud: bool,
     pub hud_mode: String,
     pub bike_model: String,
+    pub active_bike_name: String,
     pub bike_index: usize,
+    pub effective_bike_weight_kg: f32,
     pub pipe_connected: bool,
     pub trainer_connected: bool,
     pub sterzo_connected: bool,
@@ -348,6 +367,8 @@ pub struct UiSnapshot {
     pub last_saved_gpx: Option<String>,
     pub last_ride_pos: Option<[f32; 3]>,
     pub config_path: Option<String>,
+    pub config_exists: bool,
+    pub remote_tunnel: TunnelStatus,
     pub session_resumed: bool,
     pub pos_x: f32,
     pub pos_y: f32,
@@ -368,6 +389,10 @@ pub struct WebState {
     pub ws_clients_count: Arc<AtomicUsize>,
     pub route_manager: Arc<RwLock<RouteManager>>,
     pub route_notify: Arc<Notify>,
+    pub persist_enabled: bool,
+    pub tunnel_manager: Arc<TunnelManager>,
+    pub tunnel_bin_dir: Option<PathBuf>,
+    pub local_web_port: Arc<AtomicU16>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -440,7 +465,12 @@ pub fn build_router(web_dir: PathBuf, state: WebState) -> Router {
         .route("/api/state", get(get_state))
         .route("/api/control", post(post_control))
         .route("/api/action", post(post_action))
+        .route("/api/config/confirm", post(post_confirm_config))
+        .route("/api/tunnel/status", get(get_tunnel_status))
+        .route("/api/tunnel/start", post(post_tunnel_start))
+        .route("/api/tunnel/stop", post(post_tunnel_stop))
         .route("/api/map/config", get(get_map_config))
+        .route("/api/map/sync", post(post_map_sync))
         .route("/api/map/basemap", get(get_map_basemap))
         .route("/api/map/roads", get(get_map_roads))
         .route("/api/routes", get(get_routes).post(post_save_route))
@@ -461,6 +491,10 @@ pub fn build_router(web_dir: PathBuf, state: WebState) -> Router {
         .route("/api/ride/trail", get(get_ride_trail))
         .route("/ws", get(ws_handler))
         .fallback_service(ServeDir::new(&web_dir))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            tunnel_auth_middleware,
+        ))
         .with_state(state)
 }
 
@@ -469,15 +503,99 @@ pub async fn run_web_server(
     web_dir: PathBuf,
     state: WebState,
 ) -> anyhow::Result<()> {
-    let app = build_router(web_dir.clone(), state);
-
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let bound_addr = listener.local_addr()?;
+    state
+        .local_web_port
+        .store(bound_addr.port(), Ordering::Relaxed);
+    let app = build_router(web_dir.clone(), state);
     eprintln!(
-        "[WEB] UI available at http://{addr} (serving {})",
+        "[WEB] UI available at http://{bound_addr} (serving {})",
         web_dir.display()
     );
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    for i in 0..a.len().max(b.len()) {
+        let ab = a.get(i).copied().unwrap_or(0);
+        let bb = b.get(i).copied().unwrap_or(0);
+        diff |= (ab ^ bb) as usize;
+    }
+    diff == 0
+}
+
+fn is_cloudflare_proxied(headers: &HeaderMap) -> bool {
+    headers.contains_key("cf-connecting-ip") || headers.contains_key("cf-ray")
+}
+
+fn extract_query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    let query = query?;
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn extract_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    for raw in headers.get_all(header::COOKIE).iter() {
+        let Ok(text) = raw.to_str() else {
+            continue;
+        };
+        for part in text.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=') {
+                if k.trim() == name {
+                    return Some(v.trim());
+                }
+            }
+        }
+    }
+    None
+}
+
+async fn tunnel_auth_middleware(
+    State(state): State<WebState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if is_cloudflare_proxied(req.headers()) {
+        if let Some(expected) = state.tunnel_manager.active_token() {
+            let expected_bytes = expected.as_bytes();
+            if let Some(tok) = extract_query_param(req.uri().query(), "token") {
+                if constant_time_eq(tok.as_bytes(), expected_bytes) {
+                    let cookie = format!(
+                        "gtbikevi_session={expected}; HttpOnly; Secure; SameSite=Lax; Path=/"
+                    );
+                    return (
+                        StatusCode::FOUND,
+                        [
+                            (header::LOCATION, "/".to_string()),
+                            (header::SET_COOKIE, cookie),
+                        ],
+                    )
+                        .into_response();
+                }
+            }
+            if let Some(cookie_tok) = extract_cookie(req.headers(), "gtbikevi_session") {
+                if constant_time_eq(cookie_tok.as_bytes(), expected_bytes) {
+                    return next.run(req).await;
+                }
+            }
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+                "Unauthorized",
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
 }
 
 #[derive(Debug, Serialize)]
@@ -486,6 +604,8 @@ struct MapConfigResponse {
     graph_nodes: usize,
     has_basemap: bool,
     has_road_meta: bool,
+    map_sync_status: String,
+    map_sync_error: Option<String>,
     tile_versions: serde_json::Value,
     regions: serde_json::Value,
 }
@@ -511,12 +631,14 @@ fn io_error_status(err: &io::Error) -> StatusCode {
 }
 
 async fn get_map_config(State(state): State<WebState>) -> Json<MapConfigResponse> {
-    let (graph_loaded, graph_nodes, graph_has_meta, map_dir) = {
+    let (graph_loaded, graph_nodes, graph_has_meta, map_sync_status, map_sync_error, map_dir) = {
         let mgr = state.route_manager.read().await;
         (
             mgr.graph_loaded(),
             mgr.graph_nodes(),
             mgr.graph_has_meta(),
+            mgr.map_sync_status.clone(),
+            mgr.map_sync_error.clone(),
             mgr.map_dir.clone(),
         )
     };
@@ -536,9 +658,169 @@ async fn get_map_config(State(state): State<WebState>) -> Json<MapConfigResponse
         graph_nodes,
         has_basemap,
         has_road_meta,
+        map_sync_status,
+        map_sync_error,
         tile_versions,
         regions,
     })
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MapSyncBody {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn post_map_sync(State(state): State<WebState>, body: Bytes) -> impl IntoResponse {
+    let force = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        false
+    } else {
+        match serde_json::from_slice::<MapSyncBody>(&body) {
+            Ok(b) => b.force,
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("invalid request body: {err}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    if !state.persist_enabled {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "map sync is disabled in ephemeral mode (--no-config / --sim-native-ble)"
+            })),
+        )
+            .into_response();
+    }
+
+    let map_dir = {
+        let mut mgr = state.route_manager.write().await;
+        if mgr.map_sync_status == "syncing" {
+            return (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "status": "syncing" })),
+            )
+                .into_response();
+        }
+        mgr.map_sync_status = "syncing".to_string();
+        mgr.map_sync_error = None;
+        mgr.graph_loading = true;
+        mgr.map_dir.clone()
+    };
+
+    let rm = state.route_manager.clone();
+    tokio::task::spawn_blocking(move || match crate::map_sync::sync_map_cache(&map_dir, force) {
+        Ok(report) => {
+            eprintln!(
+                "[MAP] Sync finished (downloaded: {}, skipped: {})",
+                if report.downloaded.is_empty() {
+                    "none".to_string()
+                } else {
+                    report.downloaded.join(", ")
+                },
+                if report.skipped.is_empty() {
+                    "none".to_string()
+                } else {
+                    report.skipped.join(", ")
+                },
+            );
+            match gtbikevi_physics::RoadGraph::load_from_dir(&map_dir) {
+                Ok(graph) => {
+                    let nodes = graph.node_count();
+                    let mut mgr = rm.blocking_write();
+                    mgr.road_graph = Some(Arc::new(graph));
+                    mgr.roads_json_cache = Arc::new(OnceLock::new());
+                    mgr.graph_loading = false;
+                    mgr.map_sync_status = "idle".to_string();
+                    mgr.map_sync_error = None;
+                    eprintln!("[ROUTE] Loaded synced Leonida road graph ({nodes} nodes)");
+                }
+                Err(err) => {
+                    let mut mgr = rm.blocking_write();
+                    mgr.graph_loading = false;
+                    mgr.map_sync_status = "error".to_string();
+                    mgr.map_sync_error = Some(format!("failed to load road graph: {err}"));
+                    eprintln!("[ROUTE] Failed to load synced road graph: {err}");
+                }
+            }
+        }
+        Err(err) => {
+            let mut mgr = rm.blocking_write();
+            mgr.graph_loading = false;
+            mgr.map_sync_status = "error".to_string();
+            mgr.map_sync_error = Some(err.to_string());
+            eprintln!("[MAP] Sync failed: {err}");
+        }
+    });
+
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "status": "syncing" })),
+    )
+        .into_response()
+}
+
+async fn post_confirm_config(State(state): State<WebState>) -> impl IntoResponse {
+    if !state.persist_enabled {
+        return (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true, "config_exists": true })),
+        );
+    }
+    match state
+        .action_tx
+        .send(BridgeAction {
+            kind: ActionKind::ConfirmProfile,
+            arg: 0,
+        })
+        .await
+    {
+        Ok(()) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "ok": true })),
+        ),
+        Err(_) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "ok": false, "error": "bridge loop closed" })),
+        ),
+    }
+}
+
+async fn get_tunnel_status(State(state): State<WebState>) -> Json<TunnelStatus> {
+    Json(state.tunnel_manager.status())
+}
+
+async fn post_tunnel_start(State(state): State<WebState>) -> impl IntoResponse {
+    if !state.persist_enabled {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "remote tunnel is disabled in ephemeral mode (--no-config / --sim-native-ble)"
+            })),
+        )
+            .into_response();
+    }
+    let port = state.local_web_port.load(Ordering::Relaxed);
+    match state
+        .tunnel_manager
+        .start(port, state.tunnel_bin_dir.clone())
+    {
+        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err })),
+        )
+            .into_response(),
+    }
+}
+
+async fn post_tunnel_stop(State(state): State<WebState>) -> Json<TunnelStatus> {
+    state.tunnel_manager.stop();
+    Json(state.tunnel_manager.status())
 }
 
 const EMPTY_ROADS_JSON: &str = r#"{"has_meta":false,"classes":["paved","highway","dirt","tunnel","rail"],"lines":{"paved":[],"highway":[],"dirt":[],"tunnel":[],"rail":[]}}"#;
@@ -1387,7 +1669,7 @@ mod tests {
             mock_grade_override: false,
             mock_grade_pct: 0.0,
             rider_weight_kg: 75.0,
-            bike_weight_kg: 7.5,
+            bike_weight_override_kg: None,
             ftp_w: 250.0,
             trainer_difficulty_pct: 100.0,
             slope_scale: 0.5,
@@ -1638,21 +1920,26 @@ mod tests {
         }
     }
 
-    async fn http_req_with_headers(
+    async fn http_req_with_extra_headers(
         addr: SocketAddr,
         method: &str,
         path: &str,
         body: Option<&str>,
+        extra_headers: &[(&str, &str)],
     ) -> (u16, String, String) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let mut extras = String::new();
+        for (k, v) in extra_headers {
+            extras.push_str(&format!("{k}: {v}\r\n"));
+        }
         let req = match body {
             Some(b) => format!(
-                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{extras}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
                 b.len()
             ),
             None => format!(
-                "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{extras}Connection: close\r\n\r\n"
             ),
         };
         stream.write_all(req.as_bytes()).await.unwrap();
@@ -1670,6 +1957,15 @@ mod tests {
             .parse()
             .unwrap();
         (status, head.to_string(), resp_body.to_string())
+    }
+
+    async fn http_req_with_headers(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> (u16, String, String) {
+        http_req_with_extra_headers(addr, method, path, body, &[]).await
     }
 
     async fn http_req(
@@ -1694,7 +1990,9 @@ mod tests {
             show_hud: true,
             hud_mode: "full".to_string(),
             bike_model: "tribike".to_string(),
+            active_bike_name: "tribike".to_string(),
             bike_index: 0,
+            effective_bike_weight_kg: 7.5,
             pipe_connected: false,
             trainer_connected: false,
             sterzo_connected: false,
@@ -1722,6 +2020,8 @@ mod tests {
             last_saved_gpx: None,
             last_ride_pos: None,
             config_path: None,
+            config_exists: true,
+            remote_tunnel: TunnelStatus::default(),
             session_resumed: false,
             pos_x: 0.0,
             pos_y: 0.0,
@@ -1750,6 +2050,10 @@ mod tests {
             ws_clients_count: Arc::new(AtomicUsize::new(0)),
             route_manager: Arc::new(RwLock::new(mgr)),
             route_notify: Arc::new(Notify::new()),
+            persist_enabled: false,
+            tunnel_manager: Arc::new(TunnelManager::new()),
+            tunnel_bin_dir: None,
+            local_web_port: Arc::new(AtomicU16::new(47612)),
         }
     }
 
@@ -1773,6 +2077,8 @@ mod tests {
         assert_eq!(cfg["graph_loaded"], false);
         assert_eq!(cfg["has_basemap"], false);
         assert_eq!(cfg["has_road_meta"], false);
+        assert_eq!(cfg["map_sync_status"], "idle");
+        assert!(cfg["map_sync_error"].is_null());
         assert_eq!(cfg["tile_versions"]["latest"], "v4");
 
         // GET /api/map/roads returns empty 5-class payload with Cache-Control when absent.
@@ -2056,5 +2362,256 @@ mod tests {
         assert!(miss_snap.surface.is_empty());
 
         server.abort();
+    }
+
+    #[test]
+    fn apply_patch_handles_bike_weight_override_clearing_and_clamping() {
+        let mut ctrl = default_ctrl();
+        assert_eq!(ctrl.bike_weight_override_kg, None);
+
+        // Absent field leaves existing override untouched.
+        let p: ControlPatch = serde_json::from_str(r#"{"bike_weight_override_kg":8.5}"#).unwrap();
+        ctrl.apply_patch(p);
+        assert_eq!(ctrl.bike_weight_override_kg, Some(8.5));
+
+        let p: ControlPatch = serde_json::from_str(r#"{"ftp_w":260}"#).unwrap();
+        ctrl.apply_patch(p);
+        assert_eq!(ctrl.bike_weight_override_kg, Some(8.5));
+
+        // Positive finite values clamp to 3.0..=40.0.
+        let p: ControlPatch = serde_json::from_str(r#"{"bike_weight_override_kg":1.2}"#).unwrap();
+        ctrl.apply_patch(p);
+        assert_eq!(ctrl.bike_weight_override_kg, Some(3.0));
+
+        let p: ControlPatch = serde_json::from_str(r#"{"bike_weight_override_kg":55.0}"#).unwrap();
+        ctrl.apply_patch(p);
+        assert_eq!(ctrl.bike_weight_override_kg, Some(40.0));
+
+        // 0 or negative clears override to None.
+        let p: ControlPatch = serde_json::from_str(r#"{"bike_weight_override_kg":0}"#).unwrap();
+        ctrl.apply_patch(p);
+        assert_eq!(ctrl.bike_weight_override_kg, None);
+
+        let p: ControlPatch = serde_json::from_str(r#"{"bike_weight_override_kg":9.0}"#).unwrap();
+        ctrl.apply_patch(p);
+        assert_eq!(ctrl.bike_weight_override_kg, Some(9.0));
+
+        let p: ControlPatch = serde_json::from_str(r#"{"bike_weight_override_kg":-3.5}"#).unwrap();
+        ctrl.apply_patch(p);
+        assert_eq!(ctrl.bike_weight_override_kg, None);
+
+        // JSON null clears override to None.
+        let p: ControlPatch = serde_json::from_str(r#"{"bike_weight_override_kg":10.5}"#).unwrap();
+        ctrl.apply_patch(p);
+        assert_eq!(ctrl.bike_weight_override_kg, Some(10.5));
+
+        let p: ControlPatch = serde_json::from_str(r#"{"bike_weight_override_kg":null}"#).unwrap();
+        ctrl.apply_patch(p);
+        assert_eq!(ctrl.bike_weight_override_kg, None);
+
+        // Non-finite values are ignored.
+        ctrl.apply_patch(ControlPatch {
+            bike_weight_override_kg: Some(Some(12.0)),
+            ..Default::default()
+        });
+        ctrl.apply_patch(ControlPatch {
+            bike_weight_override_kg: Some(Some(f32::NAN)),
+            ..Default::default()
+        });
+        assert_eq!(ctrl.bike_weight_override_kg, Some(12.0));
+    }
+
+    #[test]
+    fn ws_inbound_deserializes_confirm_profile_action() {
+        let msg: WsInbound =
+            serde_json::from_str(r#"{"type":"action","action":"confirm_profile"}"#)
+                .expect("valid confirm_profile action");
+        match msg {
+            WsInbound::Action {
+                action, bike_index, ..
+            } => {
+                assert_eq!(action.into_action_kind(bike_index), ActionKind::ConfirmProfile);
+            }
+            other => panic!("expected WsInbound::Action, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn tunnel_auth_middleware_enforces_token_and_cookie_for_cf_requests() {
+        let state = make_test_web_state(
+            PathBuf::from("nonexistent-map-dir"),
+            PathBuf::from("nonexistent-out-dir"),
+        );
+        let secret = "0123456789abcdef0123456789abcdef";
+        state.tunnel_manager.set_token_for_test(Some(secret.to_string()));
+
+        let app = build_router(PathBuf::from("."), state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // Local / LAN / Tailscale request (no Cloudflare headers) bypasses auth completely.
+        let (status, _, body) = http_req_with_extra_headers(
+            addr,
+            "GET",
+            "/api/state",
+            None,
+            &[("X-Tailscale-User", "rider")],
+        )
+        .await;
+        assert_eq!(status, 200);
+        let snap: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(snap["effective_bike_weight_kg"], 7.5);
+        assert_eq!(snap["active_bike_name"], "tribike");
+        assert_eq!(snap["config_exists"], true);
+
+        // Cloudflare-proxied request without token or cookie -> 401 Unauthorized.
+        let (status, _, body) = http_req_with_extra_headers(
+            addr,
+            "GET",
+            "/api/state",
+            None,
+            &[("Cf-Connecting-Ip", "203.0.113.10")],
+        )
+        .await;
+        assert_eq!(status, 401);
+        assert_eq!(body, "Unauthorized");
+
+        // CF-Ray header alone also triggers auth.
+        let (status, _, _) = http_req_with_extra_headers(
+            addr,
+            "GET",
+            "/api/state",
+            None,
+            &[("CF-Ray", "deadbeef-SJC")],
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // Wrong ?token= -> 401.
+        let (status, _, _) = http_req_with_extra_headers(
+            addr,
+            "GET",
+            "/?token=wrongtoken",
+            None,
+            &[("Cf-Connecting-Ip", "203.0.113.10")],
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // Matching ?token= -> 302 redirect to / with HttpOnly; Secure; SameSite=Lax cookie.
+        let (status, headers, _) = http_req_with_extra_headers(
+            addr,
+            "GET",
+            &format!("/?token={secret}"),
+            None,
+            &[("Cf-Connecting-Ip", "203.0.113.10")],
+        )
+        .await;
+        assert_eq!(status, 302);
+        let lower_headers = headers.to_ascii_lowercase();
+        assert!(lower_headers.contains("location: /"), "headers: {headers}");
+        assert!(
+            lower_headers.contains(&format!(
+                "set-cookie: gtbikevi_session={secret}; httponly; secure; samesite=lax; path=/"
+            )),
+            "headers: {headers}"
+        );
+
+        // Matching session cookie -> passes straight through to API.
+        let (status, _, _) = http_req_with_extra_headers(
+            addr,
+            "GET",
+            "/api/state",
+            None,
+            &[
+                ("Cf-Connecting-Ip", "203.0.113.10"),
+                ("Cookie", &format!("other=1; gtbikevi_session={secret}")),
+            ],
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // Wrong session cookie -> 401.
+        let (status, _, _) = http_req_with_extra_headers(
+            addr,
+            "GET",
+            "/api/state",
+            None,
+            &[
+                ("CF-Ray", "deadbeef-SJC"),
+                ("Cookie", "gtbikevi_session=bad"),
+            ],
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn map_sync_tunnel_and_confirm_endpoints_respect_ephemeral_and_guards() {
+        let mut state = make_test_web_state(
+            PathBuf::from("nonexistent-map-dir"),
+            PathBuf::from("nonexistent-out-dir"),
+        );
+        // Ephemeral mode (--no-config / --sim-native-ble): persist_enabled = false.
+        let app = build_router(PathBuf::from("."), state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (status, _) = http_req(addr, "POST", "/api/map/sync", None).await;
+        assert_eq!(status, 400);
+
+        let (status, _) = http_req(addr, "POST", "/api/tunnel/start", None).await;
+        assert_eq!(status, 400);
+
+        let (status, body) = http_req(addr, "GET", "/api/tunnel/status", None).await;
+        assert_eq!(status, 200);
+        let t: TunnelStatus = serde_json::from_str(&body).unwrap();
+        assert_eq!(t.state, "off");
+
+        let (status, body) = http_req(addr, "POST", "/api/tunnel/stop", None).await;
+        assert_eq!(status, 200);
+        let t: TunnelStatus = serde_json::from_str(&body).unwrap();
+        assert_eq!(t.state, "off");
+
+        let (status, body) = http_req(addr, "POST", "/api/config/confirm", None).await;
+        assert_eq!(status, 200);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["config_exists"], true);
+
+        server.abort();
+
+        // When persist_enabled = true and already syncing, POST /api/map/sync returns 202 without spawning another.
+        let (action_tx, mut action_rx) = mpsc::channel(8);
+        state.persist_enabled = true;
+        state.action_tx = action_tx;
+        state.route_manager.write().await.map_sync_status = "syncing".to_string();
+
+        let app2 = build_router(PathBuf::from("."), state);
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            axum::serve(listener2, app2).await.unwrap();
+        });
+
+        let (status, body) = http_req(addr2, "POST", "/api/map/sync", Some(r#"{"force":true}"#)).await;
+        assert_eq!(status, 202);
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["status"], "syncing");
+
+        let (status, _) = http_req(addr2, "POST", "/api/config/confirm", None).await;
+        assert_eq!(status, 200);
+        let act = action_rx.try_recv().expect("ConfirmProfile action sent");
+        assert_eq!(act.kind, ActionKind::ConfirmProfile);
+
+        server2.abort();
     }
 }
