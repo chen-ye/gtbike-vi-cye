@@ -1,0 +1,153 @@
+:root {
+  color-scheme: dark;
+
+  /* Hardware Surfaces (matte carbon chassis -> anodized bezel -> recessed LCD) */
+  --bg: #0e1116;
+  --shell-top: #1d222b;
+  --shell-bot: #12161c;
+  --surface: #161a21;
+  --surface-2: #1f2530;
+  --surface-hover: #28303e;
+  --surface-lcd: #0a0e14;
+  --chart-bg: #0e141d;
+  --border: #262e3a;
+  --border-strong: #384355;
+  --lcd-border: #1b222e;
+  --lcd-divider: rgba(255, 255, 255, 0.085);
+  --bevel-top: rgba(255, 255, 255, 0.06);
+
+  /* Text Hierarchy (WCAG AA >= 6:1 on dark chassis & recessed LCD) */
+  --text: #f8fafc;
+  --text-secondary: #cbd5e1;
+  --muted: #94a3b8;
+  --label: #94a3b8;
+  --dim: #94a3b8;
+
+  /* Quiet-Dark Hardware Interactive Tokens */
+  --key-primary-bg: #e6edf3;
+  --key-primary-hover: #f8fafc;
+  --key-primary-text: #0b0f15;
+  --btn-bg: #1b2028;
+  --btn-hover: #222834;
+  --btn-active: #13171e;
+  --btn-border: #2e3746;
+  --btn-border-hover: #475569;
+  --btn-border-active: #262e3b;
+  --btn-selected-bg: #222730;
+  --btn-selected-hover: #282e39;
+  --btn-selected-border: #3a4354;
+  --btn-primary-bg: #1e334a;
+  --btn-primary-hover: #26415e;
+  --btn-primary-active: #162638;
+  --btn-primary-border: #38bdf8;
+  --btn-primary-border-hover: #7dd3fc;
+  --btn-primary-text: #f8fafc;
+  --btn-disabled-bg: #171c24;
+  --bezel-btn-top: #212733;
+  --bezel-btn-bot: #171c24;
+  --bezel-btn-hover-top: #272e3c;
+  --bezel-btn-hover-bot: #1c222c;
+  --bezel-btn-hover-border: #414e63;
+  --bezel-btn-pressed-top: #252c39;
+  --bezel-btn-pressed-bot: #1a202a;
+  --bezel-btn-pressed-border: #3f4b5e;
+  --bezel-btn-active-bg: #12161d;
+  --bezel-btn-active-border: #252d3a;
+  --danger-bg: #1f161a;
+  --danger-hover: #2a191f;
+  --danger-active: #161013;
+  --danger-border: rgba(239, 68, 68, 0.36);
+  --danger-border-hover: rgba(239, 68, 68, 0.62);
+  --danger-armed-bg: #dc2626;
+  --danger-armed-hover: #b91c1c;
+  --danger-armed-active: #991b1b;
+  --danger-armed-border: #ef4444;
+  --danger-armed-border-hover: #f87171;
+  --border-bezel: #2f3848;
+  --border-sep: #2e3746;
+  --card-glass: rgba(16, 20, 27, 0.92);
+  --scrim-dark: rgba(10, 14, 20, 0.82);
+  --day-card-glass: rgba(244, 241, 234, 0.94);
+  --day-card-border: rgba(15, 23, 42, 0.16);
+  --day-card-ink: #1e293b;
+  --day-card-muted: #475569;
+  --day-divider: rgba(15, 23, 42, 0.14);
+  --day-danger: #b91c1c;
+  --day-shadow: 0 8px 20px rgba(15, 23, 42, 0.18);
+  --day-close-hover: rgba(15, 23, 42, 0.08);
+  --focus-ring: #7dd3fc;
+
+  /* Semantic-Only Telemetry Accents (matched to crates/plugin/src/charts.rs + hud.rs) */
+  --sky: #38bdf8;
+  --sky-text: #7dd3fc;
+  --sky-soft: rgba(56, 189, 248, 0.14);
+  --sky-border: rgba(56, 189, 248, 0.42);
+  --green: #22c55e;
+  --green-text: #86efac;
+  --green-soft: rgba(34, 197, 94, 0.14);
+  --green-border: rgba(34, 197, 94, 0.42);
+  --amber: #f59e0b;
+  --amber-text: #fcd34d;
+  --amber-soft: rgba(245, 158, 11, 0.15);
+  --amber-border: rgba(245, 158, 11, 0.45);
+  --red: #ef4444;
+  --red-text: #fca5a5;
+  --red-soft: rgba(239, 68, 68, 0.14);
+  --red-border: rgba(239, 68, 68, 0.42);
+  --hr-coral: #fda4af;
+  --hr-trace: #fb7185;
+  --qr-paper: #ffffff;
+  --qr-ink: #000000;
+
+  /* 4px spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* Hardware Radii */
+  --radius-bezel: 14px;
+  --radius: 10px;
+  --radius-sm: 7px;
+  --radius-pill: 999px;
+
+  /* Fixed rem type scale */
+  --text-2xs: 0.6875rem;
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.9375rem;
+  --text-md: 1rem;
+  --text-lg: 1.375rem;
+  --text-xl: 1.875rem;
+  --text-hero: 2.5rem;
+
+  /* Typography */
+  --font-display: "Bahnschrift", "DIN Alternate", "Barlow Condensed", "Segoe UI", system-ui,
+    sans-serif;
+  --font-sans: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "Cascadia Mono", "Consolas", ui-monospace, monospace;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+  --dur-fast: 130ms;
+  --dur-med: 190ms;
+
+  /* Control height */
+  --track-bg: #141820;
+  --slate-muted: #64748b;
+  --red-pale: #fecaca;
+  --menu-btn-hover-bg: #18202c;
+  --surface-grad-top: #191e27;
+  --input-border: #2b3545;
+  --sheet-bg: #10141b;
+  --control-h: 34px;
+}
+
+@media (max-width: 640px), (pointer: coarse) {
+  :root {
+    --control-h: 44px;
+  }
+}

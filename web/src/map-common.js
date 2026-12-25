@@ -24,6 +24,408 @@ export const EMPTY_LINE_FC = { type: 'FeatureCollection', features: [] };
 /** @type {GeoJSON.FeatureCollection<GeoJSON.Point>} */
 export const EMPTY_POINT_FC = { type: 'FeatureCollection', features: [] };
 
+export const MAP_GLYPHS_URL = '/assets/glyphs/{fontstack}/{range}.pbf';
+export const MAP_FONT_REGULAR = 'Noto Sans Regular';
+export const MAP_FONT_BOLD = 'Noto Sans Bold';
+export const MAP_ATTRIBUTION_TEXT = 'Map data: GTAVIMap · Open GTA 6 Map (CC BY 4.0)';
+export const MAP_ATTRIBUTION_COMPACT = 'GTAVIMap · Open GTA 6 Map (CC BY 4.0)';
+export const MAP_CDN_BASE = 'https://map-tiles.b-cdn.net/';
+
+/**
+ * Normalize relative `media/gtavi/*.webp` landmark screenshot paths to the verified CDN host.
+ * @param {string | undefined | null} raw
+ * @returns {string}
+ */
+export function normalizeLandmarkScreenshotUrl(raw) {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `${MAP_CDN_BASE}${trimmed.replace(/^\/+/, '')}`;
+}
+
+/**
+ * Shared MapLibre symbol layers for `regions.json`, respecting per-marker `minZoom`/`maxZoom`
+ * without using invalid `['zoom']` filter expressions.
+ * @param {'night' | 'day'} theme
+ * @param {{ subtle?: boolean }} [opts]
+ * @returns {import('maplibre-gl').SymbolLayerSpecification[]}
+ */
+export function buildRegionSymbolLayers(theme, opts = {}) {
+  const isDay = theme === 'day';
+  const subtle = Boolean(opts.subtle);
+  const textColor = isDay ? '#0f172a' : subtle ? '#94a3b8' : '#cbd5e1';
+  const haloColor = isDay ? 'rgba(248, 246, 240, 0.96)' : 'rgba(10, 14, 20, 0.92)';
+  const haloWidth = isDay ? 2.0 : 1.5;
+  const majorOpacity = isDay ? 0.95 : subtle ? 0.72 : 0.92;
+  const regionalOpacity = isDay ? 0.95 : subtle ? 0.65 : 0.86;
+  const localOpacity = isDay ? 0.9 : subtle ? 0.58 : 0.78;
+
+  /** @type {Array<{ id: string; filter: import('maplibre-gl').FilterSpecification; minzoom: number; maxzoom: number; size: number; bold: boolean; transform: 'none' | 'uppercase'; spacing: number; opacity: number }>} */
+  const bands = [
+    {
+      id: 'region-labels-t0',
+      filter: ['==', ['get', 'tier'], 0],
+      minzoom: 8,
+      maxzoom: 9.5,
+      size: subtle ? 14 : 17,
+      bold: true,
+      transform: 'uppercase',
+      spacing: 0.14,
+      opacity: majorOpacity,
+    },
+    {
+      id: 'region-labels-t1-z8',
+      filter: ['all', ['==', ['get', 'tier'], 1], ['<=', ['get', 'minZoom'], 8]],
+      minzoom: 8,
+      maxzoom: 16,
+      size: subtle ? 12 : 14,
+      bold: true,
+      transform: 'none',
+      spacing: 0.04,
+      opacity: majorOpacity,
+    },
+    {
+      id: 'region-labels-t1-z9',
+      filter: ['all', ['==', ['get', 'tier'], 1], ['>=', ['get', 'minZoom'], 9]],
+      minzoom: 9,
+      maxzoom: 16,
+      size: subtle ? 11.5 : 13.5,
+      bold: true,
+      transform: 'none',
+      spacing: 0.03,
+      opacity: majorOpacity,
+    },
+    {
+      id: 'region-labels-t2-z9',
+      filter: ['all', ['==', ['get', 'tier'], 2], ['<=', ['get', 'minZoom'], 9]],
+      minzoom: 9,
+      maxzoom: 11.5,
+      size: 12,
+      bold: false,
+      transform: 'none',
+      spacing: 0.02,
+      opacity: regionalOpacity,
+    },
+    {
+      id: 'region-labels-t2-z10',
+      filter: ['all', ['==', ['get', 'tier'], 2], ['==', ['get', 'minZoom'], 10]],
+      minzoom: 10,
+      maxzoom: 16,
+      size: 12,
+      bold: false,
+      transform: 'none',
+      spacing: 0.02,
+      opacity: regionalOpacity,
+    },
+    {
+      id: 'region-labels-t2-z11',
+      filter: ['all', ['==', ['get', 'tier'], 2], ['>=', ['get', 'minZoom'], 11]],
+      minzoom: 11,
+      maxzoom: 16,
+      size: 12,
+      bold: false,
+      transform: 'none',
+      spacing: 0.02,
+      opacity: regionalOpacity,
+    },
+    {
+      id: 'region-labels-t3-z10',
+      filter: ['all', ['==', ['get', 'tier'], 3], ['<=', ['get', 'minZoom'], 11]],
+      minzoom: 10,
+      maxzoom: 16,
+      size: 11,
+      bold: false,
+      transform: 'none',
+      spacing: 0.01,
+      opacity: localOpacity,
+    },
+    {
+      id: 'region-labels-t3-z12',
+      filter: ['all', ['==', ['get', 'tier'], 3], ['==', ['get', 'minZoom'], 12]],
+      minzoom: 12,
+      maxzoom: 16,
+      size: 11,
+      bold: false,
+      transform: 'none',
+      spacing: 0.01,
+      opacity: localOpacity,
+    },
+    {
+      id: 'region-labels-t3-z13',
+      filter: ['all', ['==', ['get', 'tier'], 3], ['>=', ['get', 'minZoom'], 13]],
+      minzoom: 13,
+      maxzoom: 16,
+      size: 11,
+      bold: false,
+      transform: 'none',
+      spacing: 0.01,
+      opacity: localOpacity,
+    },
+  ];
+
+  return bands.map((b) => ({
+    id: b.id,
+    type: 'symbol',
+    source: 'region-labels',
+    filter: b.filter,
+    minzoom: b.minzoom,
+    maxzoom: b.maxzoom,
+    layout: {
+      'text-field': ['get', 'title'],
+      'text-font': [b.bold ? MAP_FONT_BOLD : MAP_FONT_REGULAR],
+      'text-size': b.size,
+      'text-transform': b.transform,
+      'text-letter-spacing': b.spacing,
+      'text-padding': 6,
+      'text-max-width': 9,
+      'symbol-sort-key': ['get', 'tier'],
+    },
+    paint: {
+      'text-color': textColor,
+      'text-opacity': b.opacity,
+      'text-halo-color': haloColor,
+      'text-halo-width': haloWidth,
+      'text-halo-blur': 0.5,
+    },
+  }));
+}
+
+/**
+ * Shared MapLibre symbol layer for highway shields (`I-97`, `US-1`, etc.).
+ * @param {'night' | 'day'} theme
+ * @param {{ subtle?: boolean }} [opts]
+ * @returns {import('maplibre-gl').SymbolLayerSpecification}
+ */
+export function buildShieldSymbolLayer(theme, opts = {}) {
+  const isDay = theme === 'day';
+  const subtle = Boolean(opts.subtle);
+  return {
+    id: 'highway-shields-labels',
+    type: 'symbol',
+    source: 'highway-shields',
+    minzoom: 10,
+    maxzoom: 15,
+    layout: {
+      'text-field': ['get', 'ref'],
+      'text-font': [MAP_FONT_BOLD],
+      'text-size': ['interpolate', ['linear'], ['zoom'], 10, 10.5, 13, 12],
+      'text-padding': 6,
+      'text-letter-spacing': 0.03,
+      'symbol-sort-key': ['match', ['get', 'kind'], 'interstate', 0, 'us', 1, 2],
+    },
+    paint: {
+      'text-color': '#f8fafc',
+      'text-opacity': subtle ? 0.78 : 0.94,
+      'text-halo-color': isDay
+        ? ['match', ['get', 'kind'], 'interstate', '#1e40af', 'us', '#1e293b', '#334155']
+        : ['match', ['get', 'kind'], 'interstate', '#1d4ed8', 'us', '#334155', '#475569'],
+      'text-halo-width': 2.4,
+      'text-halo-blur': 0.25,
+    },
+  };
+}
+
+/** @type {Readonly<Record<string, string>>} */
+export const LANDMARK_CATEGORY_LABELS = Object.freeze({
+  native_waink_landmarks: 'Landmark',
+  native_waink_curiosities: 'Curiosity',
+  native_waink_sculptures: 'Sculpture',
+  native_1010_murals: 'Mural',
+  native_book_swaps: 'Book Swap',
+  challenge_skyscrapers: 'Skyscraper',
+  native_meditations: 'Meditation',
+  native_golf_courses: 'Golf',
+  native_minigolf_venues: 'Minigolf',
+});
+
+/** 4 consolidated visual color buckets for curated scenic landmarks. */
+export const LANDMARK_COLOR_KEY = Object.freeze([
+  { key: 'scenic', label: 'Scenic', color: '#38bdf8' },
+  { key: 'curiosity', label: 'Curiosities', color: '#34d399' },
+  { key: 'culture', label: 'Arts & Culture', color: '#c084fc' },
+  { key: 'recreation', label: 'Recreation', color: '#f59e0b' },
+]);
+
+/** @type {Readonly<Record<string, string>>} */
+export const LANDMARK_CATEGORY_COLORS = Object.freeze({
+  native_waink_landmarks: '#38bdf8',
+  challenge_skyscrapers: '#38bdf8',
+  native_waink_curiosities: '#34d399',
+  native_meditations: '#34d399',
+  native_waink_sculptures: '#c084fc',
+  native_1010_murals: '#c084fc',
+  native_book_swaps: '#c084fc',
+  native_golf_courses: '#f59e0b',
+  native_minigolf_venues: '#f59e0b',
+});
+
+/**
+ * @param {string | undefined | null} category
+ * @returns {string}
+ */
+export function landmarkCategoryLabel(category) {
+  if (!category) return 'Landmark';
+  return LANDMARK_CATEGORY_LABELS[category] ?? 'Landmark';
+}
+
+/**
+ * @param {string | undefined | null} category
+ * @returns {string}
+ */
+export function landmarkCategoryColor(category) {
+  if (!category) return '#38bdf8';
+  return LANDMARK_CATEGORY_COLORS[category] ?? '#38bdf8';
+}
+
+/**
+ * Classify a region marker into display tier:
+ * 0 = Leonida state, 1 = major, 2 = regional, 3 = neighborhood.
+ * @param {import('./client.js').MapRegionMarker} marker
+ * @returns {0 | 1 | 2 | 3}
+ */
+export function regionTier(marker) {
+  if (
+    marker.title === 'Leonida' ||
+    (!marker.importance &&
+      marker.minZoom <= 8 &&
+      typeof marker.maxZoom === 'number' &&
+      marker.maxZoom <= 9.5)
+  ) {
+    return 0;
+  }
+  if (marker.importance === 'major') return 1;
+  if (marker.importance === 'regional') return 2;
+  return 3;
+}
+
+/**
+ * Flatten `regions.json` groups into a clean GeoJSON FeatureCollection for MapLibre symbols.
+ * @param {Array<import('./client.js').MapRegionGroup> | null | undefined} groups
+ * @returns {GeoJSON.FeatureCollection<GeoJSON.Point>}
+ */
+export function buildRegionsGeoJson(groups) {
+  if (!Array.isArray(groups) || groups.length === 0) return EMPTY_POINT_FC;
+  /** @type {Array<GeoJSON.Feature<GeoJSON.Point>>} */
+  const features = [];
+  for (const g of groups) {
+    if (!g || !Array.isArray(g.markers)) continue;
+    for (const m of g.markers) {
+      if (!m || typeof m.title !== 'string' || !Number.isFinite(m.x) || !Number.isFinite(m.y)) {
+        continue;
+      }
+      const tier = regionTier(m);
+      const minZoom = Number.isFinite(m.minZoom)
+        ? m.minZoom
+        : tier === 0
+          ? 8
+          : tier === 1
+            ? 8
+            : tier === 2
+              ? 10
+              : 12;
+      const maxZoom = typeof m.maxZoom === 'number' && Number.isFinite(m.maxZoom) ? m.maxZoom : 18;
+      features.push({
+        type: 'Feature',
+        properties: {
+          title: m.title,
+          tier,
+          minZoom,
+          maxZoom,
+        },
+        geometry: {
+          type: 'Point',
+          coordinates: gameToLngLat(m.x, m.y),
+        },
+      });
+    }
+  }
+  return features.length > 0 ? { type: 'FeatureCollection', features } : EMPTY_POINT_FC;
+}
+
+/**
+ * Convert highway shields into a GeoJSON FeatureCollection for MapLibre symbols.
+ * @param {Array<import('./client.js').MapHighwayShield> | null | undefined} shields
+ * @returns {GeoJSON.FeatureCollection<GeoJSON.Point>}
+ */
+export function buildShieldsGeoJson(shields) {
+  if (!Array.isArray(shields) || shields.length === 0) return EMPTY_POINT_FC;
+  /** @type {Array<GeoJSON.Feature<GeoJSON.Point>>} */
+  const features = [];
+  for (const s of shields) {
+    if (!s || typeof s.ref !== 'string' || !Number.isFinite(s.x) || !Number.isFinite(s.y)) continue;
+    features.push({
+      type: 'Feature',
+      properties: {
+        ref: s.ref,
+        kind: typeof s.kind === 'string' ? s.kind : 'state',
+      },
+      geometry: {
+        type: 'Point',
+        coordinates: gameToLngLat(s.x, s.y),
+      },
+    });
+  }
+  return features.length > 0 ? { type: 'FeatureCollection', features } : EMPTY_POINT_FC;
+}
+
+/**
+ * Convert curated scenic landmarks into a GeoJSON FeatureCollection.
+ * @param {Array<import('./client.js').MapLandmark> | null | undefined} landmarks
+ * @returns {GeoJSON.FeatureCollection<GeoJSON.Point>}
+ */
+export function buildLandmarksGeoJson(landmarks) {
+  if (!Array.isArray(landmarks) || landmarks.length === 0) return EMPTY_POINT_FC;
+  /** @type {Array<GeoJSON.Feature<GeoJSON.Point>>} */
+  const features = [];
+  for (const lm of landmarks) {
+    if (!lm || typeof lm.name !== 'string' || !Number.isFinite(lm.x) || !Number.isFinite(lm.y)) {
+      continue;
+    }
+    features.push({
+      type: 'Feature',
+      properties: {
+        id: lm.id,
+        name: lm.name,
+        category: lm.category,
+        x: lm.x,
+        y: lm.y,
+        z: Number.isFinite(lm.z) ? lm.z : 0,
+        screenshot: typeof lm.screenshot === 'string' ? lm.screenshot : '',
+      },
+      geometry: {
+        type: 'Point',
+        coordinates: gameToLngLat(lm.x, lm.y),
+      },
+    });
+  }
+  return features.length > 0 ? { type: 'FeatureCollection', features } : EMPTY_POINT_FC;
+}
+
+/**
+ * Flatten `regions.json` groups to `tier <= 2` markers for SVG fallback labels.
+ * @param {Array<import('./client.js').MapRegionGroup> | null | undefined} groups
+ * @returns {Array<{ title: string; x: number; y: number; tier: 0 | 1 | 2 }>}
+ */
+export function extractSvgRegionLabels(groups) {
+  if (!Array.isArray(groups) || groups.length === 0) return [];
+  /** @type {Array<{ title: string; x: number; y: number; tier: 0 | 1 | 2 }>} */
+  const out = [];
+  for (const g of groups) {
+    if (!g || !Array.isArray(g.markers)) continue;
+    for (const m of g.markers) {
+      if (!m || typeof m.title !== 'string' || !Number.isFinite(m.x) || !Number.isFinite(m.y)) {
+        continue;
+      }
+      const tier = regionTier(m);
+      if (tier <= 2) {
+        out.push({ title: m.title, x: m.x, y: m.y, tier: /** @type {0 | 1 | 2} */ (tier) });
+      }
+    }
+  }
+  return out;
+}
+
 let pmtilesProtocolRegistered = false;
 
 export function ensurePmtilesProtocol() {

@@ -340,8 +340,9 @@ export class WebBtManager extends EventTarget {
     session.manualDisconnect = true;
 
     if (sensor === 'ftms' && session.controlPoint && session.device?.gatt?.connected) {
+      const cp = session.controlPoint;
       const zeroFrame = encodeFtmsSimParams(0, 0, 0.004, 0.49);
-      writeCharacteristic(session.controlPoint, zeroFrame).catch(() => {});
+      this.#enqueueWrite(sensor, () => writeCharacteristic(cp, zeroFrame)).catch(() => {});
     }
 
     this.#cleanupSession(sensor);

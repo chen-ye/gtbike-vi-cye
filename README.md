@@ -28,7 +28,7 @@ Ride a Bluetooth smart trainer, heart rate monitor, and Elite Sterzo Smart steer
 
 ### 1. Launch and install the plugin
 
-1. Double-click `GTBikeVI.exe` to start in desktop mode (closes to the system tray and zeros trainer grade on quit).
+1. Double-click `GTBikeVI.exe` to start in desktop mode (closes to the system tray and zeros trainer grade on quit). You can enable `Start at Windows login` in `#settings` to launch minimized to the tray.
 2. On a fresh install, set your units, weight, and FTP on the Rider Setup screen.
 3. Open `#settings` and click `Install Plugin` to copy the embedded `GTBikeVI.asi` into VODKA's `mods\` folder.
 4. Launch GTA VI, press `F11` (or open `Menu` -> `Respawn Bike` in `#ride`) to mount a bike, and pedal.
@@ -52,7 +52,7 @@ If a real smart trainer stays connected while FTMS mock mode is active, or if GT
 | Key | Action |
 |---|---|
 | `F11` | Spawn selected bicycle and mount |
-| `F12` | Toggle GTBikeVI physics and steering override on or off |
+| `F12` | Toggle Bike Control (physics and steering override) on or off |
 | `[` | Cycle bicycle model |
 | `]` | Toggle autopilot on or off (requires override on) |
 | `\` | Cycle in-game HUD mode (`Full`, `Compact`, `Minimal`, `Off`) |
@@ -72,7 +72,7 @@ GTBikeVI leaves `F1`–`F3` and `F5`–`F10` unbound for VODKA. `F4` opens ViceM
 </table>
 
 - Browse live rides and active routes in `View` mode; click `New Route` or `Edit` to drop anchors, drag pins, or drag legs along roads.
-- Toggle `Roads` for the road surface overlay (highway, paved, dirt, tunnel, rail) and inspect elevation and surface breakdowns.
+- Toggle `Roads` for the road surface overlay (highway, paved, dirt, tunnel, rail) and `Landmarks` for points of interest, alongside region labels, highway shields, elevation, and surface breakdowns.
 - Import `.gpx` tracks, export saved routes as GPX 1.1, or convert your current ride trail into a route.
 
 When road graph files are missing, `#routes` prompts you inline to download them into `~/.config/gtbikevi/leonida-map/` (no silent first-boot requests). For optional road surface classes (`road-meta.json`), extract from your read-only GTA VI install using [`vicerpf`](https://github.com/0x000NULL/vicerpf/releases):
@@ -83,7 +83,7 @@ uv run python scripts/build-road-meta.py --validate
 
 ## Headless CLI and files
 
-`GTBikeVI.exe` also runs headlessly for terminal or Windows background service use. Run `.\GTBikeVI.exe --help` to see all subcommands (`service`, `deploy-plugin`, `map`) and flags.
+`GTBikeVI.exe` also runs headlessly from a terminal. Run `.\GTBikeVI.exe --help` to see all subcommands (`deploy-plugin`, `map`) and flags (such as `--headless` and `--minimized`).
 
 Data layout:
 - `~/.config/gtbikevi/config.toml`: Persistent `#settings` values (`defaults < config.toml < CLI flags`; mock toggles are never saved).

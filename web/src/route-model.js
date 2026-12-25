@@ -321,11 +321,18 @@ export const EMPTY_DRAFT = Object.freeze({
  * @param {number} x
  * @param {number} y
  * @param {string} [id]
+ * @param {string} [name]
  * @returns {RouteDraft}
  */
-export function appendControlPoint(draft, x, y, id = createControlPointId()) {
+export function appendControlPoint(draft, x, y, id = createControlPointId(), name = '') {
   if (!Number.isFinite(x) || !Number.isFinite(y)) return draft;
-  const pt = { id, x: roundCoord(x), y: roundCoord(y) };
+  const trimmedName = typeof name === 'string' ? name.trim() : '';
+  const pt = {
+    id,
+    x: roundCoord(x),
+    y: roundCoord(y),
+    ...(trimmedName ? { name: trimmedName } : {}),
+  };
   return {
     ...draft,
     controlPoints: [...draft.controlPoints, pt],

@@ -21,6 +21,7 @@
  * @property {number} steer_deadband_deg
  * @property {number} steer_scale
  * @property {'road_follower' | 'native_ai'} autopilot_mode
+ * @property {boolean} [equip_cycling_kit]
  * @property {'metric' | 'imperial'} units
  * @property {string | null} [trainer_filter]
  * @property {string | null} [hrm_filter]
@@ -207,16 +208,66 @@
  */
 
 /**
+ * @typedef {Object} MapTileVersions
+ * @property {string} [latest]
+ * @property {Record<string, { day?: string; night?: string }>} [versions]
+ */
+
+/**
+ * @typedef {Object} MapRegionMarker
+ * @property {string} [key]
+ * @property {string} title
+ * @property {number} x
+ * @property {number} y
+ * @property {number} minZoom
+ * @property {number} [maxZoom]
+ * @property {'major' | 'regional' | string} [importance]
+ */
+
+/**
+ * @typedef {Object} MapRegionGroup
+ * @property {string} key
+ * @property {MapRegionMarker[]} markers
+ */
+
+/**
+ * @typedef {Object} MapLandmark
+ * @property {string} id
+ * @property {string} name
+ * @property {string} category
+ * @property {number} x
+ * @property {number} y
+ * @property {number} z
+ * @property {string} [screenshot]
+ */
+
+/**
+ * @typedef {Object} MapHighwayShield
+ * @property {string} ref
+ * @property {string} kind
+ * @property {number} x
+ * @property {number} y
+ */
+
+/**
+ * @typedef {Object} DesktopAutostartStatus
+ * @property {boolean} supported
+ * @property {boolean} enabled
+ */
+
+/**
  * @typedef {Object} MapConfig
  * @property {boolean} graph_loaded
  * @property {boolean} [graph_loading]
  * @property {number} graph_nodes
  * @property {boolean} has_basemap
  * @property {boolean} [has_road_meta]
+ * @property {boolean} [has_landmarks]
+ * @property {boolean} [has_shields]
  * @property {'idle' | 'syncing' | 'error'} [map_sync_status]
  * @property {string | null} [map_sync_error]
- * @property {Record<string, string>} [tile_versions]
- * @property {Array<{ name?: string; x?: number; y?: number }>} [regions]
+ * @property {MapTileVersions} [tile_versions]
+ * @property {MapRegionGroup[] | Array<{ name?: string; x?: number; y?: number }>} [regions]
  */
 
 /**
@@ -280,7 +331,7 @@
 
 /**
  * @typedef {Object} UiSnapshot
- * @property {string} game_state
+ * @property {'WAIT' | 'FOOT' | 'BIKE'} game_state
  * @property {boolean} on_bike
  * @property {boolean} in_air
  * @property {boolean} override_enabled
@@ -331,11 +382,13 @@
  * @property {RemoteTunnelStatus} [remote_tunnel]
  * @property {boolean} [session_resumed]
  * @property {[number, number, number] | null} [last_ride_pos]
+ * @property {boolean} [autostart_supported]
+ * @property {boolean} [autostart_enabled]
  * @property {ControlState} control
  */
 
 /**
- * @typedef {'save_gpx' | 'reset_ride' | 'zero_sterzo' | 'spawn_bike' | 'cycle_bike' | 'select_bike' | 'toggle_override' | 'toggle_autopilot' | 'toggle_hud' | 'set_hud_mode' | 'confirm_profile'} BridgeAction
+ * @typedef {'save_gpx' | 'reset_ride' | 'zero_sterzo' | 'spawn_bike' | 'respawn_at_last_pos' | 'cycle_bike' | 'select_bike' | 'toggle_override' | 'toggle_autopilot' | 'toggle_hud' | 'set_hud_mode' | 'confirm_profile'} BridgeAction
  */
 
 export class BridgeClient extends EventTarget {
@@ -349,6 +402,12 @@ export class BridgeClient extends EventTarget {
   clientId = null;
   /** @type {Promise<MapRoadsPayload> | null} */
   #mapRoadsPromise = null;
+  /** @type {Promise<MapRegionGroup[]> | null} */
+  #mapRegionsPromise = null;
+  /** @type {Promise<MapLandmark[]> | null} */
+  #mapLandmarksPromise = null;
+  /** @type {Promise<MapHighwayShield[]> | null} */
+  #mapShieldsPromise = null;
 
   connect() {
     this.#closed = false;
@@ -512,7 +571,7 @@ export class BridgeClient extends EventTarget {
   async #requestJson(url, init) {
     const res = await fetch(url, init);
     const text = await res.text();
-    /** @type {any} */
+    /** @type {unknown} */
     let data = null;
     if (text) {
       try {
@@ -522,8 +581,11 @@ export class BridgeClient extends EventTarget {
       }
     }
     if (!res.ok) {
-      const msg =
-        (data && typeof data.error === 'string' && data.error) || `Request failed (${res.status})`;
+      const errField =
+        data && typeof data === 'object' && 'error' in data
+          ? /** @type {{ error?: unknown }} */ (data).error
+          : null;
+      const msg = (typeof errField === 'string' && errField) || `Request failed (${res.status})`;
       throw new Error(msg);
     }
     return /** @type {T} */ (data);
@@ -609,6 +671,63 @@ export class BridgeClient extends EventTarget {
       });
     }
     return this.#mapRoadsPromise;
+  }
+
+  /** @returns {Promise<MapRegionGroup[]>} */
+  getMapRegions() {
+    if (!this.#mapRegionsPromise) {
+      this.#mapRegionsPromise = this.#requestJson('/api/map/regions')
+        .then((res) => (Array.isArray(res) ? res : []))
+        .catch((err) => {
+          this.#mapRegionsPromise = null;
+          throw err;
+        });
+    }
+    return this.#mapRegionsPromise;
+  }
+
+  /** @returns {Promise<MapLandmark[]>} */
+  getMapLandmarks() {
+    if (!this.#mapLandmarksPromise) {
+      this.#mapLandmarksPromise = this.#requestJson('/api/map/landmarks')
+        .then((res) => (Array.isArray(res) ? res : []))
+        .catch((err) => {
+          this.#mapLandmarksPromise = null;
+          throw err;
+        });
+    }
+    return this.#mapLandmarksPromise;
+  }
+
+  /** @returns {Promise<MapHighwayShield[]>} */
+  getMapShields() {
+    if (!this.#mapShieldsPromise) {
+      this.#mapShieldsPromise = this.#requestJson('/api/map/shields')
+        .then((res) => (Array.isArray(res) ? res : []))
+        .catch((err) => {
+          this.#mapShieldsPromise = null;
+          throw err;
+        });
+    }
+    return this.#mapShieldsPromise;
+  }
+
+  /** @returns {Promise<DesktopAutostartStatus>} */
+  getAutostart() {
+    return this.#requestJson('/api/desktop/autostart');
+  }
+
+  /**
+   * Toggle desktop launch-at-login autostart.
+   * @param {boolean} enabled
+   * @returns {Promise<DesktopAutostartStatus>}
+   */
+  setAutostart(enabled) {
+    return this.#requestJson('/api/desktop/autostart', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ enabled }),
+    });
   }
 
   /** @returns {Promise<RouteListResponse>} */

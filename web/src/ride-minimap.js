@@ -4,7 +4,13 @@ import {
   EMPTY_LINE_FC,
   EMPTY_POINT_FC,
   INITIAL_CENTER,
+  MAP_ATTRIBUTION_COMPACT,
+  MAP_GLYPHS_URL,
   MAP_MAX_BOUNDS,
+  buildRegionSymbolLayers,
+  buildRegionsGeoJson,
+  buildShieldSymbolLayer,
+  buildShieldsGeoJson,
   canUseWebGL,
   ensurePmtilesProtocol,
   gameToLngLat,
@@ -13,6 +19,7 @@ import {
   prefersReducedMotion,
   ringsToSvgPath,
 } from './map-common.js';
+import { hasLiveRiderPos } from './ride-store.js';
 
 /**
  * @typedef {import('./client.js').BridgeClient} BridgeClient
@@ -20,10 +27,9 @@ import {
  * @typedef {import('./client.js').RoutePoint} RoutePoint
  * @typedef {import('./client.js').RouteDefinition} RouteDefinition
  * @typedef {import('./client.js').BasemapData} BasemapData
+ * @typedef {import('./ride-store.js').RideSessionStore} RideSessionStore
  */
 
-const TRAIL_MAX_POINTS = 600;
-const TRAIL_MIN_STEP_M = 4;
 const MINIMAP_ZOOM = 14.5;
 const SVG_SPAN_M = 760;
 
@@ -31,6 +37,7 @@ const SVG_SPAN_M = 760;
 function buildMinimapStyle() {
   return {
     version: 8,
+    glyphs: MAP_GLYPHS_URL,
     sources: {
       leonida: {
         type: 'raster',
@@ -38,6 +45,14 @@ function buildMinimapStyle() {
         tileSize: 256,
         minzoom: 8,
         maxzoom: 16,
+      },
+      'region-labels': {
+        type: 'geojson',
+        data: EMPTY_POINT_FC,
+      },
+      'highway-shields': {
+        type: 'geojson',
+        data: EMPTY_POINT_FC,
       },
       'ride-trail': {
         type: 'geojson',
@@ -64,6 +79,8 @@ function buildMinimapStyle() {
         source: 'leonida',
         paint: { 'raster-fade-duration': 100 },
       },
+      ...buildRegionSymbolLayers('night', { subtle: true }),
+      buildShieldSymbolLayer('night', { subtle: true }),
       {
         id: 'ride-trail-stroke',
         type: 'line',
@@ -124,30 +141,41 @@ function buildMinimapStyle() {
 export class GtbRideMinimap extends LitElement {
   static properties = {
     client: { attribute: false },
+    store: { attribute: false },
     snapshot: { attribute: false },
     embedded: { type: Boolean },
     mapMode: { state: true },
     basemap: { state: true },
     activeRouteDef: { state: true },
     trail: { state: true },
+    hasMapAttribution: { state: true },
   };
 
   /** @type {import('maplibre-gl').Map | null} */
   #map = null;
   /** @type {ResizeObserver | null} */
   #resizeObserver = null;
+  /** @type {RideSessionStore | null} */
+  #boundStore = null;
+  /** @type {(() => void) | null} */
+  #releaseRouteDef = null;
+  /** @type {() => void} */
+  #onStoreChange;
   #styleReady = false;
   #tileLoaded = false;
-  /** @type {string | null} */
-  #fetchedRouteId = null;
-  /** @type {number | null} */
-  #lastElapsedS = null;
   #lastCameraAt = 0;
+  #overlaysRequested = false;
+  /** @type {GeoJSON.FeatureCollection<GeoJSON.Point>} */
+  #regionsFc = EMPTY_POINT_FC;
+  /** @type {GeoJSON.FeatureCollection<GeoJSON.Point>} */
+  #shieldsFc = EMPTY_POINT_FC;
 
   constructor() {
     super();
     /** @type {BridgeClient | null} */
     this.client = null;
+    /** @type {RideSessionStore | null} */
+    this.store = null;
     /** @type {UiSnapshot | null} */
     this.snapshot = null;
     this.embedded = false;
@@ -159,6 +187,11 @@ export class GtbRideMinimap extends LitElement {
     this.activeRouteDef = null;
     /** @type {RoutePoint[]} */
     this.trail = [];
+    this.hasMapAttribution = false;
+
+    this.#onStoreChange = () => {
+      this.#pullFromStore();
+    };
   }
 
   createRenderRoot() {
@@ -167,26 +200,56 @@ export class GtbRideMinimap extends LitElement {
 
   connectedCallback() {
     super.connectedCallback();
-    void this.#hydrateTrail();
+    this.#bindStore(this.store);
     if (this.mapMode === 'svg') {
       void this.#loadBasemap();
+    } else {
+      void this.#loadMapOverlays();
     }
-    this.#syncActiveRouteFetch();
   }
 
   disconnectedCallback() {
+    this.#bindStore(null);
     this.#destroyMap();
     super.disconnectedCallback();
   }
 
+  /** @param {RideSessionStore | null} nextStore */
+  #bindStore(nextStore) {
+    if (this.#boundStore === nextStore) return;
+    this.#releaseRouteDef?.();
+    this.#releaseRouteDef = null;
+    this.#boundStore?.removeEventListener('change', this.#onStoreChange);
+    this.#boundStore = nextStore;
+    if (nextStore) {
+      nextStore.addEventListener('change', this.#onStoreChange);
+      this.#releaseRouteDef = nextStore.retainActiveRouteDef();
+      this.#pullFromStore();
+    }
+  }
+
+  #pullFromStore() {
+    if (!this.#boundStore) return;
+    if (this.activeRouteDef !== this.#boundStore.activeRouteDef) {
+      this.activeRouteDef = this.#boundStore.activeRouteDef;
+    }
+    if (this.trail !== this.#boundStore.trail) {
+      this.trail = this.#boundStore.trail;
+    }
+  }
+
   /** @param {Map<string, unknown>} changed */
   updated(changed) {
+    if (changed.has('store')) {
+      this.#bindStore(this.store);
+    }
+    if (changed.has('client') && this.client && this.mapMode === 'maplibre') {
+      void this.#loadMapOverlays();
+    }
     if (this.mapMode === 'maplibre' && !this.#map) {
       this.#initMap();
     }
     if (changed.has('snapshot')) {
-      this.#ingestLivePosition();
-      this.#syncActiveRouteFetch();
       this.#syncMapCamera();
       this.#syncNextWpLayer();
     }
@@ -199,15 +262,38 @@ export class GtbRideMinimap extends LitElement {
     }
   }
 
-  async #hydrateTrail() {
-    if (!this.client) return;
-    try {
-      const res = await this.client.getRideTrail();
-      if (Array.isArray(res?.points)) {
-        this.trail = res.points.slice(-TRAIL_MAX_POINTS);
-      }
-    } catch {
-      // Trail starts empty if bridge hasn't accumulated points yet.
+  async #loadMapOverlays() {
+    if (!this.client || this.#overlaysRequested) return;
+    this.#overlaysRequested = true;
+    const [regionsRes, shieldsRes] = await Promise.allSettled([
+      this.client.getMapRegions(),
+      this.client.getMapShields(),
+    ]);
+    if (regionsRes.status === 'fulfilled') {
+      this.#regionsFc = buildRegionsGeoJson(regionsRes.value);
+      this.#syncRegionsLayer();
+    }
+    if (shieldsRes.status === 'fulfilled') {
+      this.#shieldsFc = buildShieldsGeoJson(shieldsRes.value);
+      this.#syncShieldsLayer();
+    }
+    this.hasMapAttribution =
+      this.#regionsFc.features.length > 0 || this.#shieldsFc.features.length > 0;
+  }
+
+  #syncRegionsLayer() {
+    if (!this.#map || !this.#styleReady) return;
+    const src = this.#map.getSource('region-labels');
+    if (src && 'setData' in src && typeof src.setData === 'function') {
+      src.setData(this.#regionsFc);
+    }
+  }
+
+  #syncShieldsLayer() {
+    if (!this.#map || !this.#styleReady) return;
+    const src = this.#map.getSource('highway-shields');
+    if (src && 'setData' in src && typeof src.setData === 'function') {
+      src.setData(this.#shieldsFc);
     }
   }
 
@@ -225,63 +311,6 @@ export class GtbRideMinimap extends LitElement {
     }
   }
 
-  #syncActiveRouteFetch() {
-    const activeId = this.snapshot?.active_route?.id ?? null;
-    if (!activeId) {
-      if (this.#fetchedRouteId !== null || this.activeRouteDef !== null) {
-        this.#fetchedRouteId = null;
-        this.activeRouteDef = null;
-      }
-      return;
-    }
-    if (activeId === this.#fetchedRouteId || !this.client) return;
-    this.#fetchedRouteId = activeId;
-    void this.client
-      .getRoute(activeId)
-      .then((def) => {
-        if (this.#fetchedRouteId === activeId) {
-          this.activeRouteDef = def;
-        }
-      })
-      .catch(() => {
-        if (this.#fetchedRouteId === activeId) {
-          this.#fetchedRouteId = null;
-        }
-      });
-  }
-
-  #hasLiveRiderPos() {
-    const s = this.snapshot;
-    if (!s || s.game_state === 'WAIT') return false;
-    return Number.isFinite(s.pos_x) && Number.isFinite(s.pos_y);
-  }
-
-  #ingestLivePosition() {
-    const s = this.snapshot;
-    if (!s) return;
-    const prevElapsed = this.#lastElapsedS;
-    const rideReset =
-      prevElapsed !== null &&
-      ((s.elapsed_s + 5 < prevElapsed && s.elapsed_s <= 5) ||
-        (s.distance_m === 0 && prevElapsed > 0 && s.elapsed_s === 0));
-    this.#lastElapsedS = s.elapsed_s;
-    if (rideReset) {
-      this.trail = [];
-    }
-
-    if (!this.#hasLiveRiderPos()) return;
-    const px = /** @type {number} */ (s.pos_x);
-    const py = /** @type {number} */ (s.pos_y);
-    const last = this.trail.at(-1);
-    if (!last || Math.hypot(px - last.x, py - last.y) >= TRAIL_MIN_STEP_M) {
-      const next = [...this.trail, { x: px, y: py, z: 0 }];
-      if (next.length > TRAIL_MAX_POINTS) {
-        next.splice(0, next.length - TRAIL_MAX_POINTS);
-      }
-      this.trail = next;
-    }
-  }
-
   #activateSvgFallback() {
     if (this.mapMode === 'svg') return;
     this.#destroyMap();
@@ -294,7 +323,8 @@ export class GtbRideMinimap extends LitElement {
     if (!(container instanceof HTMLElement)) return;
     try {
       ensurePmtilesProtocol();
-      const center = this.#hasLiveRiderPos()
+      const hasRider = hasLiveRiderPos(this.snapshot);
+      const center = hasRider
         ? gameToLngLat(
             /** @type {number} */ (this.snapshot?.pos_x),
             /** @type {number} */ (this.snapshot?.pos_y),
@@ -306,7 +336,7 @@ export class GtbRideMinimap extends LitElement {
         container,
         style: buildMinimapStyle(),
         center,
-        zoom: this.#hasLiveRiderPos() ? MINIMAP_ZOOM : 11,
+        zoom: hasRider ? MINIMAP_ZOOM : 11,
         bearing,
         minZoom: 8,
         maxZoom: 16,
@@ -317,6 +347,8 @@ export class GtbRideMinimap extends LitElement {
 
       map.on('style.load', () => {
         this.#styleReady = true;
+        this.#syncRegionsLayer();
+        this.#syncShieldsLayer();
         this.#syncTrailLayer();
         this.#syncActiveRouteLayer();
         this.#syncNextWpLayer();
@@ -379,7 +411,7 @@ export class GtbRideMinimap extends LitElement {
     if (!immediate && now - this.#lastCameraAt < 90) return;
     this.#lastCameraAt = now;
 
-    if (this.#hasLiveRiderPos()) {
+    if (hasLiveRiderPos(this.snapshot)) {
       const center = gameToLngLat(
         /** @type {number} */ (this.snapshot?.pos_x),
         /** @type {number} */ (this.snapshot?.pos_y),
@@ -465,7 +497,7 @@ export class GtbRideMinimap extends LitElement {
   }
 
   #renderSvgFallback() {
-    const hasRider = this.#hasLiveRiderPos();
+    const hasRider = hasLiveRiderPos(this.snapshot);
     const geom = this.#activeGeometry();
     const nextWp = this.#nextTargetWaypoint();
     const anchor = hasRider
@@ -480,7 +512,6 @@ export class GtbRideMinimap extends LitElement {
     const hdg = hasRider ? (this.snapshot?.heading_rad ?? 0) : 0;
     const rx = anchor.x;
     const ry = anchor.y;
-    // Wide aspect ratio matching 180px tall strip (~4:1 on desktop, ~2:1 on mobile).
     const viewW = SVG_SPAN_M * 2.4;
     const viewH = SVG_SPAN_M;
     const vx = rx - viewW * 0.5;
@@ -593,7 +624,7 @@ export class GtbRideMinimap extends LitElement {
 
   render() {
     const activeRoute = this.snapshot?.active_route ?? null;
-    const hasRider = this.#hasLiveRiderPos();
+    const hasRider = hasLiveRiderPos(this.snapshot);
     const bearing = gtaHeadingToBearing(this.snapshot?.heading_rad ?? 0);
 
     return html`
@@ -626,6 +657,11 @@ export class GtbRideMinimap extends LitElement {
           ${
             hasRider
               ? html`<span class="chart-tag chart-tag-tr">${Math.round(bearing)}°</span>`
+              : null
+          }
+          ${
+            this.mapMode === 'maplibre' && this.hasMapAttribution
+              ? html`<span class="minimap-attribution" data-testid="minimap-attribution">${MAP_ATTRIBUTION_COMPACT}</span>`
               : null
           }
         </div>

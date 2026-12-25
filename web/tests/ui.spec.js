@@ -65,6 +65,7 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   const btnMenu = page.getByTestId('btn-toggle-menu');
   const segHud = page.getByTestId('seg-hud');
   await expect(btnDrive).toHaveAttribute('aria-pressed', 'true');
+  await expect(btnDrive).toHaveText('Bike Control');
   await expect(btnAutosteer).toHaveAttribute('aria-pressed', 'false');
   await expect(btnPage).toHaveAttribute('aria-pressed', 'false');
   await expect(btnMenu).toHaveAttribute('aria-pressed', 'false');
@@ -443,6 +444,7 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   const dialog = page.getByRole('dialog');
   await expect(dialog).toBeVisible();
   await expect(dialog).toContainText('Endurex Aerobike');
+  await expect(dialog).toContainText('Toggle Bike Control');
   await expect(dialog).toContainText('Toggle autosteer');
   await expect(dialog).not.toContainText('autopilot');
   await expect(dialog).toContainText('\\');
@@ -2150,4 +2152,288 @@ test('settings Game Plugin inline deploy card shows when missing and stays silen
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
   await expect(page.getByTestId('plugin-deploy-card')).toHaveCount(0);
   await expect(page.getByTestId('plugin-deploy-success')).toHaveCount(0);
+});
+
+test('Routes regions, shields attribution, Landmarks toggle lazy-fetch, popover, and Add to Route', async ({
+  page,
+}) => {
+  /** @type {string[]} */
+  const errors = [];
+  let landmarksFetches = 0;
+
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      errors.push(msg.text());
+    }
+  });
+
+  await page.addInitScript(() => {
+    // @ts-ignore
+    window.__forceSvgMap = true;
+  });
+
+  await page.route('**/api/map/regions', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([
+        {
+          key: 'districts',
+          markers: [
+            { key: 'r0', title: 'Leonida', x: -3773, y: 951, minZoom: 8, maxZoom: 9 },
+            {
+              key: 'r1',
+              title: 'Vice City',
+              x: -3200,
+              y: 1200,
+              minZoom: 8,
+              importance: 'major',
+            },
+            {
+              key: 'r2',
+              title: 'Ocean Beach',
+              x: -2400,
+              y: 400,
+              minZoom: 10,
+              importance: 'regional',
+            },
+            { key: 'r3', title: 'Tiny Block', x: -2000, y: 200, minZoom: 13 },
+          ],
+        },
+      ]),
+    });
+  });
+
+  await page.route('**/api/map/shields', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([{ ref: 'I-97', kind: 'interstate', x: -3000, y: 800 }]),
+    });
+  });
+
+  await page.route('**/api/map/landmarks', async (route) => {
+    landmarksFetches += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([
+        {
+          id: 'lm-pier',
+          name: 'Vice Pier Overlook',
+          category: 'native_waink_landmarks',
+          x: -2800,
+          y: 600,
+          z: 12,
+          screenshot: 'media/gtavi/test-pier.webp',
+        },
+        {
+          id: 'lm-mural',
+          name: 'Neon Wall Mural',
+          category: 'native_1010_murals',
+          x: -1800,
+          y: 900,
+          z: 8,
+        },
+      ]),
+    });
+  });
+
+  await page.route('https://map-tiles.b-cdn.net/media/gtavi/test-pier.webp', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'image/svg+xml',
+      body: '<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><rect width="80" height="40" fill="#38bdf8"/></svg>',
+    });
+  });
+
+  await page.goto('/#routes');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('routes-svg-map')).toBeVisible();
+
+  // Region labels (tier <= 2) render in SVG fallback; neighborhood tier 3 stays omitted.
+  await expect(page.locator('.svg-region-label')).toHaveCount(3);
+  await expect(page.getByTestId('routes-svg-map')).toContainText('Vice City');
+  await expect(page.getByTestId('routes-svg-map')).toContainText('Ocean Beach');
+  await expect(page.getByTestId('routes-svg-map')).not.toContainText('Tiny Block');
+
+  // Attribution chip shows because shields loaded.
+  await expect(page.getByTestId('map-attribution')).toContainText(
+    'Map data: GTAVIMap · Open GTA 6 Map (CC BY 4.0)',
+  );
+
+  // Landmarks are NOT fetched until toggled ON.
+  expect(landmarksFetches).toBe(0);
+  const toggleBtn = page.getByTestId('toggle-landmarks-layer');
+  await expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+  await toggleBtn.click();
+  await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(() => landmarksFetches).toBe(1);
+  await expect(page.getByTestId('svg-landmarks-layer')).toBeVisible();
+
+  // Clicking a landmark dot opens the popover with normalized CDN image & selected ring.
+  await page.getByTestId('svg-landmark-lm-pier').click();
+  const popover = page.getByTestId('landmark-popover');
+  await expect(popover).toBeVisible();
+  await expect(page.getByTestId('svg-landmark-selected-ring')).toBeVisible();
+  await expect(page.getByTestId('landmark-popover-img')).toHaveAttribute(
+    'src',
+    'https://map-tiles.b-cdn.net/media/gtavi/test-pier.webp',
+  );
+  await expect(page.getByTestId('landmark-popover-title')).toHaveText('Vice Pier Overlook');
+  await expect(popover).toContainText('Landmark');
+  await expect(page.locator('.svg-anchor-handle')).toHaveCount(0);
+
+  // Consolidated 4-bucket landmarks color key shows when Landmarks is ON.
+  const lmLegend = page.getByTestId('landmarks-legend');
+  await expect(lmLegend).toBeVisible();
+  await expect(lmLegend).toContainText('Scenic');
+  await expect(lmLegend).toContainText('Curiosities');
+  await expect(lmLegend).toContainText('Arts & Culture');
+  await expect(lmLegend).toContainText('Recreation');
+
+  // Clicking empty map dismisses the landmark popover cleanly.
+  const svgBox = await page.locator('.routes-svg-canvas').boundingBox();
+  if (svgBox) {
+    await page.mouse.click(svgBox.x + svgBox.width * 0.2, svgBox.y + svgBox.height * 0.25);
+  }
+  await expect(popover).toBeHidden();
+  await expect(page.getByTestId('svg-landmark-selected-ring')).toHaveCount(0);
+
+  // Re-open landmark and click Add to Route -> enters edit mode, appends anchor, and closes popover.
+  await page.getByTestId('svg-landmark-lm-pier').click();
+  await expect(popover).toBeVisible();
+  await page.getByTestId('btn-landmark-add-route').click();
+  await expect(popover).toBeHidden();
+  await expect(page.getByTestId('btn-exit-edit')).toBeVisible();
+  await expect(page.getByTestId('route-point-0')).toContainText('Vice Pier Overlook');
+
+  // Toggling Landmarks off and back on reuses cached payload.
+  await toggleBtn.click();
+  await expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByTestId('svg-landmarks-layer')).toHaveCount(0);
+  await toggleBtn.click();
+  await expect(page.getByTestId('svg-landmarks-layer')).toBeVisible();
+  expect(landmarksFetches).toBe(1);
+
+  await page.getByTestId('btn-route-clear').click();
+  await page.getByTestId('btn-exit-edit').click();
+  expect(errors).toEqual([]);
+});
+
+test('settings Equip Cycling Kit and Start at Windows login toggles', async ({ page }) => {
+  /** @type {string[]} */
+  const errors = [];
+  /** @type {Array<{ type?: string; patch?: Record<string, unknown> }>} */
+  const sentPatches = [];
+  /** @type {Array<{ enabled?: boolean }>} */
+  const autostartPosts = [];
+  let autostartSupported = false;
+  let autostartEnabled = false;
+
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      errors.push(msg.text());
+    }
+  });
+
+  await page.route('**/api/desktop/autostart', async (route) => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON() ?? {};
+      autostartPosts.push(body);
+      autostartEnabled = Boolean(body.enabled);
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ supported: autostartSupported, enabled: autostartEnabled }),
+    });
+  });
+
+  await page.routeWebSocket('**/ws', (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((msg) => {
+      if (typeof msg === 'string') {
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed?.type !== 'welcome' && parsed?.type !== 'sensor_released') {
+            parsed.autostart_supported = autostartSupported;
+            parsed.autostart_enabled = autostartEnabled;
+            ws.send(JSON.stringify(parsed));
+            return;
+          }
+        } catch {
+          // Pass through unmodified.
+        }
+      }
+      ws.send(msg);
+    });
+    ws.onMessage((msg) => {
+      if (typeof msg === 'string') {
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed?.type === 'patch') {
+            sentPatches.push(parsed);
+          }
+        } catch {
+          // Ignore non-JSON frames.
+        }
+      }
+      server.send(msg);
+    });
+  });
+
+  // Headless mode (autostart_supported: false): Desktop App card hidden; Equip Cycling Kit visible.
+  await page.goto('/#settings');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('settings-desktop-app')).toHaveCount(0);
+  await expect(page.getByTestId('toggle-autostart')).toHaveCount(0);
+  await expect(
+    page.locator('section[aria-label="Preferences and autosteer settings"] .panel-sub'),
+  ).toHaveText('Display units, autosteer, and rider kit');
+
+  const kitSeg = page.getByTestId('toggle-cycling-kit');
+  await expect(kitSeg).toBeVisible();
+  await kitSeg.getByRole('button', { name: 'On' }).click();
+  await expect.poll(() => sentPatches.some((p) => p.patch?.equip_cycling_kit === true)).toBe(true);
+  await kitSeg.getByRole('button', { name: 'Off' }).click();
+  await expect.poll(() => sentPatches.some((p) => p.patch?.equip_cycling_kit === false)).toBe(true);
+
+  // Desktop mode (autostart_supported: true): Desktop App card renders in left column with Title Case label.
+  autostartSupported = true;
+  await page.reload();
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  const desktopCard = page.locator('.settings-main-stack [data-testid="settings-desktop-app"]');
+  await expect(desktopCard).toBeVisible();
+  await expect(desktopCard).toContainText('Desktop App');
+  await expect(desktopCard).toContainText('Start at Windows Login');
+  const autostartSeg = page.getByTestId('toggle-autostart');
+  await expect(autostartSeg).toBeVisible();
+  await expect(autostartSeg.getByRole('button', { name: 'Off' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+  await autostartSeg.getByRole('button', { name: 'On' }).click();
+  await expect.poll(() => autostartPosts.length).toBe(1);
+  expect(autostartPosts[0]).toEqual({ enabled: true });
+  await expect(autostartSeg.getByRole('button', { name: 'On' })).toHaveAttribute(
+    'aria-pressed',
+    'true',
+  );
+
+  // Verify Bike Control bezel button does not clip horizontally on 360px mobile.
+  await page.getByTestId('nav-ride').click();
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.waitForTimeout(100);
+  const clipCheck = await page.getByTestId('btn-toggle-drive').evaluate((el) => ({
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+  }));
+  expect(clipCheck.scrollWidth, 'Bike Control fits without clipping at 360px').toBeLessThanOrEqual(
+    clipCheck.clientWidth,
+  );
+
+  expect(errors).toEqual([]);
 });

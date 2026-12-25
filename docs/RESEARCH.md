@@ -129,7 +129,7 @@ From `0x000NULL/vicehook` (`sdk/inc/types.h`, `docs/SPAWNING.md`, `docs/DRIVING.
 | Pedaling anim speed | `SET_ENTITY_ANIM_SPEED` | `PED::SET_PED_MOVE_RATE_OVERRIDE` (caps `1.15×`), `VEHICLE::SET_TRANSFORM_RATE_FOR_ANIMATION`, `ENTITY::GET_ENTITY_ANIM_CURRENT_TIME` (`0x3C09840`) | `SET_ENTITY_ANIM_SPEED` / `TASK_PLAY_ANIM` missing in `1.0.2.1`; opt-in `,` probe in `probes.rs` |
 | Disabled control read | `GET_DISABLED_CONTROL_NORMAL` | — | Missing in `1.0.2.1` |
 | Pause/Map HUD hide | `IS_PAUSE_MENU_ACTIVE` | `CAM::IS_GAMEPLAY_CAM_RENDERING`, `CAM::IS_SCREEN_FADED_IN`, `CAM::IS_CINEMATIC_CAM_RENDERING` | `IS_PAUSE_MENU_ACTIVE` missing; pause/map halts script ticks so ViceHook retains last published frame while paused |
-| Outfit / cycling kit | `SET_PED_COMPONENT_VARIATION` | `outfitSave`, `outfitApply`, `outfitRelease`, `pedWornKeys`, `pedWornEquip`, `catalogGet("clothing")` | Built into ViceHook `0.29.2`; ambient cyclist peds in `spawnlist.h` (`a_{f,m}_y_aa_cyclist_sport_mixed_mid_00`) |
+| Outfit / cycling kit | `SET_PED_COMPONENT_VARIATION` | `outfitSave`, `outfitApply`, `outfitRelease`, `pedWornKeys`, `pedWornEquip`, `catalogGet("clothing")` | Built into ViceHook `0.29.2`; opt-in `crates/plugin/src/kit.rs` uses MIT-licensed `ACDevkit/Kerosene` 12-byte MetaPed keys (`[item_le32, pack_le32, (gender<<4)\|1, 0x00, 0x0F, 0xFF]`) with `outfitSave` + `pedWornEquip` |
 | 2D HUD overlay | `LemonUI` / sprites | `drawRect`, `drawGradient`, `drawTextFont`, `getTextWidthFont`, `layerBegin`/`layerEnd`/`layerDraw`/`layerFree`, `createTextureFromPixels`/`setTexturePixels`/`drawImage`, `showNotification` | Built into ViceHook |
 
 ### 3.4 Driving Style Flags (`docs/DRIVING.md`, GTA VI `1.0.2.1`)
@@ -194,7 +194,7 @@ Typed `serde` + `postcard` binary envelopes exchanged over localhost UDP, prefix
 - **`BridgeToPlugin::Command(CommandPacket)` (~30 Hz):** `seq`, `flags` (`cmd_flags`), `target_speed_mps`, `power_w`, `cadence_rpm`, `heart_rate_bpm`, `steer_norm`, `steer_angle_deg`, `brake`, `distance_m`, `elapsed_s`, `action_seq`, `action_code`, `action_arg`, `rider_weight_kg`, `ftp_w`.
 - **`BridgeToPlugin::Route(RouteTarget)` (~5 Hz + immediate on route change):** `active`, `is_final`, `loop_route`, `wp_index`, `wp_total`, `target_x`/`y`/`z`, `distance_done_m`, `distance_remaining_m`, `distance_to_next_m`, `total_distance_m`, `profile_samples: Vec<u8>` (24 normalized elevation points `0..=255` for the Distance cell progress sparkline), `upcoming_step_m: u16` (step distance in meters between consecutive samples in `upcoming_elev_dm`, `0` when unavailable), `upcoming_elev_dm: Vec<i16>` (upcoming route elevation samples in decimeters, `(z_m * 10.0).round() as i16`, used for the 2 km Band 3 upcoming terrain plot).
 - **`BridgeToPlugin::SpawnAt(SpawnAtTarget)` (on demand):** `bike_idx: u8`, `pos: [f32; 3]` — spawns the selected bicycle and seats the player at the specified Leonida world coordinates (used by `Menu -> Respawn Bike -> At Last Ride Pos`).
-- **`cmd_flags`:** `ACTIVE (1<<0)`, `AUTOPILOT (1<<1)`, `TRAINER_OK (1<<2)`, `STERZO_OK (1<<3)`, `RECORDING (1<<4)`, `MOCK_MODE (1<<5)`, `NATIVE_STEER (1<<6)`, `AUTO_NATIVE_AI (1<<7)`, `IMPERIAL_UNITS (1<<8)`.
+- **`cmd_flags`:** `ACTIVE (1<<0)`, `AUTOPILOT (1<<1)`, `TRAINER_OK (1<<2)`, `STERZO_OK (1<<3)`, `RECORDING (1<<4)`, `MOCK_MODE (1<<5)`, `NATIVE_STEER (1<<6)`, `AUTO_NATIVE_AI (1<<7)`, `IMPERIAL_UNITS (1<<8)`, `EQUIP_CYCLING_KIT (1<<9)`.
 - **`plugin_action`:** `NONE (0)`, `SPAWN_BIKE (1)`, `CYCLE_BIKE (2)`, `TOGGLE_OVERRIDE (3)`, `TOGGLE_AUTOPILOT (4)`, `TOGGLE_HUD (5)`, `SELECT_BIKE (6)`, `SET_HUD_MODE (7)`.
 
 ### 4.2 `PluginToBridge` (Plugin → Bridge, port `47611`)
@@ -261,7 +261,7 @@ Key packed `node_flags` counts: `no_gps` (`0x0001`: `1,495`), `junction` (`0x000
 ### 6.4 Builder Script & Runtime Integration
 
 - **`scripts/build-road-meta.py`:** Pure Python 3 stdlib CLI. Reads either pre-extracted XML (`--xml-dir`) or invokes `vicerpf` read-only against a GTA VI install (auto-detecting `--game-dir` / `GTAVI_DIR` and `--vicerpf` / `VICERPF` on Windows, with explicit CLI overrides), writes `~/.config/gtbikevi/leonida-map/road-meta.json` atomically with a round-trip length check, and validates all 59,186 nodes + 11 Leonida landmark spot-checks (`--validate` / `--validate-only`).
-- **`RoadGraph` (`crates/physics/src/routes.rs`) & Bridge (`crates/bridge/src/web.rs`):** Loads `road-meta.json` alongside `road-graph.json`, derives `edge_class(u, v)` (`rail` > `tunnel` > `dirt` > `highway` > `paved`), applies a `10×` A\* edge penalty on rail corridors so routes stay off Metrorail tracks unless forced, computes `SurfaceBreakdown` + `SurfaceSpan` for every snapped route, and serves the 5-class vector overlay once via cached `GET /api/map/roads`.
+- **`RoadGraph` (`crates/physics/src/routes/`) & Bridge (`crates/bridge/src/web/`):** Loads `road-meta.json` alongside `road-graph.json`, derives `edge_class(u, v)` (`rail` > `tunnel` > `dirt` > `highway` > `paved`), applies a `10×` A\* edge penalty on rail corridors so routes stay off Metrorail tracks unless forced, computes `SurfaceBreakdown` + `SurfaceSpan` for every snapped route, and serves the 5-class vector overlay once via cached `GET /api/map/roads`.
 
 ---
 

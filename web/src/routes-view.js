@@ -1,25 +1,18 @@
-import { LitElement, html, svg } from 'lit';
-import * as maplibregl from 'maplibre-gl';
+import { LitElement, html } from 'lit';
 import {
-  EMPTY_LINE_FC,
-  EMPTY_POINT_FC,
-  INITIAL_CENTER,
-  INITIAL_ZOOM,
-  MAP_MAX_BOUNDS,
-  SVG_WORLD_DEFAULT,
+  LANDMARK_COLOR_KEY,
+  MAP_ATTRIBUTION_TEXT,
   canUseWebGL,
-  ensurePmtilesProtocol,
   gameToLngLat,
-  gtaHeadingToBearing,
+  landmarkCategoryColor,
+  landmarkCategoryLabel,
   lngLatToGame,
-  pointsToLineFc,
-  prefersReducedMotion,
-  ringsToSvgPath,
+  normalizeLandmarkScreenshotUrl,
 } from './map-common.js';
+import { hasLiveRiderPos } from './ride-store.js';
 import {
   IDLE,
   SHAPE_DRAG_THRESHOLD_PX,
-  canAppendOnClick,
   canShowLineHover,
   canSyncMarkers,
   cancelInteraction,
@@ -38,11 +31,9 @@ import {
   EMPTY_DRAFT,
   anchorGeomIndices,
   appendControlPoint,
-  buildRoadsGeoJson,
   deriveRouteView,
   derivedSnapFromSavedRoute,
   deserializeDraft,
-  downsampleTrail,
   draftFromSavedRoute,
   draftSnapKey,
   effectiveRoutePoints,
@@ -51,7 +42,6 @@ import {
   initialViewMode,
   insertControlPoint,
   moveControlPoint,
-  orientSurfaceSpans,
   removeControlPoint,
   reorderControlPoint,
   serializeDraft,
@@ -59,10 +49,29 @@ import {
   setDraftName,
   setDraftReverse,
   summarizeSurface,
-  surfaceClassById,
-  surfaceClassByKey,
   undoControlPoint,
 } from './route-model.js';
+import {
+  renderChevronIcon,
+  renderElevationProfile,
+  renderShapeThumbnail,
+  renderTinySparkline,
+} from './routes-elevation.js';
+import {
+  buildSvgRoadPaths,
+  defaultSvgView,
+  renderSvgFallbackMap,
+  svgClientToWorld,
+  svgFitBounds,
+  svgZoomView,
+} from './routes-map-svg.js';
+import {
+  ROAD_LAYER_SPECS,
+  ROAD_LEGEND_ITEMS,
+  RoutesMapLibreController,
+  roadColorForTheme,
+} from './routes-maplibre.js';
+import { formatDistance, formatElevation } from './telemetry-format.js';
 
 export { gameToLngLat, lngLatToGame };
 
@@ -73,135 +82,26 @@ export { gameToLngLat, lngLatToGame };
  * @typedef {import('./client.js').RouteSummary} RouteSummary
  * @typedef {import('./client.js').RouteDefinition} RouteDefinition
  * @typedef {import('./client.js').MapConfig} MapConfig
+ * @typedef {import('./client.js').MapHighwayShield} MapHighwayShield
+ * @typedef {import('./client.js').MapLandmark} MapLandmark
+ * @typedef {import('./client.js').MapRegionGroup} MapRegionGroup
  * @typedef {import('./client.js').MapRoadsPayload} MapRoadsPayload
  * @typedef {import('./client.js').BasemapData} BasemapData
  * @typedef {import('./client.js').RecordingInfo} RecordingInfo
- * @typedef {import('./client.js').SurfaceSpan} SurfaceSpan
+ * @typedef {import('./ride-store.js').RideSessionStore} RideSessionStore
  * @typedef {import('./route-interaction.js').MapInteraction} MapInteraction
  * @typedef {import('./route-model.js').RouteDraft} RouteDraft
  * @typedef {import('./route-model.js').DerivedSnap} DerivedSnap
  * @typedef {import('./route-model.js').DisplayControlPoint} DisplayControlPoint
  * @typedef {import('./route-model.js').RouteView} RouteView
  * @typedef {import('./route-model.js').RouteViewMode} RouteViewMode
- * @typedef {import('./route-model.js').SurfaceClassKey} SurfaceClassKey
+ * @typedef {import('./routes-map-svg.js').SvgRoadPath} SvgRoadPath
+ * @typedef {import('./routes-maplibre.js').MapEngineState} MapEngineState
+ * @typedef {import('./routes-maplibre.js').RoadsOverlayState} RoadsOverlayState
  */
 
-const M_TO_MI = 1 / 1609.344;
-const M_TO_FT = 3.2808399;
 const DELETE_CONFIRM_TIMEOUT_MS = 8000;
-const TRAIL_MAX_POINTS = 600;
-const TRAIL_MIN_STEP_M = 4;
-
-const ANCHOR_CLUSTER_THRESHOLD = 12;
 const ROUTE_POINTS_COLLAPSE_THRESHOLD = 10;
-
-/** @type {GeoJSON.FeatureCollection<GeoJSON.MultiLineString>} */
-const EMPTY_MULTI_LINE_FC = { type: 'FeatureCollection', features: [] };
-
-/**
- * @typedef {{
- *   key: SurfaceClassKey;
- *   label: string;
- *   colorNight: string;
- *   colorDay: string;
- *   opacityNight: number;
- *   opacityDay: number;
- *   opacityNightZoomed?: number;
- *   opacityDayZoomed?: number;
- *   widthMin: number;
- *   widthMax: number;
- *   dash: number[] | null;
- *   svgDash: string | null;
- * }} RoadLayerSpec
- */
-
-/** @param {SurfaceClassKey} key @param {Omit<RoadLayerSpec, 'key' | 'label' | 'colorNight' | 'colorDay'>} spec @returns {RoadLayerSpec} */
-function roadSpec(key, spec) {
-  const meta = surfaceClassByKey(key);
-  return {
-    key,
-    label: meta.label,
-    colorNight: meta.color,
-    colorDay: meta.colorDay,
-    ...spec,
-  };
-}
-
-/**
- * @param {RoadLayerSpec} spec
- * @param {'night' | 'day'} theme
- * @returns {string}
- */
-function roadColorForTheme(spec, theme) {
-  return theme === 'day' ? spec.colorDay : spec.colorNight;
-}
-
-/** Draw order (bottom to top) so prominent road classes sit above base paved roads. @type {readonly RoadLayerSpec[]} */
-const ROAD_LAYER_SPECS = Object.freeze([
-  roadSpec('rail', {
-    opacityNight: 0.5,
-    opacityDay: 0.65,
-    widthMin: 0.9,
-    widthMax: 1.6,
-    dash: [1, 2],
-    svgDash: '4 7',
-  }),
-  roadSpec('paved', {
-    opacityNight: 0.35,
-    opacityDay: 0.58,
-    opacityNightZoomed: 0.45,
-    opacityDayZoomed: 0.7,
-    widthMin: 1.0,
-    widthMax: 2.2,
-    dash: null,
-    svgDash: null,
-  }),
-  roadSpec('dirt', {
-    opacityNight: 0.84,
-    opacityDay: 0.92,
-    widthMin: 1.3,
-    widthMax: 2.6,
-    dash: [3, 2],
-    svgDash: '10 6',
-  }),
-  roadSpec('tunnel', {
-    opacityNight: 0.82,
-    opacityDay: 0.88,
-    widthMin: 1.5,
-    widthMax: 2.8,
-    dash: [2, 2],
-    svgDash: '6 6',
-  }),
-  roadSpec('highway', {
-    opacityNight: 0.85,
-    opacityDay: 0.92,
-    widthMin: 1.8,
-    widthMax: 3.4,
-    dash: null,
-    svgDash: null,
-  }),
-]);
-
-/**
- * @param {RoadLayerSpec} spec
- * @param {'night' | 'day'} theme
- * @returns {import('maplibre-gl').DataDrivenPropertyValueSpecification<number>}
- */
-function roadOpacityPaint(spec, theme) {
-  const low = theme === 'day' ? spec.opacityDay : spec.opacityNight;
-  const high = theme === 'day' ? spec.opacityDayZoomed : spec.opacityNightZoomed;
-  if (typeof high === 'number') {
-    return ['interpolate', ['linear'], ['zoom'], 10, low, 13, high];
-  }
-  return low;
-}
-
-/** Legend display order: Highway, Paved, Dirt, Tunnel, Rail. @type {readonly RoadLayerSpec[]} */
-const ROAD_LEGEND_ITEMS = Object.freeze(
-  ['highway', 'paved', 'dirt', 'tunnel', 'rail']
-    .map((key) => ROAD_LAYER_SPECS.find((s) => s.key === key))
-    .filter((s) => s !== undefined),
-);
 
 /** @returns {RouteDraft} */
 function loadPersistedDraft() {
@@ -226,376 +126,17 @@ function savePersistedDraft(draft) {
   }
 }
 
-/**
- * @param {'night' | 'day'} theme
- * @returns {import('maplibre-gl').StyleSpecification}
- */
-function buildMapStyle(theme) {
-  const file = theme === 'day' ? 'day_v4.pmtiles' : 'night_v4.pmtiles';
-  return {
-    version: 8,
-    sources: {
-      leonida: {
-        type: 'raster',
-        url: `pmtiles://https://map-tiles.b-cdn.net/assets/gtavi/${file}`,
-        tileSize: 256,
-        minzoom: 8,
-        maxzoom: 16,
-      },
-      'road-graph-overlay': {
-        type: 'geojson',
-        data: EMPTY_MULTI_LINE_FC,
-      },
-      'ride-trail': {
-        type: 'geojson',
-        data: EMPTY_LINE_FC,
-      },
-      'active-route-line': {
-        type: 'geojson',
-        data: EMPTY_LINE_FC,
-      },
-      'route-line': {
-        type: 'geojson',
-        data: EMPTY_LINE_FC,
-      },
-      'route-rubberband': {
-        type: 'geojson',
-        data: EMPTY_LINE_FC,
-      },
-      'route-anchors-dots': {
-        type: 'geojson',
-        data: EMPTY_POINT_FC,
-      },
-    },
-    layers: [
-      {
-        id: 'bg',
-        type: 'background',
-        paint: { 'background-color': theme === 'day' ? '#122030' : '#0a0e14' },
-      },
-      {
-        id: 'leonida-tiles',
-        type: 'raster',
-        source: 'leonida',
-        paint: { 'raster-fade-duration': 150 },
-      },
-      ...ROAD_LAYER_SPECS.map((spec) => ({
-        id: `road-graph-${spec.key}`,
-        type: /** @type {'line'} */ ('line'),
-        source: 'road-graph-overlay',
-        filter: /** @type {import('maplibre-gl').FilterSpecification} */ ([
-          '==',
-          ['get', 'class'],
-          spec.key,
-        ]),
-        layout: /** @type {import('maplibre-gl').LineLayerSpecification['layout']} */ ({
-          visibility: 'none',
-          'line-cap': 'round',
-          'line-join': 'round',
-        }),
-        paint: /** @type {import('maplibre-gl').LineLayerSpecification['paint']} */ ({
-          'line-color': roadColorForTheme(spec, theme),
-          'line-opacity': roadOpacityPaint(spec, theme),
-          'line-width': ['interpolate', ['linear'], ['zoom'], 8, spec.widthMin, 15, spec.widthMax],
-          ...(spec.dash ? { 'line-dasharray': spec.dash } : {}),
-        }),
-      })),
-      {
-        id: 'ride-trail-stroke',
-        type: 'line',
-        source: 'ride-trail',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: {
-          'line-color': '#e879f9',
-          'line-width': 2.6,
-          'line-opacity': 0.85,
-        },
-      },
-      {
-        id: 'active-route-casing',
-        type: 'line',
-        source: 'active-route-line',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: {
-          'line-color': '#0a0e14',
-          'line-width': 7,
-          'line-opacity': 0.85,
-        },
-      },
-      {
-        id: 'active-route-stroke',
-        type: 'line',
-        source: 'active-route-line',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: {
-          'line-color': '#f59e0b',
-          'line-width': 3.5,
-          'line-opacity': 0.92,
-        },
-      },
-      {
-        id: 'route-casing',
-        type: 'line',
-        source: 'route-line',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: {
-          'line-color': '#0a0e14',
-          'line-width': 7,
-          'line-opacity': 0.86,
-        },
-      },
-      {
-        id: 'route-stroke',
-        type: 'line',
-        source: 'route-line',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: {
-          'line-color': '#38bdf8',
-          'line-width': 3.5,
-          'line-opacity': 0.96,
-        },
-      },
-      {
-        id: 'route-hit',
-        type: 'line',
-        source: 'route-line',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: {
-          'line-color': '#38bdf8',
-          'line-width': 18,
-          'line-opacity': 0.01,
-        },
-      },
-      {
-        id: 'route-rubberband-line',
-        type: 'line',
-        source: 'route-rubberband',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: {
-          'line-color': '#f8fafc',
-          'line-width': 2.5,
-          'line-dasharray': [3, 3],
-          'line-opacity': 0.92,
-        },
-      },
-      {
-        id: 'route-anchors-dots-layer',
-        type: 'circle',
-        source: 'route-anchors-dots',
-        paint: {
-          'circle-radius': [
-            'interpolate',
-            ['linear'],
-            ['zoom'],
-            8.5,
-            1.5,
-            10.5,
-            2.5,
-            12.5,
-            4,
-            14.5,
-            5.5,
-          ],
-          'circle-color': '#38bdf8',
-          'circle-opacity': ['interpolate', ['linear'], ['zoom'], 8.5, 0.35, 11, 0.85],
-          'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 9, 0.5, 13, 1.5],
-          'circle-stroke-color': '#0a0e14',
-          'circle-stroke-opacity': ['interpolate', ['linear'], ['zoom'], 8.5, 0.35, 11, 0.85],
-        },
-      },
-      {
-        id: 'route-anchors-dot-hover',
-        type: 'circle',
-        source: 'route-anchors-dots',
-        filter: ['==', ['get', 'index'], -1],
-        paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 8.5, 4.5, 11.5, 6.5, 14.5, 8],
-          'circle-color': '#7dd3fc',
-          'circle-opacity': 0.95,
-          'circle-stroke-width': 2,
-          'circle-stroke-color': '#f8fafc',
-        },
-      },
-    ],
-  };
-}
-
-/** @param {number} gradePct */
-function gradeColor(gradePct) {
-  if (!Number.isFinite(gradePct)) return '#cbd5e1';
-  if (gradePct >= 8) return '#ef4444';
-  if (gradePct >= 3) return '#f59e0b';
-  if (gradePct <= -1) return '#22c55e';
-  return '#cbd5e1';
-}
-
-/**
- * @param {number} meters
- * @param {boolean} isImperial
- */
-function formatDistance(meters, isImperial) {
-  const m = Number.isFinite(meters) ? Math.max(0, meters) : 0;
-  if (isImperial) {
-    return `${(m * M_TO_MI).toFixed(1)} mi`;
-  }
-  return `${(m / 1000).toFixed(1)} km`;
-}
-
-/**
- * @param {number} meters
- * @param {boolean} isImperial
- */
-function formatElevation(meters, isImperial) {
-  const m = Number.isFinite(meters) ? Math.max(0, meters) : 0;
-  if (isImperial) {
-    return `${Math.round(m * M_TO_FT).toLocaleString()} ft`;
-  }
-  return `${Math.round(m).toLocaleString()} m`;
-}
-
-/**
- * @param {Array<{ x: number; y: number }>} pts
- * @param {(i: number) => string} colorAtSeg
- * @param {number} yBase
- */
-function buildColoredRuns(pts, colorAtSeg, yBase) {
-  const n = pts.length;
-  if (n < 2) return [];
-  /** @type {Array<{ color: string; lineD: string; areaD: string }>} */
-  const runs = [];
-  let start = 0;
-  let curColor = colorAtSeg(0);
-
-  /**
-   * @param {number} s
-   * @param {number} e
-   * @param {string} color
-   */
-  const pushRun = (s, e, color) => {
-    const first = pts[s];
-    const last = pts[e];
-    let lineD = `M ${first.x.toFixed(1)} ${first.y.toFixed(1)}`;
-    for (let k = s + 1; k <= e; k += 1) {
-      lineD += ` L ${pts[k].x.toFixed(1)} ${pts[k].y.toFixed(1)}`;
-    }
-    const areaD = `${lineD} L ${last.x.toFixed(1)} ${yBase.toFixed(1)} L ${first.x.toFixed(1)} ${yBase.toFixed(1)} Z`;
-    runs.push({ color, lineD, areaD });
-  };
-
-  for (let i = 1; i < n - 1; i += 1) {
-    const nextColor = colorAtSeg(i);
-    if (nextColor !== curColor) {
-      pushRun(start, i, curColor);
-      start = i;
-      curColor = nextColor;
-    }
-  }
-  pushRun(start, n - 1, curColor);
-  return runs;
-}
-
-/**
- * Render a tiny inline elevation sparkline from `0..=255` profile samples.
- * @param {number[]} samples
- * @param {boolean} active
- */
-function renderTinySparkline(samples, active) {
-  const W = 68;
-  const H = 22;
-  const padY = 3;
-  const innerH = H - padY * 2;
-  if (!Array.isArray(samples) || samples.length < 2) {
-    return svg`
-      <svg class="route-mini-spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
-        <line x1="0" y1="${H - 4}" x2="${W}" y2="${H - 4}" stroke="#334155" stroke-width="1.2" />
-      </svg>
-    `;
-  }
-  const n = samples.length;
-  let lineD = '';
-  for (let i = 0; i < n; i += 1) {
-    const x = (i / (n - 1)) * W;
-    const norm = Math.max(0, Math.min(1, samples[i] / 255));
-    const y = padY + innerH * (1 - norm);
-    lineD += i === 0 ? `M ${x.toFixed(1)} ${y.toFixed(1)}` : ` L ${x.toFixed(1)} ${y.toFixed(1)}`;
-  }
-  const areaD = `${lineD} L ${W} ${H} L 0 ${H} Z`;
-  const stroke = active ? '#f59e0b' : '#94a3b8';
-  const fill = active ? 'rgba(245, 158, 11, 0.24)' : 'rgba(148, 163, 184, 0.16)';
-  return svg`
-    <svg class="route-mini-spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
-      <path d=${areaD} fill=${fill} />
-      <path d=${lineD} fill="none" stroke=${stroke} stroke-width="1.5" vector-effect="non-scaling-stroke" />
-    </svg>
-  `;
-}
-
-/**
- * Render a compact 44x44 2D route silhouette SVG from aspect-preserved `0..=255` `[x, y]` points.
- * @param {Array<[number, number]> | undefined} points
- * @param {boolean} active
- */
-function renderShapeThumbnail(points, active) {
-  const stroke = active ? '#f59e0b' : '#38bdf8';
-  if (!Array.isArray(points) || points.length < 2) {
-    return svg`
-      <svg class="route-shape-thumb is-empty" viewBox="-16 -16 287 287" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
-        <line x1="24" y1="128" x2="231" y2="128" stroke="#263142" stroke-width="8" stroke-dasharray="16 14" stroke-linecap="round" />
-        <circle cx="48" cy="128" r="14" fill="#334155" />
-      </svg>
-    `;
-  }
-  const polyPts = points.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
-  const [sx, sy] = points[0];
-  return svg`
-    <svg class="route-shape-thumb" viewBox="-16 -16 287 287" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
-      <polyline
-        points=${polyPts}
-        fill="none"
-        stroke="#0a0e14"
-        stroke-width="4.5"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        vector-effect="non-scaling-stroke"
-      />
-      <polyline
-        points=${polyPts}
-        fill="none"
-        stroke=${stroke}
-        stroke-width="2.2"
-        stroke-linecap="round"
-        stroke-linejoin="round"
-        vector-effect="non-scaling-stroke"
-      />
-      <circle
-        cx=${sx.toFixed(1)}
-        cy=${sy.toFixed(1)}
-        r="12"
-        fill="#22c55e"
-        stroke="#0a0e14"
-        stroke-width="5"
-      />
-    </svg>
-  `;
-}
-
-/** @param {boolean} collapsed */
-function renderChevronIcon(collapsed) {
-  return svg`
-    <svg class="routes-chevron ${collapsed ? 'is-collapsed' : ''}" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-      <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
-    </svg>
-  `;
-}
-
 export class GtbRoutesView extends LitElement {
   static properties = {
     client: { attribute: false },
+    store: { attribute: false },
     snapshot: { attribute: false },
     isImperial: { type: Boolean },
     connected: { type: Boolean },
+    active: { type: Boolean },
     mapTheme: { state: true },
-    mapMode: { state: true },
+    engineState: { state: true },
+    roadsState: { state: true },
     mapConfig: { state: true },
     basemap: { state: true },
     savedRoutes: { state: true },
@@ -621,31 +162,30 @@ export class GtbRoutesView extends LitElement {
     hoveredAnchorIdx: { state: true },
     svgRubberBand: { state: true },
     svgLineHover: { state: true },
-    showRoads: { state: true },
-    roadsLoading: { state: true },
     roadsData: { state: true },
     roadsError: { state: true },
+    regionsData: { state: true },
+    shieldsData: { state: true },
+    landmarksData: { state: true },
+    landmarksState: { state: true },
+    landmarksError: { state: true },
+    selectedLandmark: { state: true },
+    landmarkImgFailedId: { state: true },
     mapSyncing: { state: true },
     mapSyncError: { state: true },
   };
 
-  /** @type {import('maplibre-gl').Map | null} */
-  #map = null;
-  /** @type {ResizeObserver | null} */
-  #resizeObserver = null;
-  /** @type {import('maplibre-gl').Marker[]} */
-  #anchorMarkers = [];
-  /** @type {import('maplibre-gl').Marker | null} */
-  #riderMarker = null;
-  /** @type {HTMLElement | null} */
-  #riderChevronEl = null;
-  /** @type {import('maplibre-gl').Marker | null} */
-  #lineHoverMarker = null;
-  /** @type {GeoJSON.FeatureCollection<GeoJSON.MultiLineString> | null} */
-  #roadsGeoJson = null;
-  /** @type {MapRoadsPayload | null} */
-  #roadsGeoJsonSource = null;
-  /** @type {Array<{ key: string; color: string; dash: string | null; width: number; opacity: number; d: string }> | null} */
+  /** @type {RoutesMapLibreController} */
+  #mapCtrl;
+  /** @type {RideSessionStore | null} */
+  #boundStore = null;
+  /** @type {(() => void) | null} */
+  #releaseRouteDef = null;
+  /** @type {() => void} */
+  #onStoreChange;
+  /** @type {RouteView} */
+  #routeView;
+  /** @type {SvgRoadPath[] | null} */
   #svgRoadPaths = null;
   /** @type {MapRoadsPayload | null} */
   #svgRoadPathsSource = null;
@@ -654,18 +194,6 @@ export class GtbRoutesView extends LitElement {
   /** @type {MapInteraction} */
   #interaction = IDLE;
   #markersDirty = false;
-  /** @type {((ev: import('maplibre-gl').MapMouseEvent) => void) | null} */
-  #onMapLineMove = null;
-  /** @type {(() => void) | null} */
-  #onMapLineUp = null;
-  /** @type {((ev: import('maplibre-gl').MapTouchEvent) => void) | null} */
-  #onMapLineTouchMove = null;
-  /** @type {(() => void) | null} */
-  #onMapLineTouchEnd = null;
-  /** @type {(() => void) | null} */
-  #onMapLineTouchCancel = null;
-  #mapStyleReady = false;
-  #mapTileLoaded = false;
   #hasAutoFramed = false;
   #prevConnected = false;
   #snapSeq = 0;
@@ -676,12 +204,6 @@ export class GtbRoutesView extends LitElement {
   #failedSnapKey = null;
   /** @type {{ key: string; draft: RouteDraft } | null} */
   #pendingSnap = null;
-  /** @type {string | null} */
-  #fetchedActiveRouteId = null;
-  /** @type {RoutePoint[]} */
-  #rawTrail = [];
-  /** @type {number | null} */
-  #lastElapsedS = null;
   /** @type {number | null} */
   #deleteTimer = null;
   /** @type {number | null} */
@@ -695,14 +217,19 @@ export class GtbRoutesView extends LitElement {
     super();
     /** @type {BridgeClient | null} */
     this.client = null;
+    /** @type {RideSessionStore | null} */
+    this.store = null;
     /** @type {UiSnapshot | null} */
     this.snapshot = null;
     this.isImperial = false;
     this.connected = false;
+    this.active = true;
     /** @type {'night' | 'day'} */
     this.mapTheme = 'night';
-    /** @type {'maplibre' | 'svg'} */
-    this.mapMode = canUseWebGL() ? 'maplibre' : 'svg';
+    /** @type {MapEngineState} */
+    this.engineState = canUseWebGL() ? 'maplibre' : 'svg-fallback';
+    /** @type {RoadsOverlayState} */
+    this.roadsState = 'hidden';
     /** @type {MapConfig | null} */
     this.mapConfig = null;
     /** @type {BasemapData | null} */
@@ -743,26 +270,105 @@ export class GtbRoutesView extends LitElement {
     this.svgRubberBand = [];
     /** @type {{ x: number; y: number } | null} */
     this.svgLineHover = null;
-    this.showRoads = false;
-    this.roadsLoading = false;
     /** @type {MapRoadsPayload | null} */
     this.roadsData = null;
     /** @type {string | null} */
     this.roadsError = null;
+    /** @type {MapRegionGroup[] | null} */
+    this.regionsData = null;
+    /** @type {MapHighwayShield[] | null} */
+    this.shieldsData = null;
+    /** @type {MapLandmark[] | null} */
+    this.landmarksData = null;
+    /** @type {RoadsOverlayState} */
+    this.landmarksState = 'hidden';
+    /** @type {string | null} */
+    this.landmarksError = null;
+    /** @type {{ landmark: MapLandmark; x: number; y: number } | null} */
+    this.selectedLandmark = null;
+    /** @type {string | null} */
+    this.landmarkImgFailedId = null;
     this.mapSyncing = false;
     /** @type {string | null} */
     this.mapSyncError = null;
-    this.svgView = {
-      x: SVG_WORLD_DEFAULT.minX,
-      y: -SVG_WORLD_DEFAULT.maxY,
-      w: SVG_WORLD_DEFAULT.maxX - SVG_WORLD_DEFAULT.minX,
-      h: SVG_WORLD_DEFAULT.maxY - SVG_WORLD_DEFAULT.minY,
+    this.svgView = defaultSvgView();
+    this.#routeView = deriveRouteView(this.draft, this.derivedSnap);
+
+    this.#mapCtrl = new RoutesMapLibreController({
+      getTheme: () => this.mapTheme,
+      getTileVersions: () => this.mapConfig?.tile_versions,
+      getViewMode: () => this.viewMode,
+      getRouteView: () => this.#routeView,
+      getControlPointCount: () => this.draft.controlPoints.length,
+      getReverseRoute: () => this.draft.reverseRoute,
+      getFocusedAnchorIdx: () => this.focusedAnchorIdx,
+      getHoveredAnchorIdx: () => this.hoveredAnchorIdx,
+      getInteraction: () => this.#interaction,
+      setInteraction: (next) => {
+        this.#interaction = next;
+      },
+      transitionInteraction: (next) => this.#transition(next),
+      cancelInteraction: () => this.#cancelInteraction(),
+      findClosestLeg: (gx, gy) => this.#findClosestLeg(gx, gy),
+      neighborAnchors: (idx) => this.#neighborAnchors(idx),
+      rubberBandPts: (prev, x, y, next) => this.#rubberBandPts(prev, x, y, next),
+      onAppendAnchor: (x, y) => this.#appendAnchor(x, y),
+      onInsertAnchor: (idx, x, y) => this.#insertAnchor(idx, x, y),
+      onMoveAnchor: (idx, x, y) => this.#updateAnchorPosition(idx, x, y),
+      onFocusAnchor: (idx) => {
+        this.focusedAnchorIdx = idx;
+      },
+      onHoverAnchor: (idx) => {
+        this.hoveredAnchorIdx = idx;
+      },
+      onSelectLandmark: (landmark, point) => {
+        this.#selectLandmark(landmark, point);
+      },
+      onDismissLandmark: () => {
+        if (this.selectedLandmark) {
+          this.selectedLandmark = null;
+        }
+      },
+      onClearMarkersDirty: () => {
+        this.#markersDirty = false;
+      },
+      onAutoFrameLock: () => {
+        this.#hasAutoFramed = true;
+      },
+      onStyleLoaded: () => {
+        this.#mapCtrl.syncRoadsOverlay(this.#roadsVisible(), this.roadsData, this.mapTheme);
+        this.#mapCtrl.syncRegionsOverlay(this.regionsData);
+        this.#mapCtrl.syncShieldsOverlay(this.shieldsData);
+        this.#mapCtrl.syncLandmarksOverlay(this.#landmarksVisible(), this.landmarksData);
+        this.#mapCtrl.syncSelectedLandmark(this.selectedLandmark?.landmark.id ?? null);
+        this.#mapCtrl.syncTrailOverlay(this.trail);
+        this.#mapCtrl.syncActiveRouteOverlay(this.#activeOverlayGeometry());
+        this.#mapCtrl.syncRouteLayer(this.#routeView);
+        if (canSyncMarkers(this.#interaction)) {
+          this.#markersDirty = false;
+          this.#mapCtrl.syncAnchorMarkers(this.#routeView);
+        } else {
+          this.#markersDirty = true;
+        }
+        this.#mapCtrl.syncHoveredAnchorDot();
+        this.#mapCtrl.syncRiderMarker(this.snapshot, hasLiveRiderPos(this.snapshot));
+        this.#maybeAutoFrame();
+      },
+      onFallbackToSvg: () => this.#activateSvgFallback(),
+    });
+
+    this.#onStoreChange = () => {
+      this.#pullFromStore();
     };
 
     this.#onKeyDown = (ev) => {
+      if (!this.active) return;
       if (ev.key === 'Escape') {
         this.#cancelInteraction();
         this.#disarmDelete();
+        if (this.selectedLandmark) {
+          this.selectedLandmark = null;
+        }
         if (this.recordingsOpen) {
           this.recordingsOpen = false;
         }
@@ -782,6 +388,7 @@ export class GtbRoutesView extends LitElement {
     window.addEventListener('keydown', this.#onKeyDown);
     window.addEventListener('blur', this.#onWindowBlur);
     this.#restoreDraft();
+    this.#bindStore(this.store);
     this.#prevConnected = Boolean(this.connected);
     void this.#loadInitialData();
   }
@@ -789,11 +396,36 @@ export class GtbRoutesView extends LitElement {
   disconnectedCallback() {
     window.removeEventListener('keydown', this.#onKeyDown);
     window.removeEventListener('blur', this.#onWindowBlur);
+    this.#bindStore(null);
     this.#cancelInteraction();
     this.#disarmDelete();
     this.#stopMapSyncPoll();
-    this.#destroyMap();
+    this.#mapCtrl.destroy();
     super.disconnectedCallback();
+  }
+
+  /** @param {RideSessionStore | null} nextStore */
+  #bindStore(nextStore) {
+    if (this.#boundStore === nextStore) return;
+    this.#releaseRouteDef?.();
+    this.#releaseRouteDef = null;
+    this.#boundStore?.removeEventListener('change', this.#onStoreChange);
+    this.#boundStore = nextStore;
+    if (nextStore) {
+      nextStore.addEventListener('change', this.#onStoreChange);
+      this.#releaseRouteDef = nextStore.retainActiveRouteDef();
+      this.#pullFromStore();
+    }
+  }
+
+  #pullFromStore() {
+    if (!this.#boundStore) return;
+    if (this.activeRouteDef !== this.#boundStore.activeRouteDef) {
+      this.activeRouteDef = this.#boundStore.activeRouteDef;
+    }
+    if (this.trail !== this.#boundStore.trail) {
+      this.trail = this.#boundStore.trail;
+    }
   }
 
   #restoreDraft() {
@@ -805,8 +437,20 @@ export class GtbRoutesView extends LitElement {
     savePersistedDraft(this.draft);
   }
 
+  #roadsVisible() {
+    return this.roadsState !== 'hidden';
+  }
+
+  #landmarksVisible() {
+    return this.landmarksState !== 'hidden';
+  }
+
   /** @param {Map<string, unknown>} changed */
   willUpdate(changed) {
+    if (changed.has('store')) {
+      this.#bindStore(this.store);
+    }
+
     const key = draftSnapKey(this.draft);
 
     if (this.#failedSnapKey !== null && key !== this.#failedSnapKey) {
@@ -852,14 +496,19 @@ export class GtbRoutesView extends LitElement {
         this.derivedSnap = null;
         this.snapping = false;
       }
-      return;
-    }
-
-    if (this.connected && this.client && key !== this.#lastSnapKey && key !== this.#failedSnapKey) {
+    } else if (
+      this.connected &&
+      this.client &&
+      key !== this.#lastSnapKey &&
+      key !== this.#failedSnapKey
+    ) {
       this.#lastSnapKey = key;
       this.#pendingSnap = { key, draft: this.draft };
       this.snapping = true;
     }
+
+    // Memoize RouteView ONCE per update cycle instead of recomputing throughout render().
+    this.#routeView = deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping });
   }
 
   /** @param {Map<string, unknown>} changed */
@@ -867,10 +516,12 @@ export class GtbRoutesView extends LitElement {
     if (changed.has('connected')) {
       const nowConnected = Boolean(this.connected);
       if (nowConnected && !this.#prevConnected) {
-        this.#fetchedActiveRouteId = null;
         void this.#loadInitialData();
       }
       this.#prevConnected = nowConnected;
+    }
+    if (changed.has('active') && this.active) {
+      window.requestAnimationFrame(() => this.#mapCtrl.resize());
     }
     if (changed.has('draft')) {
       this.#persistDraft();
@@ -880,31 +531,30 @@ export class GtbRoutesView extends LitElement {
       this.#pendingSnap = null;
       void this.#syncDerivedSnap(pending.key, pending.draft);
     }
-    if (this.mapMode === 'maplibre' && !this.#map) {
-      this.#initMap();
-    }
-    if (changed.has('snapshot')) {
-      this.#ingestLivePosition();
-      this.#syncActiveRouteFetch();
-      if (this.#map) {
-        this.#syncRiderMarker();
+    if (this.engineState === 'maplibre' && !this.#mapCtrl.mounted) {
+      const container = this.querySelector('.routes-maplibre-host');
+      if (container instanceof HTMLElement) {
+        this.#mapCtrl.init(container);
       }
     }
-    if (this.#map) {
+    if (changed.has('mapConfig')) {
+      this.#mapCtrl.syncTileVersionIfChanged();
+    }
+    if (changed.has('snapshot') && this.#mapCtrl.mounted) {
+      this.#mapCtrl.syncRiderMarker(this.snapshot, hasLiveRiderPos(this.snapshot));
+    }
+    if (this.#mapCtrl.mounted) {
       if (
         changed.has('draft') ||
         changed.has('derivedSnap') ||
         changed.has('snapping') ||
         changed.has('viewMode')
       ) {
-        const view = deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping });
-        this.#syncMapRouteLayer(view);
-        // Never destroy & recreate MapLibre markers while a drag/shape gesture is in flight —
-        // defer syncing until `#transition` exits the interactive drag state.
+        this.#mapCtrl.syncRouteLayer(this.#routeView);
         if (changed.has('draft') || changed.has('derivedSnap') || changed.has('viewMode')) {
           if (canSyncMarkers(this.#interaction)) {
             this.#markersDirty = false;
-            this.#syncAnchorMarkers(view);
+            this.#mapCtrl.syncAnchorMarkers(this.#routeView);
           } else {
             this.#markersDirty = true;
           }
@@ -912,26 +562,38 @@ export class GtbRoutesView extends LitElement {
       } else if (changed.has('focusedAnchorIdx')) {
         if (canSyncMarkers(this.#interaction)) {
           this.#markersDirty = false;
-          this.#syncAnchorMarkers(
-            deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping }),
-          );
+          this.#mapCtrl.syncAnchorMarkers(this.#routeView);
         } else {
           this.#markersDirty = true;
         }
       }
       if (changed.has('hoveredAnchorIdx')) {
-        this.#syncHoveredAnchorDot();
+        this.#mapCtrl.syncHoveredAnchorDot();
       }
       if (changed.has('activeRouteDef')) {
-        this.#syncActiveRouteOverlay();
+        this.#mapCtrl.syncActiveRouteOverlay(this.#activeOverlayGeometry());
         this.#maybeAutoFrame();
       }
       if (changed.has('trail')) {
-        this.#syncTrailOverlay();
+        this.#mapCtrl.syncTrailOverlay(this.trail);
         this.#maybeAutoFrame();
       }
-      if (changed.has('showRoads') || changed.has('roadsData') || changed.has('mapTheme')) {
-        this.#syncRoadsOverlay();
+      if (changed.has('roadsState') || changed.has('roadsData') || changed.has('mapTheme')) {
+        this.#mapCtrl.syncRoadsOverlay(this.#roadsVisible(), this.roadsData, this.mapTheme);
+      }
+      if (changed.has('regionsData')) {
+        this.#mapCtrl.syncRegionsOverlay(this.regionsData);
+      }
+      if (changed.has('shieldsData')) {
+        this.#mapCtrl.syncShieldsOverlay(this.shieldsData);
+      }
+      if (changed.has('landmarksState') || changed.has('landmarksData')) {
+        this.#mapCtrl.syncLandmarksOverlay(this.#landmarksVisible(), this.landmarksData);
+      }
+      if (changed.has('selectedLandmark') || changed.has('landmarksState')) {
+        this.#mapCtrl.syncSelectedLandmark(
+          this.#landmarksVisible() ? (this.selectedLandmark?.landmark.id ?? null) : null,
+        );
       }
     } else if (changed.has('activeRouteDef') || changed.has('trail')) {
       this.#maybeAutoFrame();
@@ -940,10 +602,9 @@ export class GtbRoutesView extends LitElement {
 
   async #loadInitialData() {
     if (!this.client) return;
-    const [cfgRes, listRes, trailRes] = await Promise.allSettled([
+    const [cfgRes, listRes] = await Promise.allSettled([
       this.client.getMapConfig(),
       this.client.listRoutes(),
-      this.client.getRideTrail(),
     ]);
     if (cfgRes.status === 'fulfilled') {
       this.mapConfig = cfgRes.value;
@@ -962,15 +623,25 @@ export class GtbRoutesView extends LitElement {
     if (listRes.status === 'fulfilled') {
       this.savedRoutes = listRes.value.routes ?? [];
     }
-    if (trailRes.status === 'fulfilled' && Array.isArray(trailRes.value?.points)) {
-      this.#rawTrail = trailRes.value.points.slice();
-      this.trail = downsampleTrail(this.#rawTrail, TRAIL_MAX_POINTS);
-    }
-    this.#syncActiveRouteFetch();
-    if (this.mapMode === 'svg' && this.mapConfig?.has_basemap) {
+    if (this.engineState === 'svg-fallback' && this.mapConfig?.has_basemap) {
       void this.#loadBasemap();
     }
+    void this.#loadMapMetadataOverlays();
     this.#maybeAutoFrame();
+  }
+
+  async #loadMapMetadataOverlays() {
+    if (!this.client) return;
+    const [regionsRes, shieldsRes] = await Promise.allSettled([
+      this.client.getMapRegions(),
+      this.client.getMapShields(),
+    ]);
+    if (regionsRes.status === 'fulfilled' && Array.isArray(regionsRes.value)) {
+      this.regionsData = regionsRes.value;
+    }
+    if (shieldsRes.status === 'fulfilled' && Array.isArray(shieldsRes.value)) {
+      this.shieldsData = shieldsRes.value;
+    }
   }
 
   async #loadBasemap() {
@@ -1012,9 +683,12 @@ export class GtbRoutesView extends LitElement {
         this.mapSyncing = false;
         this.mapSyncError = null;
         this.#stopMapSyncPoll();
-        if (!prevLoaded && this.showRoads) {
+        if (!prevLoaded && this.#roadsVisible()) {
           this.roadsData = null;
           void this.#loadRoads();
+        }
+        if (!prevLoaded) {
+          void this.#loadMapMetadataOverlays();
         }
         return;
       }
@@ -1054,41 +728,6 @@ export class GtbRoutesView extends LitElement {
     }
   }
 
-  /** @param {boolean} floating */
-  #renderMapDownloadBanner(floating) {
-    if (!this.mapConfig || this.mapConfig.graph_loaded || this.mapConfig.graph_loading) {
-      return null;
-    }
-    const busy = this.mapSyncing || this.mapConfig.map_sync_status === 'syncing';
-    const errText =
-      this.mapSyncError ??
-      (this.mapConfig.map_sync_status === 'error'
-        ? (this.mapConfig.map_sync_error ?? 'Road graph download failed.')
-        : null);
-    return html`
-      <div
-        class="routes-map-download ${floating ? 'routes-card is-floating' : ''}"
-        data-testid="routes-map-download-banner"
-      >
-        <div class="routes-map-download-row">
-          <span class="routes-map-download-text">
-            Road graph not downloaded (straight-line routing).
-          </span>
-          <button
-            type="button"
-            class="keycap compact"
-            data-testid="btn-download-road-graph"
-            ?disabled=${busy}
-            @click=${() => this.#triggerMapSync()}
-          >
-            ${busy ? 'Downloading…' : 'Download (~8 MB)'}
-          </button>
-        </div>
-        ${errText ? html`<p class="routes-map-download-err" role="alert">${errText}</p>` : null}
-      </div>
-    `;
-  }
-
   async #refreshRoutes() {
     if (!this.client) return;
     try {
@@ -1099,354 +738,14 @@ export class GtbRoutesView extends LitElement {
     }
   }
 
-  #syncActiveRouteFetch() {
-    const activeId = this.snapshot?.active_route?.id ?? null;
-    if (!activeId) {
-      if (this.#fetchedActiveRouteId !== null || this.activeRouteDef !== null) {
-        this.#fetchedActiveRouteId = null;
-        this.activeRouteDef = null;
-      }
-      return;
-    }
-    if (activeId === this.#fetchedActiveRouteId || !this.client) return;
-    this.#fetchedActiveRouteId = activeId;
-    void this.client
-      .getRoute(activeId)
-      .then((def) => {
-        if (this.#fetchedActiveRouteId === activeId) {
-          this.activeRouteDef = def;
-        }
-      })
-      .catch(() => {
-        if (this.#fetchedActiveRouteId === activeId) {
-          this.#fetchedActiveRouteId = null;
-        }
-      });
-  }
-
-  #ingestLivePosition() {
-    const s = this.snapshot;
-    if (!s) return;
-    const prevElapsed = this.#lastElapsedS;
-    const rideReset =
-      prevElapsed !== null &&
-      ((s.elapsed_s + 5 < prevElapsed && s.elapsed_s <= 5) ||
-        (s.distance_m === 0 && prevElapsed > 0 && s.elapsed_s === 0));
-    this.#lastElapsedS = s.elapsed_s;
-    if (rideReset) {
-      this.#rawTrail = [];
-      this.trail = [];
-    }
-
-    if (!this.#hasLiveRiderPos()) return;
-    const px = /** @type {number} */ (s.pos_x);
-    const py = /** @type {number} */ (s.pos_y);
-    const last = this.#rawTrail.at(-1);
-    if (!last || Math.hypot(px - last.x, py - last.y) >= TRAIL_MIN_STEP_M) {
-      this.#rawTrail.push({ x: px, y: py, z: 0 });
-      this.trail = downsampleTrail(this.#rawTrail, TRAIL_MAX_POINTS);
-    }
-  }
-
   #activateSvgFallback() {
-    if (this.mapMode === 'svg') return;
-    this.#destroyMap();
-    this.mapMode = 'svg';
+    if (this.engineState === 'svg-fallback') return;
+    this.#cancelInteraction();
+    this.#markersDirty = false;
+    this.#mapCtrl.destroy();
+    this.engineState = 'svg-fallback';
     if (this.mapConfig?.has_basemap) {
       void this.#loadBasemap();
-    }
-  }
-
-  #initMap() {
-    const container = this.querySelector('.routes-maplibre-host');
-    if (!(container instanceof HTMLElement)) return;
-    try {
-      ensurePmtilesProtocol();
-      const map = new maplibregl.Map({
-        container,
-        style: buildMapStyle(this.mapTheme),
-        center: INITIAL_CENTER,
-        zoom: INITIAL_ZOOM,
-        minZoom: 8,
-        maxZoom: 16,
-        maxBounds: MAP_MAX_BOUNDS,
-        attributionControl: false,
-        dragRotate: false,
-        pitchWithRotate: false,
-      });
-
-      map.on('style.load', () => {
-        this.#mapStyleReady = true;
-        this.#syncRoadsOverlay();
-        this.#syncTrailOverlay();
-        this.#syncActiveRouteOverlay();
-        const view = deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping });
-        this.#syncMapRouteLayer(view);
-        if (canSyncMarkers(this.#interaction)) {
-          this.#markersDirty = false;
-          this.#syncAnchorMarkers(view);
-        } else {
-          this.#markersDirty = true;
-        }
-        this.#syncHoveredAnchorDot();
-        this.#syncRiderMarker();
-        this.#maybeAutoFrame();
-      });
-
-      map.on('dragstart', () => {
-        this.#hasAutoFramed = true;
-      });
-
-      map.on('zoomstart', (ev) => {
-        if (ev?.originalEvent) {
-          this.#hasAutoFramed = true;
-        }
-      });
-
-      map.on('load', () => {
-        map.resize();
-      });
-
-      map.on('sourcedata', (ev) => {
-        if (ev.sourceId === 'leonida' && ev.isSourceLoaded) {
-          this.#mapTileLoaded = true;
-        }
-      });
-
-      map.on('error', (ev) => {
-        const errMsg = String(ev?.error?.message ?? '');
-        const isTileOrGlErr =
-          !this.#mapTileLoaded || /webgl|gpu|context|pmtiles|failed to fetch|network/i.test(errMsg);
-        if (isTileOrGlErr) {
-          this.#activateSvgFallback();
-        }
-      });
-
-      map.on('mousemove', 'route-hit', (ev) => {
-        if (
-          this.viewMode !== 'edit' ||
-          !canShowLineHover(this.#interaction) ||
-          this.draft.controlPoints.length < 2 ||
-          (ev.originalEvent?.target instanceof Element &&
-            ev.originalEvent.target.closest('.map-anchor-pin')) ||
-          (map.getLayer('route-anchors-dots-layer') &&
-            map.queryRenderedFeatures(ev.point, { layers: ['route-anchors-dots-layer'] }).length >
-              0)
-        ) {
-          this.#updateLineHoverMarker(null, false);
-          return;
-        }
-        const [gx, gy] = lngLatToGame(ev.lngLat.lng, ev.lngLat.lat);
-        const leg = this.#findClosestLeg(gx, gy);
-        if (!leg) return;
-        map.getCanvas().style.cursor = 'pointer';
-        this.#updateLineHoverMarker({ x: leg.closestX, y: leg.closestY }, false);
-      });
-
-      map.on('mouseleave', 'route-hit', () => {
-        if (this.#interaction.kind === 'shaping-leg') return;
-        map.getCanvas().style.cursor = '';
-        this.#updateLineHoverMarker(null, false);
-      });
-
-      map.on('mousedown', 'route-hit', (ev) => {
-        if (
-          this.viewMode !== 'edit' ||
-          ev.originalEvent.button !== 0 ||
-          this.draft.controlPoints.length < 2 ||
-          (ev.originalEvent.target instanceof Element &&
-            ev.originalEvent.target.closest('.map-anchor-pin')) ||
-          (map.getLayer('route-anchors-dots-layer') &&
-            map.queryRenderedFeatures(ev.point, { layers: ['route-anchors-dots-layer'] }).length >
-              0)
-        ) {
-          return;
-        }
-        const [gx, gy] = lngLatToGame(ev.lngLat.lng, ev.lngLat.lat);
-        const leg = this.#findClosestLeg(gx, gy);
-        if (!leg) return;
-
-        const next = startLegShape(this.#interaction, {
-          insertIndex: leg.insertIndex,
-          prev: leg.prev,
-          next: leg.next,
-          startX: ev.originalEvent.clientX,
-          startY: ev.originalEvent.clientY,
-          x: leg.closestX,
-          y: leg.closestY,
-        });
-        if (next === this.#interaction) return;
-
-        ev.preventDefault();
-        this.#transition(next);
-        map.dragPan.disable();
-        this.#updateLineHoverMarker({ x: leg.closestX, y: leg.closestY }, false);
-
-        this.#onMapLineMove = (moveEv) => {
-          if (this.#interaction.kind !== 'shaping-leg') return;
-          const moved =
-            this.#interaction.moved ||
-            Math.hypot(
-              moveEv.originalEvent.clientX - this.#interaction.startX,
-              moveEv.originalEvent.clientY - this.#interaction.startY,
-            ) >= SHAPE_DRAG_THRESHOLD_PX;
-          if (!moved) return;
-          const [mx, my] = lngLatToGame(moveEv.lngLat.lng, moveEv.lngLat.lat);
-          const nextState = moveLegShape(this.#interaction, { x: mx, y: my, moved: true });
-          this.#transition(nextState);
-          if (nextState.kind !== 'shaping-leg') return;
-          map.getCanvas().style.cursor = 'grabbing';
-          this.#updateLineHoverMarker({ x: mx, y: my }, true);
-          this.#syncRubberBand(this.#rubberBandPts(nextState.prev, mx, my, nextState.next));
-        };
-
-        this.#onMapLineUp = () => {
-          const { state: committed, effect } = commitInteraction(this.#interaction, Date.now());
-          if (effect.type === 'insert-anchor') {
-            if (this.#insertAnchor(effect.insertIndex, effect.x, effect.y)) {
-              this.#markersDirty = false;
-            }
-          }
-          this.#transition(committed);
-        };
-
-        map.on('mousemove', this.#onMapLineMove);
-        window.addEventListener('mouseup', this.#onMapLineUp, { once: true });
-      });
-
-      map.on('mouseenter', 'route-anchors-dots-layer', (ev) => {
-        if (this.viewMode !== 'edit') return;
-        const idx = ev.features?.[0]?.properties?.index;
-        if (typeof idx === 'number' && Number.isFinite(idx)) {
-          map.getCanvas().style.cursor = 'pointer';
-          this.hoveredAnchorIdx = idx;
-        }
-      });
-
-      map.on('mouseleave', 'route-anchors-dots-layer', () => {
-        if (this.#interaction.kind !== 'shaping-leg') {
-          map.getCanvas().style.cursor = '';
-        }
-        this.hoveredAnchorIdx = null;
-      });
-
-      map.on('click', 'route-anchors-dots-layer', (ev) => {
-        if (this.viewMode !== 'edit') return;
-        const idx = ev.features?.[0]?.properties?.index;
-        if (typeof idx === 'number' && Number.isFinite(idx)) {
-          ev.originalEvent?.stopPropagation();
-          this.focusedAnchorIdx = idx;
-          this.hoveredAnchorIdx = null;
-        }
-      });
-
-      map.on('touchstart', 'route-hit', (ev) => {
-        const orig = ev.originalEvent;
-        if (
-          this.viewMode !== 'edit' ||
-          orig.touches.length !== 1 ||
-          this.draft.controlPoints.length < 2 ||
-          (orig.target instanceof Element && orig.target.closest('.map-anchor-pin')) ||
-          (map.getLayer('route-anchors-dots-layer') &&
-            map.queryRenderedFeatures(ev.point, { layers: ['route-anchors-dots-layer'] }).length >
-              0)
-        ) {
-          return;
-        }
-        const [gx, gy] = lngLatToGame(ev.lngLat.lng, ev.lngLat.lat);
-        const leg = this.#findClosestLeg(gx, gy);
-        if (!leg) return;
-
-        const touch = orig.touches[0];
-        const next = startLegShape(this.#interaction, {
-          insertIndex: leg.insertIndex,
-          prev: leg.prev,
-          next: leg.next,
-          startX: touch.clientX,
-          startY: touch.clientY,
-          x: leg.closestX,
-          y: leg.closestY,
-        });
-        if (next === this.#interaction) return;
-
-        ev.preventDefault();
-        this.#transition(next);
-        map.dragPan.disable();
-        this.#updateLineHoverMarker({ x: leg.closestX, y: leg.closestY }, false);
-
-        this.#onMapLineTouchMove = (moveEv) => {
-          if (this.#interaction.kind !== 'shaping-leg') return;
-          if (moveEv.originalEvent.touches.length !== 1) {
-            this.#cancelInteraction();
-            return;
-          }
-          const t = moveEv.originalEvent.touches[0];
-          const moved =
-            this.#interaction.moved ||
-            Math.hypot(
-              t.clientX - this.#interaction.startX,
-              t.clientY - this.#interaction.startY,
-            ) >= SHAPE_DRAG_THRESHOLD_PX;
-          if (!moved) return;
-          const [mx, my] = lngLatToGame(moveEv.lngLat.lng, moveEv.lngLat.lat);
-          const nextState = moveLegShape(this.#interaction, { x: mx, y: my, moved: true });
-          this.#transition(nextState);
-          if (nextState.kind !== 'shaping-leg') return;
-          this.#updateLineHoverMarker({ x: mx, y: my }, true);
-          this.#syncRubberBand(this.#rubberBandPts(nextState.prev, mx, my, nextState.next));
-        };
-
-        this.#onMapLineTouchEnd = () => {
-          const { state: committed, effect } = commitInteraction(this.#interaction, Date.now());
-          if (effect.type === 'insert-anchor') {
-            if (this.#insertAnchor(effect.insertIndex, effect.x, effect.y)) {
-              this.#markersDirty = false;
-            }
-          }
-          this.#transition(committed);
-        };
-
-        this.#onMapLineTouchCancel = () => {
-          this.#cancelInteraction();
-        };
-
-        map.on('touchmove', this.#onMapLineTouchMove);
-        window.addEventListener('touchend', this.#onMapLineTouchEnd, { once: true });
-        window.addEventListener('touchcancel', this.#onMapLineTouchCancel, { once: true });
-      });
-
-      map.on('click', (ev) => {
-        if (this.viewMode !== 'edit') return;
-        const now = Date.now();
-        this.#interaction = expireCooldown(this.#interaction, now);
-        if (
-          !canAppendOnClick(this.#interaction, now) ||
-          (ev.originalEvent?.target instanceof Element &&
-            ev.originalEvent.target.closest('.map-anchor-pin'))
-        ) {
-          return;
-        }
-        if (
-          map.getLayer('route-anchors-dots-layer') &&
-          map.queryRenderedFeatures(ev.point, { layers: ['route-anchors-dots-layer'] }).length > 0
-        ) {
-          return;
-        }
-        const [x, y] = lngLatToGame(ev.lngLat.lng, ev.lngLat.lat);
-        this.#appendAnchor(x, y);
-      });
-
-      this.#map = map;
-
-      if (typeof ResizeObserver !== 'undefined') {
-        this.#resizeObserver?.disconnect();
-        this.#resizeObserver = new ResizeObserver(() => {
-          this.#map?.resize();
-        });
-        this.#resizeObserver.observe(container);
-      }
-    } catch {
-      this.#activateSvgFallback();
     }
   }
 
@@ -1457,45 +756,19 @@ export class GtbRoutesView extends LitElement {
     if (prev.kind === next.kind) return;
 
     if (prev.kind === 'shaping-leg') {
-      if (this.#map && this.#onMapLineMove) {
-        this.#map.off('mousemove', this.#onMapLineMove);
-      }
-      if (this.#onMapLineUp) {
-        window.removeEventListener('mouseup', this.#onMapLineUp);
-      }
-      if (this.#map && this.#onMapLineTouchMove) {
-        this.#map.off('touchmove', this.#onMapLineTouchMove);
-      }
-      if (this.#onMapLineTouchEnd) {
-        window.removeEventListener('touchend', this.#onMapLineTouchEnd);
-      }
-      if (this.#onMapLineTouchCancel) {
-        window.removeEventListener('touchcancel', this.#onMapLineTouchCancel);
-      }
-      this.#onMapLineMove = null;
-      this.#onMapLineUp = null;
-      this.#onMapLineTouchMove = null;
-      this.#onMapLineTouchEnd = null;
-      this.#onMapLineTouchCancel = null;
-      if (this.#map) {
-        this.#map.dragPan.enable();
-        this.#map.getCanvas().style.cursor = '';
-      }
-      this.#updateLineHoverMarker(null, false);
+      this.#mapCtrl.cleanupLegShapeListeners();
       this.svgLineHover = null;
     }
 
     if (isInteractiveDrag(prev) && !isInteractiveDrag(next)) {
-      this.#syncRubberBand([]);
+      this.#mapCtrl.syncRubberBand([]);
       this.svgRubberBand = [];
       if (prev.kind === 'dragging-anchor' && next.kind === 'idle') {
         this.#markersDirty = true;
       }
       if (this.#markersDirty && canSyncMarkers(next)) {
         this.#markersDirty = false;
-        this.#syncAnchorMarkers(
-          deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping }),
-        );
+        this.#mapCtrl.syncAnchorMarkers(this.#routeView);
       }
     }
   }
@@ -1509,39 +782,13 @@ export class GtbRoutesView extends LitElement {
    * @param {DisplayControlPoint[]} [points]
    * @returns {{ prev: DisplayControlPoint | null; next: DisplayControlPoint | null }}
    */
-  #neighborAnchors(index, points = deriveRouteView(this.draft, this.derivedSnap).displayPoints) {
+  #neighborAnchors(index, points = this.#routeView.displayPoints) {
     const len = points.length;
     const prev =
       index > 0 ? points[index - 1] : this.draft.loopRoute && len >= 2 ? points[len - 1] : null;
     const next =
       index < len - 1 ? points[index + 1] : this.draft.loopRoute && len >= 2 ? points[0] : null;
     return { prev, next };
-  }
-
-  #destroyMap() {
-    this.#cancelInteraction();
-    this.#markersDirty = false;
-    this.#resizeObserver?.disconnect();
-    this.#resizeObserver = null;
-    for (const m of this.#anchorMarkers) {
-      m.remove();
-    }
-    this.#anchorMarkers = [];
-    this.#lineHoverMarker?.remove();
-    this.#lineHoverMarker = null;
-    this.#riderMarker?.remove();
-    this.#riderMarker = null;
-    this.#riderChevronEl = null;
-    this.#mapStyleReady = false;
-    this.#mapTileLoaded = false;
-    if (this.#map) {
-      try {
-        this.#map.remove();
-      } catch {
-        // Ignore teardown errors on lost WebGL contexts.
-      }
-      this.#map = null;
-    }
   }
 
   /**
@@ -1567,7 +814,7 @@ export class GtbRoutesView extends LitElement {
    * @param {number} py
    */
   #findClosestLeg(px, py) {
-    const view = deriveRouteView(this.draft, this.derivedSnap);
+    const view = this.#routeView;
     const pts = view.displayPoints;
     const m = pts.length;
     const geom = view.canonicalGeometry;
@@ -1624,7 +871,7 @@ export class GtbRoutesView extends LitElement {
 
   #maybeAutoFrame() {
     if (this.#hasAutoFramed || this.viewMode !== 'view') return;
-    if (this.#map && !this.#mapStyleReady) return;
+    if (this.#mapCtrl.mounted && !this.#mapCtrl.styleReady) return;
     const activeGeom = this.#activeOverlayGeometry();
     if (activeGeom.length >= 2) {
       this.#hasAutoFramed = true;
@@ -1645,397 +892,141 @@ export class GtbRoutesView extends LitElement {
   }
 
   #toggleRoads() {
-    const next = !this.showRoads;
-    this.showRoads = next;
-    if (next && !this.roadsData && !this.roadsLoading) {
-      void this.#loadRoads();
+    if (this.#roadsVisible()) {
+      this.roadsState = 'hidden';
+      return;
+    }
+    if (this.roadsData) {
+      this.roadsState = 'ready';
+      return;
+    }
+    void this.#loadRoads();
+  }
+
+  #toggleLandmarks() {
+    if (this.#landmarksVisible()) {
+      this.landmarksState = 'hidden';
+      this.selectedLandmark = null;
+      return;
+    }
+    if (this.landmarksData) {
+      this.landmarksState = 'ready';
+      return;
+    }
+    void this.#loadLandmarks();
+  }
+
+  async #loadLandmarks() {
+    if (!this.client || this.landmarksState === 'loading') return;
+    this.landmarksState = 'loading';
+    this.landmarksError = null;
+    try {
+      const payload = await this.client.getMapLandmarks();
+      this.landmarksData = payload;
+      if (this.landmarksState === 'loading') {
+        this.landmarksState = 'ready';
+      }
+    } catch (err) {
+      this.landmarksError = err instanceof Error ? err.message : 'Failed to load landmarks';
+      if (this.landmarksState === 'loading') {
+        this.landmarksState = 'error';
+      }
     }
   }
 
+  /**
+   * @param {MapLandmark} landmark
+   * @param {{ x: number; y: number }} point
+   */
+  #selectLandmark(landmark, point) {
+    this.landmarkImgFailedId = null;
+    this.selectedLandmark = { landmark, x: point.x, y: point.y };
+  }
+
+  /** @param {MapLandmark} landmark */
+  #addLandmarkToRoute(landmark) {
+    if (this.viewMode !== 'edit') {
+      this.#enterEditMode();
+    }
+    this.#appendAnchor(landmark.x, landmark.y, landmark.name);
+    this.selectedLandmark = null;
+  }
+
   async #loadRoads() {
-    if (!this.client || this.roadsLoading) return;
-    this.roadsLoading = true;
+    if (!this.client || this.roadsState === 'loading') return;
+    this.roadsState = 'loading';
     this.roadsError = null;
     try {
       const payload = await this.client.getMapRoads();
       this.roadsData = payload;
+      if (this.roadsState === 'loading') {
+        this.roadsState = 'ready';
+      }
     } catch (err) {
       this.roadsError = err instanceof Error ? err.message : 'Failed to load roads';
-    } finally {
-      this.roadsLoading = false;
+      if (this.roadsState === 'loading') {
+        this.roadsState = 'error';
+      }
     }
-  }
-
-  #getRoadsGeoJson() {
-    if (!this.roadsData) {
-      this.#roadsGeoJson = null;
-      this.#roadsGeoJsonSource = null;
-      return EMPTY_MULTI_LINE_FC;
-    }
-    if (this.#roadsGeoJsonSource !== this.roadsData || !this.#roadsGeoJson) {
-      this.#roadsGeoJsonSource = this.roadsData;
-      this.#roadsGeoJson = buildRoadsGeoJson(this.roadsData, gameToLngLat);
-    }
-    return this.#roadsGeoJson;
   }
 
   #getSvgRoadPaths() {
-    if (!this.showRoads || !this.roadsData?.lines) return [];
+    if (!this.#roadsVisible() || !this.roadsData?.lines) return [];
     const theme = this.mapTheme;
     if (
       this.#svgRoadPathsSource !== this.roadsData ||
       this.#svgRoadPathsTheme !== theme ||
       !this.#svgRoadPaths
     ) {
-      const linesByClass = this.roadsData.lines;
       this.#svgRoadPathsSource = this.roadsData;
       this.#svgRoadPathsTheme = theme;
-      this.#svgRoadPaths = ROAD_LAYER_SPECS.map((spec) => {
-        const rawLines = Array.isArray(linesByClass[spec.key]) ? linesByClass[spec.key] : [];
-        let d = '';
-        for (const flat of rawLines) {
-          if (!Array.isArray(flat) || flat.length < 4) continue;
-          let started = false;
-          for (let i = 0; i + 1 < flat.length; i += 2) {
-            const x = flat[i];
-            const y = flat[i + 1];
-            if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
-            d += `${started ? 'L' : 'M'}${x.toFixed(0)} ${(-y).toFixed(0)} `;
-            started = true;
-          }
-        }
-        return {
-          key: spec.key,
-          color: roadColorForTheme(spec, theme),
-          dash: spec.svgDash,
-          width: spec.widthMin,
-          opacity: theme === 'day' ? spec.opacityDay : spec.opacityNight,
-          d: d.trim(),
-        };
-      }).filter((item) => item.d.length > 0);
+      this.#svgRoadPaths = buildSvgRoadPaths(this.roadsData, theme);
     }
     return this.#svgRoadPaths;
-  }
-
-  #syncRoadsOverlay() {
-    if (!this.#map || !this.#mapStyleReady) return;
-    const src = this.#map.getSource('road-graph-overlay');
-    const visible = Boolean(this.showRoads && this.roadsData);
-    if (src && 'setData' in src && typeof src.setData === 'function') {
-      src.setData(visible ? this.#getRoadsGeoJson() : EMPTY_MULTI_LINE_FC);
-    }
-    for (const spec of ROAD_LAYER_SPECS) {
-      const layerId = `road-graph-${spec.key}`;
-      if (!this.#map.getLayer(layerId)) continue;
-      this.#map.setLayoutProperty(layerId, 'visibility', visible ? 'visible' : 'none');
-      this.#map.setPaintProperty(layerId, 'line-color', roadColorForTheme(spec, this.mapTheme));
-      this.#map.setPaintProperty(layerId, 'line-opacity', roadOpacityPaint(spec, this.mapTheme));
-    }
-  }
-
-  #syncTrailOverlay() {
-    if (!this.#map || !this.#mapStyleReady) return;
-    const src = this.#map.getSource('ride-trail');
-    if (src && 'setData' in src && typeof src.setData === 'function') {
-      src.setData(pointsToLineFc(this.trail));
-    }
-  }
-
-  #syncActiveRouteOverlay() {
-    if (!this.#map || !this.#mapStyleReady) return;
-    const src = this.#map.getSource('active-route-line');
-    if (src && 'setData' in src && typeof src.setData === 'function') {
-      src.setData(pointsToLineFc(this.#activeOverlayGeometry()));
-    }
-  }
-
-  /** @param {RouteView} [view] */
-  #syncMapRouteLayer(
-    view = deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping }),
-  ) {
-    if (!this.#map || !this.#mapStyleReady) return;
-    const src = this.#map.getSource('route-line');
-    if (src && 'setData' in src && typeof src.setData === 'function') {
-      src.setData(this.viewMode === 'edit' ? pointsToLineFc(view.geometry) : EMPTY_LINE_FC);
-    }
-    if (this.#map.getLayer('route-stroke')) {
-      this.#map.setPaintProperty(
-        'route-stroke',
-        'line-opacity',
-        view.retainedPriorSnap ? 0.42 : 0.96,
-      );
-    }
-    if (this.#map.getLayer('route-casing')) {
-      this.#map.setPaintProperty(
-        'route-casing',
-        'line-opacity',
-        view.retainedPriorSnap ? 0.36 : 0.86,
-      );
-    }
-  }
-
-  #syncHoveredAnchorDot() {
-    if (!this.#map || !this.#mapStyleReady) return;
-    if (!this.#map.getLayer('route-anchors-dot-hover')) return;
-    this.#map.setFilter('route-anchors-dot-hover', [
-      '==',
-      ['get', 'index'],
-      this.hoveredAnchorIdx ?? -1,
-    ]);
-  }
-
-  /** @param {RoutePoint[]} pts */
-  #syncRubberBand(pts) {
-    if (!this.#map || !this.#mapStyleReady) return;
-    const src = this.#map.getSource('route-rubberband');
-    if (src && 'setData' in src && typeof src.setData === 'function') {
-      src.setData(pointsToLineFc(pts));
-    }
-  }
-
-  /**
-   * @param {{ x: number; y: number } | null} pt
-   * @param {boolean} dragging
-   */
-  #updateLineHoverMarker(pt, dragging) {
-    if (!this.#map || !pt) {
-      this.#lineHoverMarker?.remove();
-      this.#lineHoverMarker = null;
-      return;
-    }
-    const lngLat = gameToLngLat(pt.x, pt.y);
-    if (!this.#lineHoverMarker) {
-      const el = document.createElement('div');
-      el.className = `map-line-hover-dot${dragging ? ' is-dragging' : ''}`;
-      el.title = 'Drag or click to reshape';
-      this.#lineHoverMarker = new maplibregl.Marker({ element: el, anchor: 'center' })
-        .setLngLat(lngLat)
-        .addTo(this.#map);
-    } else {
-      this.#lineHoverMarker.setLngLat(lngLat);
-      this.#lineHoverMarker.getElement().className = `map-line-hover-dot${dragging ? ' is-dragging' : ''}`;
-    }
-  }
-
-  /** @param {RouteView} [view] */
-  #syncAnchorMarkers(
-    view = deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping }),
-  ) {
-    for (const m of this.#anchorMarkers) {
-      m.remove();
-    }
-    this.#anchorMarkers = [];
-    if (!this.#map) return;
-    if (this.viewMode !== 'edit') {
-      const dotSrc = this.#mapStyleReady ? this.#map.getSource('route-anchors-dots') : null;
-      if (dotSrc && 'setData' in dotSrc && typeof dotSrc.setData === 'function') {
-        dotSrc.setData(EMPTY_POINT_FC);
-      }
-      return;
-    }
-
-    const list = view.displayPoints;
-    const n = list.length;
-    const rev = this.draft.reverseRoute && n > 1;
-    const clustered = n > ANCHOR_CLUSTER_THRESHOLD;
-    /** @type {Array<GeoJSON.Feature<GeoJSON.Point>>} */
-    const dotFeatures = [];
-
-    for (let i = 0; i < n; i += 1) {
-      const a = list[i];
-      const effIdx = rev ? n - 1 - i : i;
-      const isStart = effIdx === 0;
-      const isEnd = effIdx === n - 1 && n > 1;
-      const isPromoted = this.focusedAnchorIdx === i;
-
-      if (clustered && !isStart && !isEnd && !isPromoted) {
-        dotFeatures.push({
-          type: 'Feature',
-          properties: { index: i },
-          geometry: {
-            type: 'Point',
-            coordinates: gameToLngLat(a.x, a.y),
-          },
-        });
-        continue;
-      }
-
-      const el = document.createElement('div');
-      const roleCls = isStart ? ' is-start' : isEnd ? ' is-end' : '';
-      const focusCls = this.focusedAnchorIdx === i ? ' is-focused' : '';
-      const labelNum = effIdx + 1;
-      el.className = `map-anchor-pin is-draggable${roleCls}${focusCls}`;
-      el.title = `Point ${labelNum} — drag to move (${Math.round(a.x)}, ${Math.round(a.y)})`;
-      const inner = document.createElement('span');
-      inner.className = 'map-anchor-pin-inner';
-      inner.textContent = String(labelNum);
-      el.appendChild(inner);
-      el.addEventListener('click', (ev) => {
-        ev.stopPropagation();
-        this.focusedAnchorIdx = i;
-      });
-
-      const marker = new maplibregl.Marker({ element: el, anchor: 'center', draggable: true })
-        .setLngLat(gameToLngLat(a.x, a.y))
-        .addTo(this.#map);
-
-      marker.on('dragstart', () => {
-        const ll = marker.getLngLat();
-        const [gx, gy] = lngLatToGame(ll.lng, ll.lat);
-        const { prev, next: nextAnchor } = this.#neighborAnchors(i);
-        const next = startAnchorDrag(this.#interaction, {
-          index: i,
-          startX: gx,
-          startY: gy,
-          x: gx,
-          y: gy,
-          prev,
-          next: nextAnchor,
-        });
-        if (next === this.#interaction) return;
-        this.#transition(next);
-        this.focusedAnchorIdx = i;
-        this.#updateLineHoverMarker(null, false);
-        this.#syncRubberBand(this.#rubberBandPts(prev, gx, gy, nextAnchor));
-      });
-
-      marker.on('drag', () => {
-        if (this.#interaction.kind !== 'dragging-anchor' || this.#interaction.index !== i) return;
-        const ll = marker.getLngLat();
-        const [gx, gy] = lngLatToGame(ll.lng, ll.lat);
-        const next = moveAnchorDrag(this.#interaction, { x: gx, y: gy, moved: true });
-        this.#transition(next);
-        if (next.kind === 'dragging-anchor') {
-          this.#syncRubberBand(this.#rubberBandPts(next.prev, gx, gy, next.next));
-        }
-      });
-
-      marker.on('dragend', () => {
-        if (this.#interaction.kind !== 'dragging-anchor' || this.#interaction.index !== i) return;
-        const ll = marker.getLngLat();
-        const [gx, gy] = lngLatToGame(ll.lng, ll.lat);
-        const moved =
-          this.#interaction.moved ||
-          Math.hypot(gx - this.#interaction.startX, gy - this.#interaction.startY) > 0.01;
-        const finalState = moveAnchorDrag(this.#interaction, { x: gx, y: gy, moved });
-        const { state: committed, effect } = commitInteraction(finalState, Date.now());
-        if (effect.type === 'move-anchor') {
-          if (this.#updateAnchorPosition(effect.index, effect.x, effect.y)) {
-            this.#markersDirty = false;
-          }
-        }
-        this.#transition(committed);
-      });
-
-      this.#anchorMarkers.push(marker);
-    }
-
-    const dotSrc = this.#mapStyleReady ? this.#map.getSource('route-anchors-dots') : null;
-    if (dotSrc && 'setData' in dotSrc && typeof dotSrc.setData === 'function') {
-      dotSrc.setData(
-        dotFeatures.length > 0
-          ? { type: 'FeatureCollection', features: dotFeatures }
-          : EMPTY_POINT_FC,
-      );
-    }
-    this.#syncHoveredAnchorDot();
-  }
-
-  #hasLiveRiderPos() {
-    const s = this.snapshot;
-    if (!s || s.game_state === 'WAIT') return false;
-    return Number.isFinite(s.pos_x) && Number.isFinite(s.pos_y);
-  }
-
-  #syncRiderMarker() {
-    if (!this.#map) return;
-    if (!this.#hasLiveRiderPos()) {
-      this.#riderMarker?.remove();
-      this.#riderMarker = null;
-      this.#riderChevronEl = null;
-      return;
-    }
-    const posX = /** @type {number} */ (this.snapshot?.pos_x);
-    const posY = /** @type {number} */ (this.snapshot?.pos_y);
-    const bearing = gtaHeadingToBearing(this.snapshot?.heading_rad ?? 0);
-    const lngLat = gameToLngLat(posX, posY);
-
-    if (!this.#riderMarker) {
-      const el = document.createElement('div');
-      el.className = 'map-rider-pin';
-      el.title = 'Live Rider Position';
-      el.innerHTML =
-        '<svg viewBox="0 0 24 24" width="22" height="22"><polygon points="12,2 20,20 12,15.5 4,20" fill="#22c55e" stroke="#0a0e14" stroke-width="2.2" stroke-linejoin="round"/></svg>';
-      const chevron = /** @type {HTMLElement | null} */ (el.firstElementChild);
-      this.#riderChevronEl = chevron;
-      this.#riderMarker = new maplibregl.Marker({ element: el, anchor: 'center' })
-        .setLngLat(lngLat)
-        .addTo(this.#map);
-    } else {
-      this.#riderMarker.setLngLat(lngLat);
-    }
-
-    if (this.#riderChevronEl) {
-      this.#riderChevronEl.style.transform = `rotate(${bearing.toFixed(1)}deg)`;
-    }
   }
 
   /** @param {'night' | 'day'} theme */
   #setMapTheme(theme) {
     if (this.mapTheme === theme) return;
     this.mapTheme = theme;
-    if (this.#map) {
-      this.#mapStyleReady = false;
-      this.#map.setStyle(buildMapStyle(theme));
+    if (this.#mapCtrl.mounted) {
+      this.#mapCtrl.setStyle(theme, this.mapConfig?.tile_versions);
     }
   }
 
   #zoomIn() {
-    if (this.#map) {
-      this.#map.zoomIn({ duration: prefersReducedMotion() ? 0 : 220 });
+    if (this.#mapCtrl.mounted) {
+      this.#mapCtrl.zoomIn();
     } else {
-      this.#svgZoom(0.75);
+      this.svgView = svgZoomView(this.svgView, 0.75);
     }
   }
 
   #zoomOut() {
-    if (this.#map) {
-      this.#map.zoomOut({ duration: prefersReducedMotion() ? 0 : 220 });
+    if (this.#mapCtrl.mounted) {
+      this.#mapCtrl.zoomOut();
     } else {
-      this.#svgZoom(1.33);
+      this.svgView = svgZoomView(this.svgView, 1.33);
     }
   }
 
   #resetView() {
-    if (this.#map) {
-      this.#map.easeTo({
-        center: INITIAL_CENTER,
-        zoom: INITIAL_ZOOM,
-        duration: prefersReducedMotion() ? 0 : 350,
-      });
+    if (this.#mapCtrl.mounted) {
+      this.#mapCtrl.resetView();
     } else {
-      this.#svgResetView();
+      this.svgView = defaultSvgView();
     }
   }
 
   #centerOnRider() {
-    if (!this.#hasLiveRiderPos()) return;
+    if (!hasLiveRiderPos(this.snapshot)) return;
     const posX = /** @type {number} */ (this.snapshot?.pos_x);
     const posY = /** @type {number} */ (this.snapshot?.pos_y);
-    if (this.#map) {
-      this.#map.easeTo({
-        center: gameToLngLat(posX, posY),
-        zoom: Math.max(this.#map.getZoom(), 13),
-        duration: prefersReducedMotion() ? 0 : 450,
-      });
+    if (this.#mapCtrl.mounted) {
+      this.#mapCtrl.centerOnPoint(posX, posY);
     } else {
       const span = 2200;
-      this.svgView = {
-        x: posX - span * 0.5,
-        y: -posY - span * 0.5,
-        w: span,
-        h: span,
-      };
+      this.svgView = { x: posX - span * 0.5, y: -posY - span * 0.5, w: span, h: span };
     }
   }
 
@@ -2054,44 +1045,25 @@ export class GtbRoutesView extends LitElement {
     }
     if (!Number.isFinite(minX)) return;
 
-    if (this.#map) {
-      const motionDur = prefersReducedMotion() ? 0 : 400;
-      if (points.length === 1 || (maxX - minX < 20 && maxY - minY < 20)) {
-        this.#map.easeTo({ center: gameToLngLat(minX, minY), zoom: 13.5, duration: motionDur });
-      } else {
-        const sw = gameToLngLat(minX, minY);
-        const ne = gameToLngLat(maxX, maxY);
-        const wide = this.clientWidth >= 901;
-        const padding = wide
-          ? {
-              top: 64,
-              bottom: 148,
-              left: this.builderCollapsed ? 64 : 352,
-              right: this.savedCollapsed ? 64 : 332,
-            }
-          : { top: 88, bottom: 28, left: 28, right: 28 };
-        this.#map.fitBounds([sw, ne], {
-          padding,
-          maxZoom: 14.5,
-          duration: prefersReducedMotion() ? 0 : 450,
-        });
-      }
+    if (this.#mapCtrl.mounted) {
+      const wide = this.clientWidth >= 901;
+      const padding = wide
+        ? {
+            top: 64,
+            bottom: 148,
+            left: this.builderCollapsed ? 64 : 352,
+            right: this.savedCollapsed ? 64 : 332,
+          }
+        : { top: 88, bottom: 28, left: 28, right: 28 };
+      this.#mapCtrl.fitBounds(minX, maxX, minY, maxY, padding);
     } else {
-      const pad = Math.max(350, Math.max(maxX - minX, maxY - minY) * 0.18);
-      const w = Math.max(1000, maxX - minX + pad * 2);
-      const h = Math.max(1000, maxY - minY + pad * 2);
-      const cx = (minX + maxX) * 0.5;
-      const cy = (minY + maxY) * 0.5;
-      this.svgView = { x: cx - w * 0.5, y: -cy - h * 0.5, w, h };
+      this.svgView = svgFitBounds(minX, maxX, minY, maxY);
     }
   }
 
-  /**
-   * @param {number} x
-   * @param {number} y
-   */
-  #appendAnchor(x, y) {
-    const next = appendControlPoint(this.draft, x, y);
+  /** @param {number} x @param {number} y @param {string} [name] */
+  #appendAnchor(x, y, name) {
+    const next = appendControlPoint(this.draft, x, y, undefined, name);
     if (next === this.draft) return;
     this.#loadSeq += 1;
     this.feedback = null;
@@ -2099,12 +1071,7 @@ export class GtbRoutesView extends LitElement {
     this.focusedAnchorIdx = next.controlPoints.length - 1;
   }
 
-  /**
-   * @param {number} index
-   * @param {number} x
-   * @param {number} y
-   * @returns {boolean}
-   */
+  /** @param {number} index @param {number} x @param {number} y @returns {boolean} */
   #updateAnchorPosition(index, x, y) {
     const next = moveControlPoint(this.draft, index, x, y);
     if (next === this.draft) return false;
@@ -2115,12 +1082,7 @@ export class GtbRoutesView extends LitElement {
     return true;
   }
 
-  /**
-   * @param {number} index
-   * @param {number} x
-   * @param {number} y
-   * @returns {boolean}
-   */
+  /** @param {number} index @param {number} x @param {number} y @returns {boolean} */
   #insertAnchor(index, x, y) {
     const clamped = Math.max(0, Math.min(this.draft.controlPoints.length, index));
     const next = insertControlPoint(this.draft, index, x, y);
@@ -2133,10 +1095,7 @@ export class GtbRoutesView extends LitElement {
     return true;
   }
 
-  /**
-   * @param {number} index
-   * @param {-1 | 1} delta
-   */
+  /** @param {number} index @param {-1 | 1} delta */
   #moveAnchor(index, delta) {
     const next = reorderControlPoint(this.draft, index, delta);
     if (next === this.draft) return;
@@ -2164,24 +1123,14 @@ export class GtbRoutesView extends LitElement {
 
   /** @param {number} index */
   #focusAnchor(index) {
-    const view = deriveRouteView(this.draft, this.derivedSnap);
-    const a = view.displayPoints[index];
+    const a = this.#routeView.displayPoints[index];
     if (!a) return;
     this.focusedAnchorIdx = index;
-    if (this.#map) {
-      this.#map.flyTo({
-        center: gameToLngLat(a.x, a.y),
-        zoom: Math.max(this.#map.getZoom(), 13.2),
-        duration: prefersReducedMotion() ? 0 : 420,
-      });
+    if (this.#mapCtrl.mounted) {
+      this.#mapCtrl.flyToAnchor(a.x, a.y);
     } else {
       const span = Math.min(this.svgView.w, 3600);
-      this.svgView = {
-        x: a.x - span * 0.5,
-        y: -a.y - span * 0.5,
-        w: span,
-        h: span,
-      };
+      this.svgView = { x: a.x - span * 0.5, y: -a.y - span * 0.5, w: span, h: span };
     }
   }
 
@@ -2246,8 +1195,6 @@ export class GtbRoutesView extends LitElement {
   }
 
   /**
-   * Fetch derived snapped road geometry for `(key, draft)`.
-   * Never mutates `this.draft.controlPoints`.
    * @param {string} key
    * @param {RouteDraft} draft
    */
@@ -2283,7 +1230,7 @@ export class GtbRoutesView extends LitElement {
 
   async #saveCurrentRoute() {
     if (!this.client || this.draft.controlPoints.length < 2 || this.saving) return;
-    const view = deriveRouteView(this.draft, this.derivedSnap);
+    const view = this.#routeView;
     const snapData = !view.isStale && this.derivedSnap ? this.derivedSnap.data : null;
     const anchorsToSave = view.displayPoints.map((p) => ({
       x: p.x,
@@ -2497,67 +1444,25 @@ export class GtbRoutesView extends LitElement {
     }
   }
 
-  /* ---------- Interactive SVG Basemap Fallback Pan/Zoom/Click ---------- */
-
-  /** @param {number} factor */
-  #svgZoom(factor) {
-    const v = this.svgView;
-    const nw = Math.max(800, Math.min(34000, v.w * factor));
-    const nh = Math.max(800, Math.min(34000, v.h * factor));
-    this.svgView = {
-      x: v.x + (v.w - nw) * 0.5,
-      y: v.y + (v.h - nh) * 0.5,
-      w: nw,
-      h: nh,
-    };
-  }
-
-  #svgResetView() {
-    this.svgView = {
-      x: SVG_WORLD_DEFAULT.minX,
-      y: -SVG_WORLD_DEFAULT.maxY,
-      w: SVG_WORLD_DEFAULT.maxX - SVG_WORLD_DEFAULT.minX,
-      h: SVG_WORLD_DEFAULT.maxY - SVG_WORLD_DEFAULT.minY,
-    };
-  }
+  /* ---------- Interactive SVG Basemap Fallback Handlers ---------- */
 
   /** @param {WheelEvent} ev */
   #onSvgWheel(ev) {
     this.#hasAutoFramed = true;
+    if (this.selectedLandmark) {
+      this.selectedLandmark = null;
+    }
     ev.preventDefault();
     const factor = ev.deltaY > 0 ? 1.2 : 0.82;
-    this.#svgZoom(factor);
+    this.svgView = svgZoomView(this.svgView, factor);
   }
 
-  /**
-   * @param {SVGSVGElement} el
-   * @param {number} clientX
-   * @param {number} clientY
-   * @returns {[number, number] | null}
-   */
-  #svgClientToWorld(el, clientX, clientY) {
-    const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    const v = this.svgView;
-    const scale = Math.max(v.w / rect.width, v.h / rect.height);
-    const renderedW = v.w / scale;
-    const renderedH = v.h / scale;
-    const offX = (rect.width - renderedW) * 0.5;
-    const offY = (rect.height - renderedH) * 0.5;
-    const worldX = v.x + (clientX - rect.left - offX) * scale;
-    const worldY = -(v.y + (clientY - rect.top - offY) * scale);
-    return [worldX, worldY];
-  }
-
-  /**
-   * @param {number} idx
-   * @param {PointerEvent} ev
-   */
+  /** @param {number} idx @param {PointerEvent} ev */
   #onSvgAnchorPointerDown(idx, ev) {
     if (this.viewMode !== 'edit' || ev.button !== 0) return;
     const svgEl = this.querySelector('.routes-svg-canvas');
     if (!(svgEl instanceof SVGSVGElement)) return;
-    const view = deriveRouteView(this.draft, this.derivedSnap);
+    const view = this.#routeView;
     const a = view.displayPoints[idx];
     if (!a) return;
     const { prev, next: nextAnchor } = this.#neighborAnchors(idx, view.displayPoints);
@@ -2589,7 +1494,7 @@ export class GtbRoutesView extends LitElement {
     }
     const svgEl = this.querySelector('.routes-svg-canvas');
     if (!(svgEl instanceof SVGSVGElement)) return;
-    const pt = this.#svgClientToWorld(svgEl, ev.clientX, ev.clientY);
+    const pt = svgClientToWorld(svgEl, this.svgView, ev.clientX, ev.clientY);
     if (!pt) return;
     const leg = this.#findClosestLeg(pt[0], pt[1]);
     this.svgLineHover = leg ? { x: leg.closestX, y: leg.closestY } : null;
@@ -2600,7 +1505,7 @@ export class GtbRoutesView extends LitElement {
     if (this.viewMode !== 'edit' || ev.button !== 0 || this.draft.controlPoints.length < 2) return;
     const svgEl = this.querySelector('.routes-svg-canvas');
     if (!(svgEl instanceof SVGSVGElement)) return;
-    const pt = this.#svgClientToWorld(svgEl, ev.clientX, ev.clientY);
+    const pt = svgClientToWorld(svgEl, this.svgView, ev.clientX, ev.clientY);
     if (!pt) return;
     const leg = this.#findClosestLeg(pt[0], pt[1]);
     if (!leg) return;
@@ -2650,7 +1555,7 @@ export class GtbRoutesView extends LitElement {
         const moved =
           cur.moved || Math.hypot(ev.clientX - cur.startX, ev.clientY - cur.startY) >= 5;
         if (!moved) return;
-        const pt = this.#svgClientToWorld(el, ev.clientX, ev.clientY);
+        const pt = svgClientToWorld(el, this.svgView, ev.clientX, ev.clientY);
         if (!pt) return;
         const [wx, wy] = pt;
         const next = moveAnchorDrag(cur, { x: wx, y: wy, moved: true });
@@ -2663,7 +1568,7 @@ export class GtbRoutesView extends LitElement {
           cur.moved ||
           Math.hypot(ev.clientX - cur.startX, ev.clientY - cur.startY) >= SHAPE_DRAG_THRESHOLD_PX;
         if (!moved) return;
-        const pt = this.#svgClientToWorld(el, ev.clientX, ev.clientY);
+        const pt = svgClientToWorld(el, this.svgView, ev.clientX, ev.clientY);
         if (!pt) return;
         const [wx, wy] = pt;
         const next = moveLegShape(cur, { x: wx, y: wy, moved: true });
@@ -2687,11 +1592,10 @@ export class GtbRoutesView extends LitElement {
         }
         if (viewBox) {
           this.#hasAutoFramed = true;
-          this.svgView = {
-            ...this.svgView,
-            x: viewBox.x,
-            y: viewBox.y,
-          };
+          if (this.selectedLandmark) {
+            this.selectedLandmark = null;
+          }
+          this.svgView = { ...this.svgView, x: viewBox.x, y: viewBox.y };
         }
         return;
       }
@@ -2732,9 +1636,12 @@ export class GtbRoutesView extends LitElement {
           return;
         }
         this.#cancelInteraction();
+        if (this.selectedLandmark) {
+          this.selectedLandmark = null;
+        }
         if (this.viewMode !== 'edit') return;
         const el = /** @type {SVGSVGElement} */ (ev.currentTarget);
-        const pt = this.#svgClientToWorld(el, ev.clientX, ev.clientY);
+        const pt = svgClientToWorld(el, this.svgView, ev.clientX, ev.clientY);
         if (!pt) return;
         this.#appendAnchor(pt[0], pt[1]);
         return;
@@ -2745,354 +1652,37 @@ export class GtbRoutesView extends LitElement {
     }
   }
 
-  #onSvgPointerCancel() {
-    this.#cancelInteraction();
-  }
-
-  /** @param {RouteView} view */
-  #renderSvgFallbackMap(view) {
-    const isEdit = this.viewMode === 'edit';
-    const v = this.svgView;
-    const geom = isEdit ? view.geometry : [];
-    const activeGeom = this.#activeOverlayGeometry();
-    const geomPts = geom.map((p) => `${p.x.toFixed(1)},${(-p.y).toFixed(1)}`).join(' ');
-    const activePts = activeGeom.map((p) => `${p.x.toFixed(1)},${(-p.y).toFixed(1)}`).join(' ');
-    const trailPts = this.trail.map((p) => `${p.x.toFixed(1)},${(-p.y).toFixed(1)}`).join(' ');
-    const rubberPts = this.svgRubberBand
-      .map((p) => `${p.x.toFixed(1)},${(-p.y).toFixed(1)}`)
-      .join(' ');
-    const scaleFactor = v.w / 1000;
-    const pinR = Math.max(40, scaleFactor * 11);
-    const fontSize = Math.max(36, scaleFactor * 10);
-    const labelSize = Math.max(44, scaleFactor * 10.5);
-
-    const gridStep = 2000;
-    const gxStart = Math.floor((v.x - v.w) / gridStep) * gridStep;
-    const gxEnd = Math.ceil((v.x + v.w * 2) / gridStep) * gridStep;
-    const gyStart = Math.floor((v.y - v.h) / gridStep) * gridStep;
-    const gyEnd = Math.ceil((v.y + v.h * 2) / gridStep) * gridStep;
-    /** @type {number[]} */
-    const gridXs = [];
-    for (let x = gxStart; x <= gxEnd; x += gridStep) gridXs.push(x);
-    /** @type {number[]} */
-    const gridYs = [];
-    for (let y = gyStart; y <= gyEnd; y += gridStep) gridYs.push(y);
-
-    const landRegions = (this.basemap?.land_regions ?? []).filter(
-      (r) => r.level === 'state' || r.level === 'county',
-    );
-    const waterBodies = this.basemap?.water ?? [];
-    const majorPlaces = (this.basemap?.places ?? [])
-      .filter((p) => p.kind === 'county' || p.kind === 'town')
-      .slice(0, 28);
-    const svgRoads = this.#getSvgRoadPaths();
-
-    const hasRider = this.#hasLiveRiderPos();
-    const riderX = this.snapshot?.pos_x ?? 0;
-    const riderY = this.snapshot?.pos_y ?? 0;
-    const riderBearing = gtaHeadingToBearing(this.snapshot?.heading_rad ?? 0);
-    const chev = pinR * 1.1;
-
-    const isDay = this.mapTheme === 'day';
-    const gridStroke = isDay ? 'rgba(71,85,105,0.12)' : 'rgba(148,163,184,0.07)';
-    const landStateFill = isDay ? '#e8dfd0' : '#141b25';
-    const landCountyFill = isDay ? 'rgba(216, 204, 184, 0.5)' : 'rgba(30, 41, 59, 0.34)';
-    const landStroke = isDay ? '#c7ba9f' : '#283446';
-    const waterFill = isDay ? '#b8d0e0' : '#0b1724';
-    const waterStroke = isDay ? '#96b4c8' : '#182b40';
-    const placeFill = isDay ? 'rgba(51, 65, 85, 0.68)' : 'rgba(148, 163, 184, 0.55)';
-
+  /** @param {boolean} floating */
+  #renderMapDownloadBanner(floating) {
+    if (!this.mapConfig || this.mapConfig.graph_loaded || this.mapConfig.graph_loading) {
+      return null;
+    }
+    const busy = this.mapSyncing || this.mapConfig.map_sync_status === 'syncing';
+    const errText =
+      this.mapSyncError ??
+      (this.mapConfig.map_sync_status === 'error'
+        ? (this.mapConfig.map_sync_error ?? 'Road graph download failed.')
+        : null);
     return html`
       <div
-        class="routes-svg-wrap"
-        data-testid="routes-svg-map"
-        data-map-theme=${this.mapTheme}
-        style=${isDay ? 'background: #b8d0e0;' : ''}
+        class="routes-map-download ${floating ? 'routes-card is-floating' : ''}"
+        data-testid="routes-map-download-banner"
       >
-        <svg
-          class="routes-svg-canvas"
-          viewBox="${v.x.toFixed(0)} ${v.y.toFixed(0)} ${v.w.toFixed(0)} ${v.h.toFixed(0)}"
-          preserveAspectRatio="xMidYMid meet"
-          role="application"
-          aria-label="Leonida interactive route map"
-          @wheel=${this.#onSvgWheel}
-          @pointerdown=${this.#onSvgPointerDown}
-          @pointermove=${this.#onSvgPointerMove}
-          @pointerup=${this.#onSvgPointerUp}
-          @pointercancel=${this.#onSvgPointerCancel}
-        >
-          ${gridXs.map(
-            (x) =>
-              svg`<line x1=${x} y1=${gyStart} x2=${x} y2=${gyEnd} stroke=${gridStroke} stroke-width=${scaleFactor * 1} />`,
-          )}
-          ${gridYs.map(
-            (y) =>
-              svg`<line x1=${gxStart} y1=${y} x2=${gxEnd} y2=${y} stroke=${gridStroke} stroke-width=${scaleFactor * 1} />`,
-          )}
-
-          ${landRegions.map(
-            (reg) => svg`
-              <path
-                d=${ringsToSvgPath(reg.rings)}
-                fill=${reg.level === 'state' ? landStateFill : landCountyFill}
-                stroke=${landStroke}
-                stroke-width=${scaleFactor * 1.4}
-              />
-            `,
-          )}
-
-          ${waterBodies.map(
-            (w) => svg`
-              <path
-                d=${ringsToSvgPath(w.rings)}
-                fill=${waterFill}
-                stroke=${waterStroke}
-                stroke-width=${scaleFactor * 1}
-              />
-            `,
-          )}
-
-          ${majorPlaces.map(
-            (p) => svg`
-              <text
-                x=${p.x.toFixed(0)}
-                y=${(-p.y).toFixed(0)}
-                fill=${placeFill}
-                font-size=${labelSize.toFixed(0)}
-                font-family="Bahnschrift, sans-serif"
-                text-anchor="middle"
-                style="pointer-events: none; user-select: none;"
-              >${p.name}</text>
-            `,
-          )}
-
-          ${
-            svgRoads.length > 0
-              ? svg`
-                  <g class="svg-road-graph-layer" data-testid="svg-roads-layer" style="pointer-events: none;">
-                    ${svgRoads.map(
-                      (layer) => svg`
-                        <path
-                          data-road-class=${layer.key}
-                          d=${layer.d}
-                          fill="none"
-                          stroke=${layer.color}
-                          stroke-opacity=${layer.opacity}
-                          stroke-width=${(scaleFactor * layer.width).toFixed(1)}
-                          stroke-dasharray=${
-                            layer.dash
-                              ? layer.dash
-                                  .split(' ')
-                                  .map((n) => (Number(n) * scaleFactor).toFixed(1))
-                                  .join(' ')
-                              : 'none'
-                          }
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                        />
-                      `,
-                    )}
-                  </g>
-                `
-              : null
-          }
-
-          ${
-            this.trail.length >= 2
-              ? svg`
-                  <polyline
-                    points=${trailPts}
-                    fill="none"
-                    stroke="#e879f9"
-                    stroke-width=${(scaleFactor * 2.6).toFixed(1)}
-                    stroke-opacity="0.85"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                `
-              : null
-          }
-
-          ${
-            activeGeom.length >= 2
-              ? svg`
-                  <polyline
-                    points=${activePts}
-                    fill="none"
-                    stroke="#0a0e14"
-                    stroke-width=${(scaleFactor * 6.5).toFixed(1)}
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                  <polyline
-                    points=${activePts}
-                    fill="none"
-                    stroke="#f59e0b"
-                    stroke-width=${(scaleFactor * 3.2).toFixed(1)}
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                `
-              : null
-          }
-
-          ${
-            geom.length >= 2
-              ? svg`
-                  <polyline
-                    points=${geomPts}
-                    fill="none"
-                    stroke="#0a0e14"
-                    stroke-opacity=${view.retainedPriorSnap ? '0.36' : '1'}
-                    stroke-width=${(scaleFactor * 6.5).toFixed(1)}
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                  <polyline
-                    points=${geomPts}
-                    fill="none"
-                    stroke="#38bdf8"
-                    stroke-opacity=${view.retainedPriorSnap ? '0.42' : '1'}
-                    stroke-width=${(scaleFactor * 3.2).toFixed(1)}
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                  <polyline
-                    class="svg-route-hit"
-                    points=${geomPts}
-                    fill="none"
-                    stroke="transparent"
-                    stroke-width=${(scaleFactor * 16).toFixed(1)}
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    @pointermove=${this.#onSvgRouteHover}
-                    @pointerleave=${() => {
-                      if (this.#interaction.kind !== 'shaping-leg') this.svgLineHover = null;
-                    }}
-                    @pointerdown=${this.#onSvgRoutePointerDown}
-                  >
-                    <title>Drag or click to reshape</title>
-                  </polyline>
-                `
-              : null
-          }
-
-          ${
-            this.svgRubberBand.length >= 2
-              ? svg`
-                  <polyline
-                    points=${rubberPts}
-                    fill="none"
-                    stroke="#f8fafc"
-                    stroke-width=${(scaleFactor * 2.4).toFixed(1)}
-                    stroke-dasharray="${(scaleFactor * 6).toFixed(1)} ${(scaleFactor * 5).toFixed(1)}"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                    style="pointer-events: none;"
-                  />
-                `
-              : null
-          }
-
-          ${
-            this.svgLineHover
-              ? svg`
-                  <circle
-                    cx=${this.svgLineHover.x.toFixed(1)}
-                    cy=${(-this.svgLineHover.y).toFixed(1)}
-                    r=${(pinR * 0.56).toFixed(1)}
-                    fill="#f8fafc"
-                    stroke="#0a0e14"
-                    stroke-width=${(scaleFactor * 2.2).toFixed(1)}
-                    style="pointer-events: none;"
-                  />
-                `
-              : null
-          }
-
-          ${(isEdit ? view.displayPoints : []).map((a, idx) => {
-            const n = view.displayPoints.length;
-            const rev = this.draft.reverseRoute && n > 1;
-            const effIdx = rev ? n - 1 - idx : idx;
-            const isStart = effIdx === 0;
-            const isEnd = effIdx === n - 1 && n > 1;
-            const labelNum = effIdx + 1;
-            const isFocused = this.focusedAnchorIdx === idx;
-            const clustered = n > ANCHOR_CLUSTER_THRESHOLD;
-            const cur = this.#interaction;
-            const draggingThis = cur.kind === 'dragging-anchor' && cur.index === idx && cur.moved;
-            const px = draggingThis && cur.kind === 'dragging-anchor' ? cur.x : a.x;
-            const py = draggingThis && cur.kind === 'dragging-anchor' ? cur.y : a.y;
-
-            if (clustered && !isStart && !isEnd && !isFocused) {
-              return svg`
-                <circle
-                  class="svg-anchor-dot"
-                  cx=${px.toFixed(1)}
-                  cy=${(-py).toFixed(1)}
-                  r=${(pinR * 0.45).toFixed(1)}
-                  fill="#38bdf8"
-                  stroke="#0a0e14"
-                  stroke-width=${(scaleFactor * 1.4).toFixed(1)}
-                  @pointerdown=${(/** @type {PointerEvent} */ e) => e.stopPropagation()}
-                  @click=${(/** @type {MouseEvent} */ e) => {
-                    e.stopPropagation();
-                    this.focusedAnchorIdx = idx;
-                  }}
-                >
-                  <title>Point ${labelNum} — click to select</title>
-                </circle>
-              `;
-            }
-
-            const strokeCol = isStart ? '#22c55e' : isEnd ? '#f59e0b' : '#38bdf8';
-            return svg`
-              <g
-                class="svg-anchor-handle"
-                transform="translate(${px.toFixed(1)}, ${(-py).toFixed(1)})"
-                @pointerdown=${(/** @type {PointerEvent} */ e) => this.#onSvgAnchorPointerDown(idx, e)}
-              >
-                <title>Point ${labelNum} — drag to move</title>
-                ${
-                  isFocused
-                    ? svg`<circle r=${(pinR * 1.38).toFixed(1)} fill="none" stroke="#f8fafc" stroke-opacity="0.7" stroke-width=${(scaleFactor * 1.8).toFixed(1)} />`
-                    : null
-                }
-                <circle
-                  r=${pinR.toFixed(1)}
-                  fill="#161a21"
-                  stroke=${strokeCol}
-                  stroke-width=${(scaleFactor * 2.2).toFixed(1)}
-                />
-                <text
-                  y=${(fontSize * 0.35).toFixed(1)}
-                  fill="#f8fafc"
-                  font-size=${fontSize.toFixed(1)}
-                  font-weight="700"
-                  font-family="Bahnschrift, sans-serif"
-                  text-anchor="middle"
-                  style="pointer-events: none; user-select: none;"
-                >${labelNum}</text>
-              </g>
-            `;
-          })}
-
-          ${
-            hasRider
-              ? svg`
-                  <g transform="translate(${riderX.toFixed(1)}, ${(-riderY).toFixed(1)}) rotate(${riderBearing.toFixed(1)})">
-                    <polygon
-                      points="0,${(-chev).toFixed(1)} ${(chev * 0.78).toFixed(1)},${(chev * 0.85).toFixed(1)} 0,${(chev * 0.42).toFixed(1)} ${(-chev * 0.78).toFixed(1)},${(chev * 0.85).toFixed(1)}"
-                      fill="#22c55e"
-                      stroke="#0a0e14"
-                      stroke-width=${(scaleFactor * 2.2).toFixed(1)}
-                      stroke-linejoin="round"
-                    />
-                  </g>
-                `
-              : null
-          }
-        </svg>
+        <div class="routes-map-download-row">
+          <span class="routes-map-download-text">
+            Road graph not downloaded (straight-line routing).
+          </span>
+          <button
+            type="button"
+            class="keycap compact"
+            data-testid="btn-download-road-graph"
+            ?disabled=${busy}
+            @click=${() => this.#triggerMapSync()}
+          >
+            ${busy ? 'Downloading…' : 'Download (~8 MB)'}
+          </button>
+        </div>
+        ${errText ? html`<p class="routes-map-download-err" role="alert">${errText}</p>` : null}
       </div>
     `;
   }
@@ -3243,8 +1833,127 @@ export class GtbRoutesView extends LitElement {
     `;
   }
 
+  #renderLandmarkPopover() {
+    const sel = this.selectedLandmark;
+    if (!sel) return null;
+    const { landmark, x, y } = sel;
+    const frame = this.querySelector('.routes-map-frame');
+    const fw = frame ? frame.clientWidth : 960;
+    const popW = 264;
+    const left = Math.max(12, Math.min(fw - popW - 12, Math.round(x - popW * 0.5)));
+    const placeBelow = y < 220;
+    const top = placeBelow ? Math.max(60, Math.round(y + 14)) : Math.max(12, Math.round(y - 14));
+    const imgUrl = normalizeLandmarkScreenshotUrl(landmark.screenshot);
+    const showImg = Boolean(imgUrl) && this.landmarkImgFailedId !== landmark.id;
+    const catLabel = landmarkCategoryLabel(landmark.category);
+    const catColor = landmarkCategoryColor(landmark.category);
+
+    return html`
+      <aside
+        class="landmark-popover ${placeBelow ? 'is-below' : ''}"
+        data-testid="landmark-popover"
+        data-map-theme=${this.mapTheme}
+        role="dialog"
+        aria-label=${landmark.name}
+        style="--lm-x: ${left}px; --lm-y: ${top}px;"
+        @pointerdown=${(/** @type {PointerEvent} */ e) => e.stopPropagation()}
+        @click=${(/** @type {MouseEvent} */ e) => e.stopPropagation()}
+      >
+        <div class="landmark-popover-head">
+          <span class="landmark-popover-cat">
+            <span class="landmark-cat-dot" style="background: ${catColor};" aria-hidden="true"></span>
+            ${catLabel}
+          </span>
+          <button
+            type="button"
+            class="landmark-popover-close"
+            data-testid="btn-landmark-close"
+            aria-label="Close landmark details"
+            @click=${() => {
+              this.selectedLandmark = null;
+            }}
+          >
+            ×
+          </button>
+        </div>
+        ${
+          showImg
+            ? html`<img
+                class="landmark-popover-img"
+                data-testid="landmark-popover-img"
+                src=${imgUrl}
+                alt=${landmark.name}
+                loading="lazy"
+                @error=${() => {
+                  this.landmarkImgFailedId = landmark.id;
+                }}
+              />`
+            : null
+        }
+        <h3 class="landmark-popover-title" data-testid="landmark-popover-title">${landmark.name}</h3>
+        <div class="landmark-popover-actions">
+          <button
+            type="button"
+            class="keycap compact primary"
+            data-testid="btn-landmark-add-route"
+            @click=${() => this.#addLandmarkToRoute(landmark)}
+          >
+            Add to Route
+          </button>
+        </div>
+      </aside>
+    `;
+  }
+
+  #renderLandmarksLegend() {
+    if (!this.#landmarksVisible()) return null;
+    return html`
+      <aside
+        class="roads-legend landmarks-legend"
+        aria-label="Landmark categories"
+        data-testid="landmarks-legend"
+        data-map-theme=${this.mapTheme}
+      >
+        ${LANDMARK_COLOR_KEY.map(
+          (item) => html`
+            <div class="roads-legend-item" data-landmark-key=${item.key}>
+              <span class="landmark-cat-dot" style="background: ${item.color};" aria-hidden="true"></span>
+              <span class="roads-legend-label">${item.label}</span>
+            </div>
+          `,
+        )}
+        ${
+          this.landmarksState === 'loading'
+            ? html`<span class="roads-legend-note">Loading…</span>`
+            : this.landmarksState === 'error' && this.landmarksError
+              ? html`<span class="roads-legend-note is-err">${this.landmarksError}</span>`
+              : this.landmarksData && this.landmarksData.length === 0
+                ? html`<span class="roads-legend-note is-wrap">No landmarks cached</span>`
+                : null
+        }
+      </aside>
+    `;
+  }
+
+  #renderMapAttribution() {
+    const hasShields = Boolean(this.shieldsData && this.shieldsData.length > 0);
+    const hasVisibleLandmarks = Boolean(
+      this.#landmarksVisible() && this.landmarksData && this.landmarksData.length > 0,
+    );
+    if (!hasShields && !hasVisibleLandmarks) return null;
+    return html`
+      <div
+        class="map-attribution"
+        data-testid="map-attribution"
+        data-map-theme=${this.mapTheme}
+      >
+        ${MAP_ATTRIBUTION_TEXT}
+      </div>
+    `;
+  }
+
   #renderRoadsLegend() {
-    if (!this.showRoads) return null;
+    if (!this.#roadsVisible()) return null;
     const lines = this.roadsData?.lines;
     const hasLines = Boolean(
       lines &&
@@ -3279,9 +1988,9 @@ export class GtbRoutesView extends LitElement {
           `,
         )}
         ${
-          this.roadsLoading
+          this.roadsState === 'loading'
             ? html`<span class="roads-legend-note">Loading…</span>`
-            : this.roadsError
+            : this.roadsState === 'error' && this.roadsError
               ? html`<span class="roads-legend-note is-err">${this.roadsError}</span>`
               : this.mapConfig && !this.mapConfig.graph_loaded
                 ? html`<span class="roads-legend-note is-wrap" data-testid="roads-meta-note">
@@ -3299,332 +2008,13 @@ export class GtbRoutesView extends LitElement {
     `;
   }
 
-  /** @param {RouteView} view */
-  #renderElevationProfile(view) {
-    const activeRoute = this.snapshot?.active_route ?? null;
-    const draftGeom = view.geometry;
-    const activeGeom = this.#activeOverlayGeometry();
-    const hasDraft =
-      this.viewMode === 'edit' && view.displayPoints.length >= 2 && draftGeom.length >= 2;
-    const hasActive = !hasDraft && Boolean(activeRoute) && activeGeom.length >= 2;
-
-    if (!hasDraft && !hasActive) {
-      return null;
-    }
-
-    const geom = hasDraft ? draftGeom : activeGeom;
-    const isImperial = this.isImperial;
-
-    const totalDistM = hasDraft
-      ? view.totalDistanceM
-      : (activeRoute?.total_distance_m ?? this.activeRouteDef?.total_distance_m ?? 0);
-    const activeReverse = activeRoute?.reverse ?? this.activeRouteDef?.reverse ?? false;
-    const surface = hasDraft ? view.surface : (this.activeRouteDef?.surface ?? null);
-    const surfaceSpans = hasDraft
-      ? view.surfaceSpans
-      : orientSurfaceSpans(this.activeRouteDef?.surface_spans, totalDistM, activeReverse);
-    const surfaceBreakdown = summarizeSurface(surface);
-
-    const W = 560;
-    const H = 96;
-    const padTop = 28;
-    const stripH = surfaceSpans.length > 0 ? 3 : 0;
-    const padBot = stripH > 0 ? 9 : 6;
-    const padLeft = 6;
-    const padRight = 6;
-    const plotW = W - padLeft - padRight;
-    const plotH = H - padTop - padBot;
-    const yBase = H - padBot;
-
-    /** @type {Array<{ d: number; z: number }>} */
-    const rawPts = [];
-    let cumD = 0;
-    rawPts.push({ d: 0, z: geom[0].z });
-    for (let i = 1; i < geom.length; i += 1) {
-      const a = geom[i - 1];
-      const b = geom[i];
-      const step = Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
-      if (Number.isFinite(step)) cumD += step;
-      rawPts.push({ d: cumD, z: b.z });
-    }
-
-    const maxPts = 160;
-    /** @type {Array<{ d: number; z: number }>} */
-    const sampled = [];
-    if (rawPts.length <= maxPts) {
-      sampled.push(...rawPts);
-    } else {
-      for (let i = 0; i < maxPts; i += 1) {
-        const idx = Math.round((i / (maxPts - 1)) * (rawPts.length - 1));
-        sampled.push(rawPts[idx]);
-      }
-    }
-
-    let minZ = Number.POSITIVE_INFINITY;
-    let maxZ = Number.NEGATIVE_INFINITY;
-    for (const p of sampled) {
-      if (p.z < minZ) minZ = p.z;
-      if (p.z > maxZ) maxZ = p.z;
-    }
-    const rawSpan = Number.isFinite(minZ) && Number.isFinite(maxZ) ? maxZ - minZ : 0;
-    let zLo = minZ;
-    let zHi = maxZ;
-    if (rawSpan < 10) {
-      const mid = Number.isFinite(minZ) ? (minZ + maxZ) * 0.5 : 0;
-      zLo = mid - 5;
-      zHi = mid + 5;
-    } else {
-      zLo = minZ - rawSpan * 0.14;
-      zHi = maxZ + rawSpan * 0.14;
-    }
-    const zSpan = Math.max(10, zHi - zLo);
-    const totalD = Math.max(1, cumD);
-    const spanMaxD = surfaceSpans.reduce(
-      (acc, s) => (Number.isFinite(s.end_m) ? Math.max(acc, s.end_m) : acc),
-      0,
-    );
-    const spanTotalD = Math.max(1, spanMaxD > 0 ? spanMaxD : totalDistM > 0 ? totalDistM : cumD);
-
-    const svgPts = sampled.map((p) => ({
-      x: padLeft + (p.d / totalD) * plotW,
-      y: padTop + plotH * (1 - Math.max(0, Math.min(1, (p.z - zLo) / zSpan))),
-    }));
-
-    const runs = buildColoredRuns(
-      svgPts,
-      (i) => {
-        const dd = Math.max(1, sampled[i + 1].d - sampled[i].d);
-        const dz = sampled[i + 1].z - sampled[i].z;
-        return gradeColor((dz / dd) * 100);
-      },
-      yBase,
-    );
-
-    const displayDistM = totalDistM > 0 ? totalDistM : cumD;
-    const gainM = hasDraft ? view.elevGainM : (this.activeRouteDef?.elev_gain_m ?? 0);
-    const wpCount = hasDraft
-      ? view.waypointCount
-      : (activeRoute?.total_wps ?? this.activeRouteDef?.waypoints?.length ?? 0);
-    const tagLeft = hasDraft
-      ? `ELEVATION PROFILE${this.draft.reverseRoute ? ' · REV' : ''}`
-      : `ACTIVE · ${activeRoute?.name ?? 'ROUTE'}`;
-
-    const rawActiveTotal =
-      activeRoute && activeRoute.total_distance_m > 0 ? activeRoute.total_distance_m : totalD;
-    const activeProgress =
-      hasActive && activeRoute
-        ? activeRoute.finished
-          ? 1
-          : Math.max(
-              0,
-              Math.min(1, rawActiveTotal > 0 ? activeRoute.distance_done_m / rawActiveTotal : 0),
-            )
-        : null;
-    const progressX = activeProgress !== null ? padLeft + activeProgress * plotW : null;
-    let progressDotY = yBase;
-    if (activeProgress !== null && sampled.length >= 2) {
-      const targetD = activeProgress * totalD;
-      let lo = 0;
-      for (let i = 0; i < sampled.length - 1; i += 1) {
-        if (sampled[i + 1].d >= targetD) {
-          lo = i;
-          break;
-        }
-        lo = i;
-      }
-      const p0 = sampled[lo];
-      const p1 = sampled[Math.min(sampled.length - 1, lo + 1)];
-      const spanD = Math.max(1e-6, p1.d - p0.d);
-      const t = Math.max(0, Math.min(1, (targetD - p0.d) / spanD));
-      const z = p0.z + (p1.z - p0.z) * t;
-      progressDotY = padTop + plotH * (1 - Math.max(0, Math.min(1, (z - zLo) / zSpan)));
-    }
-
-    const hasUnsnappedHint =
-      hasDraft && view.unsnappedLegs.length > 0 && Boolean(this.mapConfig?.graph_loaded);
-    const unsnappedHintText =
-      view.unsnappedLegs.length > 1
-        ? `${view.unsnappedLegs.length} off-road segments: straight line`
-        : 'Off-road segment: straight line';
-
-    return html`
-      <aside class="routes-card routes-float-profile" aria-label="Route elevation profile">
-        <div
-          class="chart-well routes-profile-well ${view.retainedPriorSnap ? 'is-snapping' : ''}"
-          data-testid="route-profile-chart"
-        >
-          <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Pre-ride elevation and grade profile">
-            ${
-              progressX !== null
-                ? svg`
-                    <defs>
-                      <clipPath id="route-prof-done-clip">
-                        <rect x="0" y="0" width=${progressX.toFixed(1)} height=${H} />
-                      </clipPath>
-                      <clipPath id="route-prof-rem-clip">
-                        <rect
-                          x=${progressX.toFixed(1)}
-                          y="0"
-                          width=${Math.max(0, W - progressX).toFixed(1)}
-                          height=${H}
-                        />
-                      </clipPath>
-                    </defs>
-                  `
-                : null
-            }
-            ${[0.25, 0.5, 0.75].map(
-              (frac) => svg`
-                <line
-                  class="chart-gridline"
-                  x1="0"
-                  y1=${(padTop + plotH * frac).toFixed(1)}
-                  x2=${W}
-                  y2=${(padTop + plotH * frac).toFixed(1)}
-                />
-              `,
-            )}
-            ${
-              progressX !== null
-                ? svg`
-                    <g clip-path="url(#route-prof-done-clip)" opacity="0.36">
-                      ${runs.map(
-                        (run) => svg`
-                          <path d=${run.areaD} fill=${run.color} fill-opacity="0.24" />
-                          <path
-                            class="chart-stroke"
-                            d=${run.lineD}
-                            fill="none"
-                            stroke=${run.color}
-                            stroke-linejoin="round"
-                            stroke-linecap="round"
-                          />
-                        `,
-                      )}
-                    </g>
-                    <g clip-path="url(#route-prof-rem-clip)">
-                      ${runs.map(
-                        (run) => svg`
-                          <path d=${run.areaD} fill=${run.color} fill-opacity="0.24" />
-                          <path
-                            class="chart-stroke"
-                            d=${run.lineD}
-                            fill="none"
-                            stroke=${run.color}
-                            stroke-linejoin="round"
-                            stroke-linecap="round"
-                          />
-                        `,
-                      )}
-                    </g>
-                    <rect
-                      class="route-profile-cursor"
-                      data-testid="route-profile-progress-cursor"
-                      x=${(progressX - 0.75).toFixed(1)}
-                      y=${padTop}
-                      width="1.5"
-                      height=${yBase - padTop}
-                      fill="#f59e0b"
-                      fill-opacity="0.92"
-                    />
-                  `
-                : runs.map(
-                    (run) => svg`
-                      <path d=${run.areaD} fill=${run.color} fill-opacity="0.24" />
-                      <path
-                        class="chart-stroke"
-                        d=${run.lineD}
-                        fill="none"
-                        stroke=${run.color}
-                        stroke-linejoin="round"
-                        stroke-linecap="round"
-                      />
-                    `,
-                  )
-            }
-            ${
-              stripH > 0
-                ? svg`
-                    <g data-testid="route-profile-surface-strip">
-                      ${surfaceSpans.map((span) => {
-                        const x0 = padLeft + (Math.max(0, span.start_m) / spanTotalD) * plotW;
-                        const x1 =
-                          padLeft +
-                          (Math.min(spanTotalD, Math.max(span.start_m, span.end_m)) / spanTotalD) *
-                            plotW;
-                        const w = Math.max(0.8, x1 - x0);
-                        const meta = surfaceClassById(span.class);
-                        return svg`
-                          <rect
-                            x=${x0.toFixed(1)}
-                            y=${(H - stripH).toFixed(1)}
-                            width=${w.toFixed(1)}
-                            height=${stripH}
-                            fill=${meta.color}
-                          />
-                        `;
-                      })}
-                    </g>
-                  `
-                : null
-            }
-          </svg>
-          ${
-            progressX !== null
-              ? html`<span
-                  class="chart-dot"
-                  style="left: ${((progressX / W) * 100).toFixed(2)}%; top: ${((progressDotY / H) * 100).toFixed(2)}%; --dot-color: #f59e0b"
-                  aria-hidden="true"
-                ></span>`
-              : null
-          }
-          <span class="chart-tag chart-tag-tl">${tagLeft}</span>
-          <span class="chart-tag chart-tag-tr" data-testid="route-profile-stats">
-            ${formatDistance(displayDistM, isImperial)} · +${formatElevation(gainM, isImperial)} · ${wpCount} WP
-          </span>
-        </div>
-        ${
-          surfaceBreakdown.length > 0
-            ? html`
-                <div class="route-surface-summary" data-testid="route-surface-summary">
-                  <div class="route-surface-pills">
-                    ${surfaceBreakdown.map(
-                      (item) => html`
-                        <span class="route-surface-pill">
-                          <span
-                            class="route-surface-dot"
-                            style="background: ${item.color};"
-                            aria-hidden="true"
-                          ></span>
-                          ${item.pct}% ${item.label}
-                        </span>
-                      `,
-                    )}
-                  </div>
-                </div>
-              `
-            : null
-        }
-        ${
-          hasUnsnappedHint
-            ? html`
-                <div class="route-unsnapped-hint" data-testid="route-unsnapped-hint">
-                  ${unsnappedHintText}
-                </div>
-              `
-            : null
-        }
-      </aside>
-    `;
-  }
-
   render() {
     const snap = this.snapshot;
     const activeRoute = snap?.active_route ?? null;
     const isImperial = this.isImperial;
-    const hasRider = this.#hasLiveRiderPos();
+    const hasRider = hasLiveRiderPos(snap);
     const graphUnavailable = this.mapConfig !== null && !this.mapConfig.graph_loaded;
-    const view = deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping });
+    const view = this.#routeView;
     const hasUnsnappedLegs = view.unsnappedLegs.length > 0 && Boolean(this.mapConfig?.graph_loaded);
     const pointCount = this.draft.controlPoints.length;
 
@@ -3658,6 +2048,7 @@ export class GtbRoutesView extends LitElement {
 
     const isEdit = this.viewMode === 'edit';
     const hasRideTrail = this.trail.length >= 2 || (snap?.trackpoints ?? 0) >= 2;
+    const activeGeom = this.#activeOverlayGeometry();
 
     return html`
       <div
@@ -3676,12 +2067,50 @@ export class GtbRoutesView extends LitElement {
         />
         <div class="routes-map-frame" data-testid="routes-map-frame">
           ${
-            this.mapMode === 'maplibre'
+            this.engineState === 'maplibre'
               ? html`<div class="routes-maplibre-host" data-testid="routes-maplibre"></div>`
-              : this.#renderSvgFallbackMap(view)
+              : renderSvgFallbackMap({
+                  view,
+                  viewMode: this.viewMode,
+                  svgView: this.svgView,
+                  mapTheme: this.mapTheme,
+                  basemap: this.basemap,
+                  regions: this.regionsData,
+                  landmarks: this.landmarksData,
+                  showLandmarks: this.#landmarksVisible(),
+                  selectedLandmarkId: this.selectedLandmark?.landmark.id ?? null,
+                  svgRoads: this.#getSvgRoadPaths(),
+                  activeGeom,
+                  trail: this.trail,
+                  svgRubberBand: this.svgRubberBand,
+                  svgLineHover: this.svgLineHover,
+                  reverseRoute: this.draft.reverseRoute,
+                  focusedAnchorIdx: this.focusedAnchorIdx,
+                  interaction: this.#interaction,
+                  hasRider,
+                  snapshot: snap,
+                  onWheel: (ev) => this.#onSvgWheel(ev),
+                  onPointerDown: (ev) => this.#onSvgPointerDown(ev),
+                  onPointerMove: (ev) => this.#onSvgPointerMove(ev),
+                  onPointerUp: (ev) => this.#onSvgPointerUp(ev),
+                  onPointerCancel: () => this.#cancelInteraction(),
+                  onRouteHover: (ev) => this.#onSvgRouteHover(ev),
+                  onRouteLeave: () => {
+                    if (this.#interaction.kind !== 'shaping-leg') this.svgLineHover = null;
+                  },
+                  onRoutePointerDown: (ev) => this.#onSvgRoutePointerDown(ev),
+                  onAnchorPointerDown: (idx, ev) => this.#onSvgAnchorPointerDown(idx, ev),
+                  onFocusAnchor: (idx) => {
+                    this.focusedAnchorIdx = idx;
+                  },
+                  onSelectLandmark: (landmark, point) => {
+                    this.#selectLandmark(landmark, point);
+                  },
+                })
           }
 
-          <div class="routes-map-tools" role="toolbar" aria-label="Map tools" data-testid="routes-map-tools">
+          <div class="routes-map-top-right">
+            <div class="routes-map-tools" role="toolbar" aria-label="Map tools" data-testid="routes-map-tools">
             <div
               class="seg-control"
               role="group"
@@ -3706,7 +2135,7 @@ export class GtbRoutesView extends LitElement {
               </button>
             </div>
             ${
-              this.mapMode !== 'maplibre'
+              this.engineState !== 'maplibre'
                 ? html`
                     <button
                       type="button"
@@ -3721,17 +2150,31 @@ export class GtbRoutesView extends LitElement {
             }
             <button
               type="button"
-              class="keycap compact routes-roads-toggle ${this.showRoads ? 'is-selected' : ''}"
+              class="keycap compact routes-roads-toggle ${this.#roadsVisible() ? 'is-selected' : ''}"
               data-testid="toggle-roads-layer"
-              aria-pressed=${String(this.showRoads)}
+              aria-pressed=${String(this.#roadsVisible())}
               title=${
-                this.roadsError
+                this.roadsState === 'error' && this.roadsError
                   ? `Roads overlay error: ${this.roadsError}`
                   : 'Toggle vector road-graph surface overlay'
               }
               @click=${() => this.#toggleRoads()}
             >
-              ${this.roadsLoading ? 'Roads…' : 'Roads'}
+              ${this.roadsState === 'loading' ? 'Roads…' : 'Roads'}
+            </button>
+            <button
+              type="button"
+              class="keycap compact routes-roads-toggle ${this.#landmarksVisible() ? 'is-selected' : ''}"
+              data-testid="toggle-landmarks-layer"
+              aria-pressed=${String(this.#landmarksVisible())}
+              title=${
+                this.landmarksState === 'error' && this.landmarksError
+                  ? `Landmarks error: ${this.landmarksError}`
+                  : 'Toggle curated scenic landmarks'
+              }
+              @click=${() => this.#toggleLandmarks()}
+            >
+              ${this.landmarksState === 'loading' ? 'Landmarks…' : 'Landmarks'}
             </button>
             <button
               type="button"
@@ -3765,9 +2208,22 @@ export class GtbRoutesView extends LitElement {
                 −
               </button>
             </div>
+            </div>
+
+            ${
+              this.#roadsVisible() || this.#landmarksVisible()
+                ? html`
+                    <div class="routes-legends-stack" data-testid="routes-legends-stack">
+                      ${this.#renderRoadsLegend()}
+                      ${this.#renderLandmarksLegend()}
+                    </div>
+                  `
+                : null
+            }
           </div>
 
-          ${this.#renderRoadsLegend()}
+          ${this.#renderLandmarkPopover()}
+          ${this.#renderMapAttribution()}
         </div>
 
         <div class="routes-sheet-chrome">
@@ -4344,7 +2800,16 @@ export class GtbRoutesView extends LitElement {
           </section>
         </div>
 
-        ${this.#renderElevationProfile(view)}
+        ${renderElevationProfile({
+          view,
+          viewMode: this.viewMode,
+          reverseDraft: this.draft.reverseRoute,
+          activeRoute,
+          activeRouteDef: this.activeRouteDef,
+          activeGeom,
+          graphLoaded: Boolean(this.mapConfig?.graph_loaded),
+          isImperial,
+        })}
       </div>
     `;
   }
