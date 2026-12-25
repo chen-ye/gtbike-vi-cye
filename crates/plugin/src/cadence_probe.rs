@@ -7,13 +7,13 @@
 //! 1. Stance writer `0x0127B980` -> `0x009F03F0` (`0x42DA9210` / `veh_control + 0xE8`),
 //!    pulsing `ActionDirtyComp(ped_id) + 0x62 = 1` (`0x04E371C0`) to trigger ActionTree transitions
 //! 2. Rate runner `0x01221FE0` (vtable `0x065C7310`) -> `0x051DB2E0` -> `0xFD3C3275`
-//! 3. Ped/Vehicle 6-slot `fwMoveNetworkPlayer` manager (`0x04D9FA40` / `0x05306060`) +
-//!    universal `InsertFloatInner` funnel (`0x04E4DFB2` -> `0x04DA2EE0`)
+//! 3. Ped/Vehicle 6-phase `fwAnimDirector` -> `fwMoveNetworkPlayer` manager (`0x04D9FA40`,
+//!    SEH-safe traversal guarded by `0x05306060` signature) + universal `InsertFloatInner` funnel (`0x04E4DFB2` -> `0x04DA2EE0`)
 //!
 //! Modes cycled on `,`:
 //! - `Off` (default — zero code patching, zero per-frame work)
 //! - `Observe` (4 Hz read-only telemetry on overlay + `ViceHook.log`, zero patching)
-//! - `DumpMove` (1-shot 2 s capture of ped+bike 6-slot `fwMoveNetworkPlayer` buffers; with `--features cadence-hooks`, also sniffs `0x04E4DFB2` float signals)
+//! - `DumpMove` (1-shot 2 s capture of ped+bike 6-phase `fwMoveNetworkPlayer` 5-buffer parameter sets; with `--features cadence-hooks`, also sniffs `0x04E4DFB2` float signals)
 //! - `HookCoast` (forces `0x009F03F0(..., 0)` + `ActionDirtyComp +0x62 = 1` every tick; with `--features cadence-hooks`, also intercepts `0x0127BFE3`)
 //! - `HookLiveCadence` (maps live trainer `cadence_rpm` to stance `0`/`2` + pedal rate directly; with `--features cadence-hooks`, also installs flush & state hooks)
 //!
@@ -68,9 +68,26 @@ pub const BIKE_STATE_PEDAL: i32 = 2; // CRUISE / PEDAL
 pub const BIKE_STATE_SPRINT: i32 = 3; // SPRINT
 const STATE_OVERRIDE_NONE: i32 = i32::MIN;
 
-// --- Verified 1.0.2.1 fwMoveNetworkPlayer parameter buffer offsets ---
-#[cfg(all(windows, not(test)))]
-pub const PLAYER_PARAM_BUF_OFFS: [usize; 3] = [0x18, 0x48, 0xE0];
+// --- Verified 1.0.2.1 fwAnimDirector & fwMoveNetworkPlayer layout ---
+/// Global `u8` MoVE component type index (`*(u8*)(base + RVA_MOVE_COMP_TYPE)`, valid `< 22`).
+/// Referenced by `SIG_GET_MOVE_SLOT` (`0x05306060 + 7 + 0x058B88A1 = 0x0ABBE908`).
+pub const RVA_MOVE_COMP_TYPE: usize = 0x0ABB_E908;
+pub const ANIM_DIR_MAX_COMP_TYPES: usize = 22;
+/// `22 × 6` `u8` index map at `mgr + 0x18..+0x9C` (`phase = -1..=4`, `k = 0..6`).
+pub const ANIM_DIR_OFF_SLOT_MAP: usize = 0x18;
+/// `fwAnimDirectorComponent* m_Components[30]` at `mgr + 0xA0..+0x190`.
+pub const ANIM_DIR_OFF_COMPONENTS: usize = 0xA0;
+/// `u32 m_ComponentCount` (`<= 30`) at `mgr + 0x190`.
+pub const ANIM_DIR_OFF_COMP_COUNT: usize = 0x190;
+/// Empty-slot sentinel in the index map (`0x05306060` unsafely reads `mgr + 0xA0 + 0x1E * 8` = `mgr + 0x190`).
+pub const ANIM_DIR_EMPTY_SLOT: usize = 0x1E;
+pub const ANIM_COMP_OFF_TYPE: usize = 0x11; // u8 comp_type (must equal move_type)
+pub const ANIM_COMP_OFF_PLAYER: usize = 0x18; // fwMoveNetworkPlayer* m_Player
+
+/// All 5 `mvParameterBuffer` offsets on `fwMoveNetworkPlayer` (stride `0x30`):
+/// inputs (`+0x10` idx `0..2`): `+0x18`, `+0x48`; outputs (`+0x78` idx `0..3`): `+0x80`, `+0xB0`, `+0xE0`.
+pub const PLAYER_PARAM_BUF_COUNT: usize = 5;
+pub const PLAYER_PARAM_BUF_OFFS: [usize; PLAYER_PARAM_BUF_COUNT] = [0x18, 0x48, 0x80, 0xB0, 0xE0];
 #[cfg(all(windows, not(test)))]
 pub const MV_BUF_OFF_BASE: usize = 0x08;
 #[cfg(all(windows, not(test)))]
@@ -79,8 +96,6 @@ pub const MV_BUF_OFF_COUNT: usize = 0x24;
 pub const MV_BUF_OFF_USED: usize = 0x26;
 #[cfg(all(windows, not(test)))]
 pub const MV_BUF_OFF_CAP: usize = 0x28;
-#[cfg(all(windows, not(test)))]
-pub const MV_SLOT_INDIRECT_PLAYER_OFF: usize = 0x18;
 pub const MV_PARAM_TYPE_FLOAT: u8 = 4;
 pub const MV_PARAM_MIN_HEADER: usize = 0x10;
 pub const MV_PARAM_MIN_FLOAT_STRIDE: usize = 0x14;
@@ -94,8 +109,8 @@ pub const OWNER_PED: u8 = 0;
 pub const OWNER_VEH: u8 = 1;
 pub const MAX_MOVE_SLOTS_PER_OWNER: usize = 6;
 pub const MAX_MOVE_SLOTS_TOTAL: usize = MAX_MOVE_SLOTS_PER_OWNER * 2;
-#[cfg(all(windows, not(test)))]
-pub const MAX_MOVE_RANGES: usize = 48;
+/// 2 entities × 6 phases × 5 buffers = 60, rounded up to 64.
+pub const MAX_MOVE_RANGES: usize = 64;
 pub const MAX_MOVE_SIGNALS: usize = 128;
 #[cfg(all(windows, not(test)))]
 const MOVE_DUMP_DURATION: Duration = Duration::from_secs(2);
@@ -249,8 +264,6 @@ type BikeStateSetFn = unsafe extern "C" fn(*mut u8, u32, i32);
 type ActionDirtyCompFn = unsafe extern "C" fn(u32) -> *mut u8;
 #[cfg(all(windows, not(test)))]
 type MoveMgrFn = unsafe extern "C" fn(u32) -> *mut u8;
-#[cfg(all(windows, not(test)))]
-type GetMoveSlotFn = unsafe extern "C" fn(*mut u8, i8) -> *mut u8;
 #[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 type InsertFloatInnerFn = unsafe extern "C" fn(*mut u8) -> u64;
 
@@ -376,10 +389,10 @@ pub struct MoveBufferHeader {
 pub struct MoveSlotInfo {
     pub owner: u8,
     pub slot: u8,
+    pub phase: i8,
     pub raw_ptr: usize,
     pub player: usize,
-    pub indirect: bool,
-    pub buf_headers: [MoveBufferHeader; 3],
+    pub buf_headers: [MoveBufferHeader; PLAYER_PARAM_BUF_COUNT],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -441,15 +454,15 @@ impl MoveDumpBuffer {
             slots: [MoveSlotInfo {
                 owner: 0,
                 slot: 0,
+                phase: 0,
                 raw_ptr: 0,
                 player: 0,
-                indirect: false,
                 buf_headers: [MoveBufferHeader {
                     base: 0,
                     count: 0,
                     used: 0,
                     cap: 0,
-                }; 3],
+                }; PLAYER_PARAM_BUF_COUNT],
             }; MAX_MOVE_SLOTS_TOTAL],
             range_count: 0,
             #[cfg(all(windows, not(test)))]
@@ -996,47 +1009,139 @@ unsafe extern "C" fn detour_insert_float(entry: *mut u8) -> u64 {
     orig(entry)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AnimDirectorMoveSlot {
+    pub k: u8,
+    pub phase: i8,
+    pub comp_idx: u8,
+    pub comp_ptr: usize,
+    pub player_ptr: usize,
+}
+
+fn read_u8_with(addr: usize, read: &mut impl FnMut(usize, &mut [u8]) -> bool) -> Option<u8> {
+    let mut b = [0u8; 1];
+    mem_read_slice_with(addr, &mut b, |a, o| read(a, o)).then_some(b[0])
+}
+
+fn read_u32_with(addr: usize, read: &mut impl FnMut(usize, &mut [u8]) -> bool) -> Option<u32> {
+    let mut b = [0u8; 4];
+    mem_read_slice_with(addr, &mut b, |a, o| read(a, o)).then(|| u32::from_le_bytes(b))
+}
+
+fn read_usize_with(addr: usize, read: &mut impl FnMut(usize, &mut [u8]) -> bool) -> Option<usize> {
+    let mut b = [0u8; 8];
+    mem_read_slice_with(addr, &mut b, |a, o| read(a, o)).then(|| u64::from_le_bytes(b) as usize)
+}
+
+/// Safely traverse `fwAnimDirector`'s `22 × 6` index map (`mgr + 0x18`), component array
+/// (`mgr + 0xA0`), and component count (`mgr + 0x190`) using only bounded reads.
+///
+/// Replaces direct invocation of `0x05306060` (which indexes `mgr + 0xA0 + 0x1E * 8` =
+/// `mgr + 0x190` on empty `0x1E` slots, reading `m_ComponentCount` as a pointer).
+pub fn read_anim_director_move_slots_with(
+    base: usize,
+    mgr: usize,
+    mut read: impl FnMut(usize, &mut [u8]) -> bool,
+) -> Vec<AnimDirectorMoveSlot> {
+    let mut out = Vec::new();
+    if base == 0 || !is_sane_user_ptr(mgr) {
+        return out;
+    }
+    let Some(move_type_addr) = base.checked_add(RVA_MOVE_COMP_TYPE) else {
+        return out;
+    };
+    let Some(move_type_u8) = read_u8_with(move_type_addr, &mut read) else {
+        return out;
+    };
+    let move_type = move_type_u8 as usize;
+    if move_type >= ANIM_DIR_MAX_COMP_TYPES {
+        return out;
+    }
+    let Some(count_addr) = mgr.checked_add(ANIM_DIR_OFF_COMP_COUNT) else {
+        return out;
+    };
+    let Some(comp_count_u32) = read_u32_with(count_addr, &mut read) else {
+        return out;
+    };
+    let comp_count = comp_count_u32 as usize;
+    if comp_count > ANIM_DIR_EMPTY_SLOT {
+        return out;
+    }
+
+    for k in 0..MAX_MOVE_SLOTS_PER_OWNER {
+        let slot_off = ANIM_DIR_OFF_SLOT_MAP + move_type * MAX_MOVE_SLOTS_PER_OWNER + k;
+        let Some(idx_addr) = mgr.checked_add(slot_off) else {
+            continue;
+        };
+        let Some(idx_u8) = read_u8_with(idx_addr, &mut read) else {
+            continue;
+        };
+        let idx = idx_u8 as usize;
+        if idx >= ANIM_DIR_EMPTY_SLOT || idx >= comp_count {
+            continue;
+        }
+        let Some(comp_slot_addr) = mgr.checked_add(ANIM_DIR_OFF_COMPONENTS + idx * 8) else {
+            continue;
+        };
+        let Some(comp_ptr) = read_usize_with(comp_slot_addr, &mut read) else {
+            continue;
+        };
+        if !is_sane_user_ptr(comp_ptr) {
+            continue;
+        }
+        let Some(comp_type_addr) = comp_ptr.checked_add(ANIM_COMP_OFF_TYPE) else {
+            continue;
+        };
+        if read_u8_with(comp_type_addr, &mut read) != Some(move_type_u8) {
+            continue;
+        }
+        let Some(player_field_addr) = comp_ptr.checked_add(ANIM_COMP_OFF_PLAYER) else {
+            continue;
+        };
+        let Some(player_ptr) = read_usize_with(player_field_addr, &mut read) else {
+            continue;
+        };
+        if !is_sane_user_ptr(player_ptr) {
+            continue;
+        }
+        out.push(AnimDirectorMoveSlot {
+            k: k as u8,
+            phase: k as i8 - 1,
+            comp_idx: idx_u8,
+            comp_ptr,
+            player_ptr,
+        });
+    }
+    out
+}
+
 #[cfg(all(windows, not(test)))]
-fn read_player_buf_headers(player_addr: usize) -> [MoveBufferHeader; 3] {
-    let mut headers = [MoveBufferHeader::default(); 3];
+fn read_player_buf_headers(player_addr: usize) -> [MoveBufferHeader; PLAYER_PARAM_BUF_COUNT] {
+    let mut headers = [MoveBufferHeader::default(); PLAYER_PARAM_BUF_COUNT];
     for (buf_idx, &buf_off) in PLAYER_PARAM_BUF_OFFS.iter().enumerate() {
         let Some(param_buf_addr) = player_addr.checked_add(buf_off) else {
             continue;
         };
+        let Some(counts_addr) = param_buf_addr.checked_add(MV_BUF_OFF_COUNT) else {
+            continue;
+        };
         let mut counts = [0u8; 6];
-        if !mem_read_slice(param_buf_addr + MV_BUF_OFF_COUNT, &mut counts) {
+        if !mem_read_slice(counts_addr, &mut counts) {
             continue;
         }
+        let Some(base_addr) = param_buf_addr.checked_add(MV_BUF_OFF_BASE) else {
+            continue;
+        };
         let used_off = MV_BUF_OFF_USED - MV_BUF_OFF_COUNT;
         let cap_off = MV_BUF_OFF_CAP - MV_BUF_OFF_COUNT;
         headers[buf_idx] = MoveBufferHeader {
-            base: mem_read_usize(param_buf_addr + MV_BUF_OFF_BASE).unwrap_or(0),
+            base: mem_read_usize(base_addr).unwrap_or(0),
             count: u16::from_le_bytes([counts[0], counts[1]]),
             used: u16::from_le_bytes([counts[used_off], counts[used_off + 1]]),
             cap: u16::from_le_bytes([counts[cap_off], counts[cap_off + 1]]),
         };
     }
     headers
-}
-
-#[cfg(all(windows, not(test)))]
-fn resolve_move_player(raw_ptr: usize) -> Option<(usize, bool, [MoveBufferHeader; 3])> {
-    if !is_sane_user_ptr(raw_ptr) {
-        return None;
-    }
-    let direct_hdrs = read_player_buf_headers(raw_ptr);
-    if direct_hdrs.iter().copied().any(is_sane_buf_header) {
-        return Some((raw_ptr, false, direct_hdrs));
-    }
-    if let Some(inner) = mem_read_usize(raw_ptr + MV_SLOT_INDIRECT_PLAYER_OFF) {
-        if is_sane_user_ptr(inner) {
-            let inner_hdrs = read_player_buf_headers(inner);
-            if inner_hdrs.iter().copied().any(is_sane_buf_header) {
-                return Some((inner, true, inner_hdrs));
-            }
-        }
-    }
-    None
 }
 
 #[cfg(all(windows, not(test)))]
@@ -1057,42 +1162,23 @@ fn discover_owner_slots(
     if mgr.is_null() {
         return 0;
     }
-    let get_slot: GetMoveSlotFn = unsafe { core::mem::transmute(base + RVA_GET_MOVE_SLOT) };
-    for s in 0..MAX_MOVE_SLOTS_PER_OWNER {
-        let raw = unsafe { get_slot(mgr, s as i8) };
-        let raw_ptr = raw as usize;
-        if raw_ptr == 0 {
-            continue;
-        }
-        let Some((player, indirect, buf_headers)) = resolve_move_player(raw_ptr) else {
-            // Still record unrecognized non-null slots for diagnostics without adding bogus ranges.
-            if *slot_count < MAX_MOVE_SLOTS_TOTAL {
-                slots[*slot_count] = MoveSlotInfo {
-                    owner,
-                    slot: s as u8,
-                    raw_ptr,
-                    player: 0,
-                    indirect: false,
-                    buf_headers: [MoveBufferHeader::default(); 3],
-                };
-                *slot_count += 1;
-            }
-            continue;
-        };
+    let mgr_addr = mgr as usize;
+    for sl in read_anim_director_move_slots_with(base, mgr_addr, mem_read_slice) {
         // Deduplicate by resolved fwMoveNetworkPlayer* within the same owner.
         if slots[..*slot_count]
             .iter()
-            .any(|existing| existing.owner == owner && existing.player == player)
+            .any(|existing| existing.owner == owner && existing.player == sl.player_ptr)
         {
             continue;
         }
+        let buf_headers = read_player_buf_headers(sl.player_ptr);
         if *slot_count < MAX_MOVE_SLOTS_TOTAL {
             slots[*slot_count] = MoveSlotInfo {
                 owner,
-                slot: s as u8,
-                raw_ptr,
-                player,
-                indirect,
+                slot: sl.k,
+                phase: sl.phase,
+                raw_ptr: sl.comp_ptr,
+                player: sl.player_ptr,
                 buf_headers,
             };
             *slot_count += 1;
@@ -1113,7 +1199,7 @@ fn discover_owner_slots(
             }
         }
     }
-    mgr as usize
+    mgr_addr
 }
 
 #[cfg(all(windows, not(test), feature = "cadence-hooks"))]
@@ -1653,25 +1739,25 @@ fn format_move_dump_lines(buf: &MoveDumpBuffer) -> Vec<String> {
     ));
 
     for (i, sl) in buf.slots[..buf.slot_count].iter().enumerate() {
+        use core::fmt::Write;
+        let mut bufs_str = String::new();
+        for (j, hdr) in sl.buf_headers.iter().enumerate() {
+            if j > 0 {
+                bufs_str.push(',');
+            }
+            let _ = write!(
+                bufs_str,
+                "(b=0x{:X},c={},u={},cap={})",
+                hdr.base, hdr.count, hdr.used, hdr.cap
+            );
+        }
         lines.push(format!(
-            "GTBikeVI [MOVE-DUMP] slot[{i}] owner={} idx={} raw=0x{:X} player=0x{:X} ind={} bufs=[(b=0x{:X},c={},u={},cap={}),(b=0x{:X},c={},u={},cap={}),(b=0x{:X},c={},u={},cap={})]",
+            "GTBikeVI [MOVE-DUMP] slot[{i}] owner={} idx={} phase={} raw=0x{:X} player=0x{:X} bufs=[{bufs_str}]",
             owner_label(sl.owner),
             sl.slot,
+            sl.phase,
             sl.raw_ptr,
             sl.player,
-            sl.indirect as u8,
-            sl.buf_headers[0].base,
-            sl.buf_headers[0].count,
-            sl.buf_headers[0].used,
-            sl.buf_headers[0].cap,
-            sl.buf_headers[1].base,
-            sl.buf_headers[1].count,
-            sl.buf_headers[1].used,
-            sl.buf_headers[1].cap,
-            sl.buf_headers[2].base,
-            sl.buf_headers[2].count,
-            sl.buf_headers[2].used,
-            sl.buf_headers[2].cap,
         ));
     }
 
@@ -2516,9 +2602,9 @@ mod tests {
         dump.slots[0] = MoveSlotInfo {
             owner: OWNER_PED,
             slot: 2,
+            phase: 1,
             raw_ptr: 0x3000_0000,
             player: 0x3000_0100,
-            indirect: true,
             buf_headers: [
                 MoveBufferHeader {
                     base: BASE,
@@ -2526,6 +2612,8 @@ mod tests {
                     used: 0x14,
                     cap: CAP as u16,
                 },
+                MoveBufferHeader::default(),
+                MoveBufferHeader::default(),
                 MoveBufferHeader::default(),
                 MoveBufferHeader::default(),
             ],
@@ -2541,10 +2629,148 @@ mod tests {
         assert_eq!(lines.len(), 4);
         assert!(lines[0].starts_with("GTBikeVI [MOVE-DUMP] summary hits=7"));
         assert!(lines[0].contains("if_match=3 if_total=42"));
-        assert!(lines[1].contains("owner=ped idx=2"));
+        assert!(lines[1].contains("owner=ped idx=2 phase=1"));
         assert!(lines[2].contains("hash=0xBBBB2222 owner=veh"));
         assert!(lines[2].contains("hits=2 (b=0,h=2)"));
         assert!(lines[3].contains("hash=0xAAAA1111 owner=ped"));
+    }
+
+    #[test]
+    fn anim_director_slot_map_parsing() {
+        const BASE: usize = 0x0000_7FF6_0000_0000;
+        const MGR: usize = 0x0000_0001_0000_0000;
+        const COMP0: usize = 0x0000_0002_0000_0000;
+        const COMP1: usize = 0x0000_0002_0000_0100;
+        const COMP_BAD_TYPE: usize = 0x0000_0002_0000_0200;
+        const COMP_BAD_PLAYER: usize = 0x0000_0002_0000_0300;
+        const PLAYER0: usize = 0x0000_0003_0000_0000;
+        const PLAYER1: usize = 0x0000_0003_0000_0200;
+        const MOVE_TYPE: u8 = 5;
+
+        let mut move_type_byte = [MOVE_TYPE; 1];
+        let mut mgr_mem = [0x1Eu8; 0x200];
+        let set_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let set_u64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+
+        // Populate m_ComponentCount = 5 (<= 0x1E).
+        set_u32(&mut mgr_mem, ANIM_DIR_OFF_COMP_COUNT, 5);
+        set_u64(&mut mgr_mem, ANIM_DIR_OFF_COMPONENTS + 0 * 8, COMP0 as u64);
+        set_u64(&mut mgr_mem, ANIM_DIR_OFF_COMPONENTS + 1 * 8, COMP1 as u64);
+        set_u64(
+            &mut mgr_mem,
+            ANIM_DIR_OFF_COMPONENTS + 2 * 8,
+            COMP_BAD_TYPE as u64,
+        );
+        set_u64(
+            &mut mgr_mem,
+            ANIM_DIR_OFF_COMPONENTS + 3 * 8,
+            0x0000_0000_0000_0042, // non-sane comp_ptr (< MIN_USER_PTR)
+        );
+        set_u64(
+            &mut mgr_mem,
+            ANIM_DIR_OFF_COMPONENTS + 4 * 8,
+            COMP_BAD_PLAYER as u64,
+        );
+
+        let map_base = ANIM_DIR_OFF_SLOT_MAP + (MOVE_TYPE as usize) * MAX_MOVE_SLOTS_PER_OWNER;
+        mgr_mem[map_base + 0] = 0; // k=0 (phase=-1) -> valid COMP0 / PLAYER0
+        mgr_mem[map_base + 1] = 0x1E; // k=1 (phase=0)  -> empty sentinel (must NOT read mgr+0x190 as ptr)
+        mgr_mem[map_base + 2] = 5; // k=2 (phase=1)  -> idx == comp_count (out of bounds, skipped)
+        mgr_mem[map_base + 3] = 2; // k=3 (phase=2)  -> comp+0x11 mismatch (skipped)
+        mgr_mem[map_base + 4] = 3; // k=4 (phase=3)  -> non-sane comp_ptr (skipped)
+        mgr_mem[map_base + 5] = 1; // k=5 (phase=4) -> valid COMP1 / PLAYER1
+
+        let mut comp0 = [0u8; 0x30];
+        comp0[ANIM_COMP_OFF_TYPE] = MOVE_TYPE;
+        set_u64(&mut comp0, ANIM_COMP_OFF_PLAYER, PLAYER0 as u64);
+
+        let mut comp1 = [0u8; 0x30];
+        comp1[ANIM_COMP_OFF_TYPE] = MOVE_TYPE;
+        set_u64(&mut comp1, ANIM_COMP_OFF_PLAYER, PLAYER1 as u64);
+
+        let mut comp_bad_type = [0u8; 0x30];
+        comp_bad_type[ANIM_COMP_OFF_TYPE] = MOVE_TYPE + 1;
+        set_u64(&mut comp_bad_type, ANIM_COMP_OFF_PLAYER, PLAYER0 as u64);
+
+        let mut comp_bad_player = [0u8; 0x30];
+        comp_bad_player[ANIM_COMP_OFF_TYPE] = MOVE_TYPE;
+        set_u64(&mut comp_bad_player, ANIM_COMP_OFF_PLAYER, 0x0000_0000_0000_1234);
+
+        let read_region = |mt: &[u8; 1], mgr: &[u8], addr: usize, out: &mut [u8]| -> bool {
+            let regions: [(usize, &[u8]); 6] = [
+                (BASE + RVA_MOVE_COMP_TYPE, mt),
+                (MGR, mgr),
+                (COMP0, &comp0),
+                (COMP1, &comp1),
+                (COMP_BAD_TYPE, &comp_bad_type),
+                (COMP_BAD_PLAYER, &comp_bad_player),
+            ];
+            for (start, data) in regions {
+                if let Some(rel) = addr.checked_sub(start) {
+                    if rel + out.len() <= data.len() {
+                        out.copy_from_slice(&data[rel..rel + out.len()]);
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        let resolved = read_anim_director_move_slots_with(BASE, MGR, |a, o| {
+            read_region(&move_type_byte, &mgr_mem, a, o)
+        });
+        assert_eq!(
+            resolved,
+            vec![
+                AnimDirectorMoveSlot {
+                    k: 0,
+                    phase: -1,
+                    comp_idx: 0,
+                    comp_ptr: COMP0,
+                    player_ptr: PLAYER0,
+                },
+                AnimDirectorMoveSlot {
+                    k: 5,
+                    phase: 4,
+                    comp_idx: 1,
+                    comp_ptr: COMP1,
+                    player_ptr: PLAYER1,
+                },
+            ]
+        );
+
+        // Non-sane player_ptr is skipped even when comp_type matches.
+        mgr_mem[map_base + 5] = 4;
+        let only_first = read_anim_director_move_slots_with(BASE, MGR, |a, o| {
+            read_region(&move_type_byte, &mgr_mem, a, o)
+        });
+        assert_eq!(only_first.len(), 1);
+        assert_eq!(only_first[0].comp_ptr, COMP0);
+
+        // Invalid comp_count > 0x1E returns empty.
+        set_u32(&mut mgr_mem, ANIM_DIR_OFF_COMP_COUNT, 31);
+        assert!(read_anim_director_move_slots_with(BASE, MGR, |a, o| {
+            read_region(&move_type_byte, &mgr_mem, a, o)
+        })
+        .is_empty());
+
+        // Invalid move_type >= 22 returns empty.
+        set_u32(&mut mgr_mem, ANIM_DIR_OFF_COMP_COUNT, 5);
+        move_type_byte[0] = ANIM_DIR_MAX_COMP_TYPES as u8;
+        assert!(read_anim_director_move_slots_with(BASE, MGR, |a, o| {
+            read_region(&move_type_byte, &mgr_mem, a, o)
+        })
+        .is_empty());
+
+        // Buffer offsets & range capacity invariants.
+        assert_eq!(PLAYER_PARAM_BUF_OFFS, [0x18, 0x48, 0x80, 0xB0, 0xE0]);
+        assert!(
+            MAX_MOVE_RANGES >= 2 * MAX_MOVE_SLOTS_PER_OWNER * PLAYER_PARAM_BUF_OFFS.len()
+        );
     }
 
     #[cfg(feature = "cadence-hooks")]
@@ -2585,6 +2811,13 @@ mod tests {
         assert_eq!(
             (RVA_BIKE_PEDAL_CTOR_SIG + 11) as i128 + vt_disp as i128,
             RVA_BIKE_PEDAL_RATE_VTABLE as i128
+        );
+
+        // Verify SIG_GET_MOVE_SLOT references RVA_MOVE_COMP_TYPE (rip + disp32)
+        let move_type_disp = i32::from_le_bytes(SIG_GET_MOVE_SLOT[3..7].try_into().unwrap());
+        assert_eq!(
+            (RVA_GET_MOVE_SLOT + 7) as i128 + move_type_disp as i128,
+            RVA_MOVE_COMP_TYPE as i128
         );
 
         // Verify all 3 hooked call-site signatures actually have 0xE8 at their call offsets
