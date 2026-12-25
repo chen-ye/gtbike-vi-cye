@@ -266,40 +266,74 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
     .evaluate((el) => el.getBoundingClientRect().height);
   expect(Math.abs(lcdHeightMenu - lcdHeightBeforePause)).toBeLessThanOrEqual(0.5);
 
-  // Two-step inline Respawn Bike inside Ride Menu: open, pick model, Cancel/Escape/Confirm.
+  // Two-step inline Respawn Bike structured radio cards inside Ride Menu: focused sub-view, pick model, keyboard nav, Cancel reverts without sending select_bike, Escape/Confirm.
+  const selectBikeBeforeRespawn = sentActions.filter((a) => a.action === 'select_bike').length;
   await page.getByTestId('btn-spawn-bike').click();
   const respawnPanel = page.getByTestId('respawn-panel');
+  const radioGroup = page.getByTestId('respawn-bike-radiogroup');
   await expect(respawnPanel).toBeVisible();
+  await expect(page.getByTestId('btn-menu-back')).toHaveCount(0);
+  await expect(page.getByTestId('btn-reset-ride')).toHaveCount(0);
+  await expect(radioGroup).toHaveAttribute('role', 'radiogroup');
   await expect(page.getByTestId('btn-spawn-bike-confirm')).toHaveText('Confirm Respawn');
+  await expect(page.getByTestId('btn-spawn-bike-confirm')).toHaveClass(/primary/);
   await expect(page.getByTestId('btn-respawn-last-pos')).toHaveCount(0);
-  await expect(respawnPanel.locator('[data-bike-model="0"]')).toHaveText('Tri-Bike');
-  await expect(respawnPanel.locator('[data-bike-model="1"]')).toHaveText('Scorcher (MTB)');
-  await respawnPanel.locator('[data-bike-model="1"]').click();
-  await expect(respawnPanel.locator('[data-bike-model="1"]')).toHaveAttribute(
-    'aria-pressed',
-    'true',
-  );
-  await respawnPanel.locator('[data-bike-model="0"]').click();
+  const aerobikeCard = page.getByTestId('bike-card-tribike');
+  const scorcherCard = page.getByTestId('bike-card-scorcher');
+  const erodeCard = page.getByTestId('bike-card-erode');
+  const cruiserCard = page.getByTestId('bike-card-cruiser');
+  const bmxCard = page.getByTestId('bike-card-bmx');
+  await expect(aerobikeCard).toHaveAttribute('role', 'radio');
+  await expect(aerobikeCard).toContainText('Endurex Aerobike');
+  await expect(aerobikeCard).toContainText('Road');
+  await expect(aerobikeCard).toContainText('7.5 kg');
+  await expect(aerobikeCard).toContainText('CdA 0.36 m²');
+  await expect(aerobikeCard).toContainText('Fast on pavement');
+  await expect(scorcherCard).toContainText('Del Perro Scorcher');
+  await expect(scorcherCard).toContainText('Fast on dirt');
+  await expect(erodeCard).toContainText('Del Perro Erode');
+  await expect(erodeCard).toContainText('Fast on dirt');
+  await expect(cruiserCard).toContainText('Soft sand & cruise');
+  await expect(bmxCard).toContainText('Street & park');
+  await erodeCard.click();
+  await expect(erodeCard).toHaveAttribute('aria-checked', 'true');
+  await expect(aerobikeCard).toHaveAttribute('aria-checked', 'false');
+  await scorcherCard.click();
+  await expect(scorcherCard).toHaveAttribute('aria-checked', 'true');
+  await scorcherCard.focus();
+  await page.keyboard.press('ArrowUp');
+  await expect(aerobikeCard).toHaveAttribute('aria-checked', 'true');
+  // Cancel reverts selection without sending premature select_bike.
+  await erodeCard.click();
+  await expect(erodeCard).toHaveAttribute('aria-checked', 'true');
   await page.getByTestId('btn-spawn-bike-cancel').click();
   await expect(respawnPanel).toBeHidden();
+  expect(sentActions.filter((a) => a.action === 'select_bike').length).toBe(
+    selectBikeBeforeRespawn,
+  );
 
   await page.getByTestId('btn-spawn-bike').click();
   await expect(respawnPanel).toBeVisible();
+  await expect(aerobikeCard).toHaveAttribute('aria-checked', 'true');
   await page.keyboard.press('Escape');
   await expect(respawnPanel).toBeHidden();
 
   await page.getByTestId('btn-spawn-bike').click();
   await page.getByTestId('btn-spawn-bike-confirm').click();
   await expect(respawnPanel).toBeHidden();
+  await expect
+    .poll(() => sentActions.filter((a) => a.action === 'select_bike').length)
+    .toBe(selectBikeBeforeRespawn + 1);
 
-  // Guarded 2-step Reset Ride inside Ride Menu with 0px row height shift.
+  // Guarded 2-step Reset Ride inside Ride Menu with symmetric Confirm Reset & 0px row height shift.
   const heightBeforeResetArm = await page
     .getByTestId('menu-reset-row')
     .evaluate((el) => el.getBoundingClientRect().height);
 
   await page.getByTestId('btn-reset-ride').click();
   await expect(page.getByTestId('btn-reset-ride-confirm')).toBeVisible();
-  await expect(page.getByTestId('btn-reset-ride-confirm')).toContainText('Discard');
+  await expect(page.getByTestId('btn-reset-ride-confirm')).toContainText('Confirm Reset');
+  await expect(page.getByTestId('btn-reset-ride-confirm')).not.toContainText('Discard');
 
   const heightWhileResetArmed = await page
     .getByTestId('menu-reset-row')
@@ -376,7 +410,11 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
     'true',
   );
   await expect(page.locator('label[for="rider-weight"]')).toHaveText('Rider (kg)');
+  const metricRiderVal = await page.locator('#rider-weight').inputValue();
+  expect(metricRiderVal).toMatch(/^\d+(?:\.\d)?$/);
+  await expect(page.getByTestId('active-bike-weight')).toContainText('Endurex Aerobike');
   await expect(page.getByTestId('active-bike-weight')).toContainText('kg');
+  await expect(page.getByTestId('active-bike-weight')).toContainText('CdA 0.36 m²');
 
   // Segmented Autosteer Mode switches cleanly.
   const segAutosteerMode = page.getByTestId('seg-autosteer-mode');
@@ -404,7 +442,7 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await page.getByRole('button', { name: 'Hotkeys' }).click();
   const dialog = page.getByRole('dialog');
   await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText('Tri-Bike');
+  await expect(dialog).toContainText('Endurex Aerobike');
   await expect(dialog).toContainText('Toggle autosteer');
   await expect(dialog).not.toContainText('autopilot');
   await expect(dialog).toContainText('\\');
@@ -624,7 +662,7 @@ test('Web Bluetooth pairs FTMS (with 0x11 writeback), HRM, and Sterzo handshake'
         return simFrames.at(-1) ?? null;
       }),
     )
-    .toEqual([0x11, 0, 0, 0x2c, 0x01, 40, 25]);
+    .toEqual([0x11, 0, 0, 0x2c, 0x01, 40, 44]);
   await page.getByTestId('seg-grade-mode').getByRole('button', { name: 'Live' }).click();
 
   // Pair HRM -> drives live heart rate independently.
@@ -1161,9 +1199,20 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
   );
   expect(storedAfterDone).toBeNull();
 
-  // Mobile #routes: Elevation Profile docks visibly between map and sheet inside 844px viewport.
+  // Mobile #routes: Elevation Profile docks visibly between map and sheet inside 844px viewport, and Saved Routes h2 stays accessible.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(150);
+  const mobileSavedHeadingVisible = await page.evaluate(() => {
+    const h2 = document.querySelector('.routes-float-saved h2');
+    if (!h2) return false;
+    return (
+      getComputedStyle(h2).display !== 'none' &&
+      getComputedStyle(h2.parentElement ?? h2).display !== 'none'
+    );
+  });
+  expect(mobileSavedHeadingVisible, 'mobile #routes Saved Routes h2 remains in a11y tree').toBe(
+    true,
+  );
   const mobileProfileRect = await page
     .locator('.routes-float-profile')
     .evaluate((el) => el.getBoundingClientRect().toJSON());
@@ -1439,7 +1488,27 @@ test('Routes road-graph overlay toggle caches payload, shows legend, and renders
   await expect(page.getByTestId('roads-legend')).toContainText('Rail');
   await expect(page.getByTestId('svg-roads-layer')).toBeVisible();
   await expect(page.locator('[data-road-class="highway"]')).toHaveCount(1);
+  await expect(page.locator('[data-road-class="dirt"]')).toHaveAttribute('stroke', '#c48b6c');
+  await expect(page.locator('[data-road-legend="dirt"] line')).toHaveAttribute('stroke', '#c48b6c');
   expect(roadsFetches).toBe(1);
+
+  // Switch to Day theme -> dirt surface and legend swatch deepen to high-contrast sienna #8f4a2a on frosted daylight card.
+  await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Day' }).click();
+  await expect(page.getByTestId('roads-legend')).toHaveAttribute('data-map-theme', 'day');
+  const dayLegendBg = await page
+    .getByTestId('roads-legend')
+    .evaluate((el) => getComputedStyle(el).backgroundColor);
+  expect(dayLegendBg).toContain('244, 241, 234');
+  await expect(page.locator('[data-road-class="dirt"]')).toHaveAttribute('stroke', '#8f4a2a');
+  await expect(page.locator('[data-road-legend="dirt"] line')).toHaveAttribute('stroke', '#8f4a2a');
+  await expect(page.locator('[data-road-class="paved"]')).toHaveAttribute('stroke', '#4b6584');
+  await expect(page.locator('[data-road-legend="highway"] line')).toHaveAttribute(
+    'stroke',
+    '#c93b32',
+  );
+  await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Night' }).click();
+  await expect(page.locator('[data-road-class="dirt"]')).toHaveAttribute('stroke', '#c48b6c');
+  await expect(page.locator('[data-road-legend="dirt"] line')).toHaveAttribute('stroke', '#c48b6c');
 
   // Toggle off and back on -> memoized cache prevents duplicate /api/map/roads fetch.
   await toggleBtn.click();
@@ -1634,11 +1703,19 @@ test('Advanced settings accordion patches fields over WS and At Last Ride Pos re
   await expect(lastPosBtn).toBeVisible();
   await expect(lastPosBtn).toHaveText('At Last Ride Pos');
 
-  // Verify zero horizontal overflow on 390px mobile with respawn options open.
-  const mobileRespawnOverflow = await page.evaluate(
-    () => document.documentElement.scrollWidth - window.innerWidth,
-  );
-  expect(mobileRespawnOverflow, 'mobile respawn panel overflow').toBeLessThanOrEqual(0);
+  // Verify zero horizontal overflow and zero internal vertical scroll on 390px mobile with respawn panel open.
+  const mobileRespawnMetrics = await page.evaluate(() => {
+    const menu = document.querySelector('[data-testid="lcd-menu"]');
+    return {
+      overflow: document.documentElement.scrollWidth - window.innerWidth,
+      menuScrollOverflow: menu ? menu.scrollHeight - menu.clientHeight : 0,
+    };
+  });
+  expect(mobileRespawnMetrics.overflow, 'mobile respawn panel overflow').toBeLessThanOrEqual(0);
+  expect(
+    mobileRespawnMetrics.menuScrollOverflow,
+    'mobile respawn panel fits without internal vertical scroll',
+  ).toBeLessThanOrEqual(1);
 
   // Select Scorcher (MTB) and respawn at last ride position -> sends WS action & closes picker.
   await respawnPanel.locator('[data-bike-model="1"]').click();
@@ -1978,4 +2055,99 @@ test('settings Remote Phone Access toggles quick tunnel and renders QR code and 
   await expect.poll(() => stopCalls).toBe(1);
   await expect(page.getByTestId('remote-tunnel-qr')).toBeHidden();
   await expect(page.getByTestId('btn-tunnel-toggle')).toHaveText('Start Quick Tunnel');
+});
+
+test('settings Game Plugin inline deploy card shows when missing and stays silent when up_to_date', async ({
+  page,
+}) => {
+  /** @type {{ embedded_available: boolean; status: 'not_bundled' | 'missing' | 'outdated' | 'up_to_date'; mods_dir: string | null; vicehook_present: boolean; installed_path: string | null }} */
+  let pluginStatus = {
+    embedded_available: true,
+    status: 'missing',
+    mods_dir: 'C:\\Games\\GTA VI\\mods',
+    vicehook_present: false,
+    installed_path: null,
+  };
+  /** @type {Array<{ mods_dir?: string }>} */
+  const installBodies = [];
+
+  await page.route('**/api/plugin/install', async (route) => {
+    const body = route.request().postDataJSON() ?? {};
+    installBodies.push(body);
+    const destDir = body.mods_dir || pluginStatus.mods_dir || '';
+    pluginStatus = {
+      embedded_available: true,
+      status: 'up_to_date',
+      mods_dir: destDir,
+      vicehook_present: true,
+      installed_path: `${destDir}\\GTBikeVI.asi`,
+    };
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ok: true,
+        ...pluginStatus,
+      }),
+    });
+  });
+
+  await page.routeWebSocket('**/ws', (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((msg) => {
+      if (typeof msg === 'string') {
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed?.type !== 'welcome' && parsed?.type !== 'sensor_released') {
+            parsed.plugin_status = pluginStatus;
+            ws.send(JSON.stringify(parsed));
+            return;
+          }
+        } catch {
+          // Pass through unmodified.
+        }
+      }
+      ws.send(msg);
+    });
+  });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/#settings');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  const card = page.getByTestId('plugin-deploy-card');
+  await expect(card).toBeVisible();
+  const pluginBottom = await card.evaluate((el) => el.getBoundingClientRect().bottom);
+  expect(pluginBottom, 'Game Plugin card visible above 900px desktop fold').toBeLessThanOrEqual(
+    900,
+  );
+  await expect(page.getByTestId('plugin-status-token')).toHaveText('NOT INSTALLED');
+  const modsInput = page.getByTestId('input-plugin-mods-dir');
+  await expect(modsInput).toHaveValue('C:\\Games\\GTA VI\\mods');
+  await expect(modsInput).toHaveAttribute('aria-describedby', 'plugin-vicehook-warning');
+  await expect(page.getByTestId('plugin-vicehook-warning')).toContainText(
+    'ViceHook.dll not found in this folder',
+  );
+  await expect(page.getByTestId('btn-install-plugin')).toHaveText('Install Plugin');
+  await expect(page.getByTestId('btn-install-plugin')).toHaveClass(/primary/);
+
+  // Editing the path switches to dirty verification copy cleanly.
+  await modsInput.fill('D:\\VODKA\\mods');
+  await expect(page.getByTestId('plugin-vicehook-warning')).toContainText(
+    'Path edited. Click Install Plugin to verify and install.',
+  );
+  await modsInput.fill('C:\\Games\\GTA VI\\mods');
+
+  await page.getByTestId('btn-install-plugin').click();
+  await expect.poll(() => installBodies.length).toBe(1);
+  expect(installBodies[0]).toEqual({ mods_dir: 'C:\\Games\\GTA VI\\mods' });
+  await expect(page.getByTestId('plugin-deploy-card')).toHaveCount(0);
+  await expect(page.getByTestId('plugin-deploy-success')).toContainText(
+    'C:\\Games\\GTA VI\\mods\\GTBikeVI.asi',
+  );
+
+  // Fresh load when plugin is already up_to_date -> completely silent.
+  await page.reload();
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('plugin-deploy-card')).toHaveCount(0);
+  await expect(page.getByTestId('plugin-deploy-success')).toHaveCount(0);
 });

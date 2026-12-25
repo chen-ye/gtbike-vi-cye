@@ -28,11 +28,21 @@ jobs:
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Install web dependencies for desktop embedding
+        working-directory: web
+        run: bun install --frozen-lockfile
+
       - name: Run workspace tests
         run: cargo test --workspace
 
-      - name: Build release bridge, plugin, and desktop app
-        run: cargo build --release -p gtbikevi-bridge -p gtbikevi-plugin -p gtbikevi-desktop
+      - name: Build release plugin first (for GTBikeVI.exe embedding)
+        run: cargo build --release -p gtbikevi-plugin
+
+      - name: Build release bridge and unified desktop app
+        run: cargo build --release -p gtbikevi-bridge -p gtbikevi-desktop
 
       - name: Upload release bridge binary for E2E tests
         uses: actions/upload-artifact@v4

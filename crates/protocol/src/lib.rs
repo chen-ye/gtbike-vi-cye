@@ -9,21 +9,100 @@ const HEADER_SIZE: usize = 6;
 pub const PLUGIN_UDP_ADDR: &str = "127.0.0.1:47610";
 pub const BRIDGE_UDP_ADDR: &str = "127.0.0.1:47611";
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BikeProfile {
+    pub id: &'static str,
+    pub brand: &'static str,
+    pub name: &'static str,
+    pub archetype: &'static str,
+    pub weight_kg: f32,
+    pub cda: f32,
+    pub paved_crr_mult: f32,
+    pub offroad_crr_mult: f32,
+}
+
+impl BikeProfile {
+    /// Effective rolling resistance coefficient for a surface tier (`0..=7`).
+    /// Tiers `0..=2` (smooth paved, tarmac, rough paved) apply `paved_crr_mult`;
+    /// tiers `3..=7` (hardpack, grass, gravel, mud, sand) apply `offroad_crr_mult`.
+    pub fn effective_crr(&self, surface_tier: u8) -> f32 {
+        let mult = if surface_tier <= surface::ROUGH_PAVED {
+            self.paved_crr_mult
+        } else {
+            self.offroad_crr_mult
+        };
+        surface::crr(surface_tier) * mult
+    }
+}
+
+pub const BIKE_PROFILES: [BikeProfile; 5] = [
+    BikeProfile {
+        id: "tribike",
+        brand: "Endurex",
+        name: "Aerobike",
+        archetype: "Road",
+        weight_kg: 7.5,
+        cda: 0.36,
+        paved_crr_mult: 1.00,
+        offroad_crr_mult: 1.50,
+    },
+    BikeProfile {
+        id: "scorcher",
+        brand: "Del Perro",
+        name: "Scorcher",
+        archetype: "Classic MTB",
+        weight_kg: 13.5,
+        cda: 0.50,
+        paved_crr_mult: 1.45,
+        offroad_crr_mult: 0.72,
+    },
+    BikeProfile {
+        id: "erode",
+        brand: "Del Perro",
+        name: "Erode",
+        archetype: "Modern MTB",
+        weight_kg: 11.5,
+        cda: 0.46,
+        paved_crr_mult: 1.35,
+        offroad_crr_mult: 0.70,
+    },
+    BikeProfile {
+        id: "cruiser",
+        brand: "Walter",
+        name: "Cruiser",
+        archetype: "Beach Cruiser",
+        weight_kg: 16.0,
+        cda: 0.60,
+        paved_crr_mult: 1.45,
+        offroad_crr_mult: 0.80,
+    },
+    BikeProfile {
+        id: "bmx",
+        brand: "Tuff",
+        name: "BMX",
+        archetype: "BMX",
+        weight_kg: 11.0,
+        cda: 0.54,
+        paved_crr_mult: 1.25,
+        offroad_crr_mult: 0.95,
+    },
+];
+
 pub const BIKE_MODELS: [&str; 5] = ["tribike", "scorcher", "erode", "cruiser", "bmx"];
 pub const BIKE_WEIGHTS_KG: [f32; 5] = [7.5, 13.5, 11.5, 16.0, 11.0];
 
-pub fn bike_model_name(bike_idx: u8) -> &'static str {
-    BIKE_MODELS
+pub fn bike_profile(bike_idx: u8) -> &'static BikeProfile {
+    BIKE_PROFILES
         .get(bike_idx as usize)
-        .copied()
-        .unwrap_or(BIKE_MODELS[0])
+        .unwrap_or(&BIKE_PROFILES[0])
+}
+
+pub fn bike_model_name(bike_idx: u8) -> &'static str {
+    bike_profile(bike_idx).id
 }
 
 pub fn bike_model_weight_kg(bike_idx: u8) -> f32 {
-    BIKE_WEIGHTS_KG
-        .get(bike_idx as usize)
-        .copied()
-        .unwrap_or(BIKE_WEIGHTS_KG[0])
+    bike_profile(bike_idx).weight_kg
 }
 
 pub mod cmd_flags {
@@ -495,20 +574,43 @@ mod tests {
     #[test]
     fn bike_model_weight_and_name_match_order() {
         let expected = [
-            (0u8, "tribike", 7.5f32),
-            (1u8, "scorcher", 13.5f32),
-            (2u8, "erode", 11.5f32),
-            (3u8, "cruiser", 16.0f32),
-            (4u8, "bmx", 11.0f32),
+            (0u8, "tribike", "Endurex", "Aerobike", "Road", 7.5f32, 0.36f32, 1.00f32, 1.50f32),
+            (1u8, "scorcher", "Del Perro", "Scorcher", "Classic MTB", 13.5f32, 0.50f32, 1.45f32, 0.72f32),
+            (2u8, "erode", "Del Perro", "Erode", "Modern MTB", 11.5f32, 0.46f32, 1.35f32, 0.70f32),
+            (3u8, "cruiser", "Walter", "Cruiser", "Beach Cruiser", 16.0f32, 0.60f32, 1.45f32, 0.80f32),
+            (4u8, "bmx", "Tuff", "BMX", "BMX", 11.0f32, 0.54f32, 1.25f32, 0.95f32),
         ];
-        for (idx, name, weight) in expected {
-            assert_eq!(BIKE_MODELS[idx as usize], name);
-            assert_eq!(bike_model_name(idx), name);
+        for (idx, id, brand, name, archetype, weight, cda, paved_mult, offroad_mult) in expected {
+            let p = bike_profile(idx);
+            assert_eq!(BIKE_MODELS[idx as usize], id);
+            assert_eq!(BIKE_WEIGHTS_KG[idx as usize], weight);
+            assert_eq!(p.id, id);
+            assert_eq!(p.brand, brand);
+            assert_eq!(p.name, name);
+            assert_eq!(p.archetype, archetype);
+            assert!((p.weight_kg - weight).abs() < 1e-6);
+            assert!((p.cda - cda).abs() < 1e-6);
+            assert!((p.paved_crr_mult - paved_mult).abs() < 1e-6);
+            assert!((p.offroad_crr_mult - offroad_mult).abs() < 1e-6);
+            assert_eq!(bike_model_name(idx), id);
             assert!((bike_model_weight_kg(idx) - weight).abs() < 1e-6);
+
+            // Paved tiers (0..=2) use paved_crr_mult; offroad tiers (3..=7) use offroad_crr_mult.
+            for tier in 0..=surface::ROUGH_PAVED {
+                assert!((p.effective_crr(tier) - surface::crr(tier) * paved_mult).abs() < 1e-6);
+            }
+            for tier in surface::HARDPACK..=surface::SAND {
+                assert!((p.effective_crr(tier) - surface::crr(tier) * offroad_mult).abs() < 1e-6);
+            }
         }
         // Out-of-range index falls back to tribike (index 0).
+        assert_eq!(bike_profile(99).id, "tribike");
         assert_eq!(bike_model_name(99), "tribike");
         assert!((bike_model_weight_kg(99) - 7.5).abs() < 1e-6);
+        // Road bike is faster on tarmac than MTB, MTB is lower Crr on gravel/sand.
+        assert!(bike_profile(0).effective_crr(surface::TARMAC) < bike_profile(2).effective_crr(surface::TARMAC));
+        assert!(bike_profile(2).effective_crr(surface::GRAVEL) < bike_profile(0).effective_crr(surface::GRAVEL));
+        assert!(bike_profile(1).effective_crr(surface::SAND) < bike_profile(0).effective_crr(surface::SAND));
     }
 
     #[test]

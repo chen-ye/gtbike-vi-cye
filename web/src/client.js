@@ -257,6 +257,28 @@
  */
 
 /**
+ * @typedef {Object} BikeCatalogEntry
+ * @property {number} index
+ * @property {string} id
+ * @property {string} brand
+ * @property {string} name
+ * @property {string} archetype
+ * @property {number} weight_kg
+ * @property {number} cda
+ * @property {number} paved_crr_mult
+ * @property {number} offroad_crr_mult
+ */
+
+/**
+ * @typedef {Object} PluginStatus
+ * @property {boolean} embedded_available
+ * @property {'not_bundled' | 'missing' | 'outdated' | 'up_to_date'} status
+ * @property {string | null} [mods_dir]
+ * @property {boolean} vicehook_present
+ * @property {string | null} [installed_path]
+ */
+
+/**
  * @typedef {Object} UiSnapshot
  * @property {string} game_state
  * @property {boolean} on_bike
@@ -300,7 +322,12 @@
  * @property {string | null} [config_path]
  * @property {boolean} [config_exists]
  * @property {number} [effective_bike_weight_kg]
+ * @property {number} [effective_bike_cda]
+ * @property {string} [active_bike_brand]
  * @property {string} [active_bike_name]
+ * @property {string} [active_bike_archetype]
+ * @property {BikeCatalogEntry[]} [bike_catalog]
+ * @property {PluginStatus} [plugin_status]
  * @property {RemoteTunnelStatus} [remote_tunnel]
  * @property {boolean} [session_resumed]
  * @property {[number, number, number] | null} [last_ride_pos]
@@ -542,6 +569,25 @@ export class BridgeClient extends EventTarget {
   /** @returns {Promise<RemoteTunnelStatus>} */
   getTunnelStatus() {
     return this.#requestJson('/api/tunnel/status');
+  }
+
+  /** @returns {Promise<PluginStatus>} */
+  getPluginStatus() {
+    return this.#requestJson('/api/plugin/status');
+  }
+
+  /**
+   * Install or update the embedded GTBikeVI.asi plugin into the GTA VI mods folder.
+   * @param {string} [modsDir]
+   * @returns {Promise<{ ok?: boolean; status?: PluginStatus['status']; mods_dir?: string | null; vicehook_present?: boolean; installed_path?: string | null; plugin_status?: PluginStatus; error?: string | null }>}
+   */
+  installPlugin(modsDir) {
+    const trimmed = typeof modsDir === 'string' ? modsDir.trim() : '';
+    return this.#requestJson('/api/plugin/install', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(trimmed ? { mods_dir: trimmed } : {}),
+    });
   }
 
   /** @returns {Promise<MapConfig>} */

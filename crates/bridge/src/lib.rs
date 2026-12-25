@@ -4,6 +4,7 @@ mod ble_ftms;
 mod ble_manager;
 mod ble_sterzo;
 mod map_sync;
+mod plugin_deploy;
 mod routes;
 mod sensors;
 mod service;
@@ -11,6 +12,9 @@ mod storage;
 pub mod tunnel;
 mod vicehook_pipe;
 mod web;
+
+pub use plugin_deploy::PluginDeployStatus;
+pub use web::EmbeddedAssetLookup;
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -27,9 +31,9 @@ use gtbikevi_physics::{
     VirtualTrainer,
 };
 use gtbikevi_protocol::{
-    bike_model_name, bike_model_weight_kg, cmd_flags, hud_mode, plugin_action, surface, tel_flags,
-    BridgeToPlugin, CommandPacket, PluginToBridge, SpawnAtTarget, TelemetryPacket, BIKE_MODELS,
-    BRIDGE_UDP_ADDR, PLUGIN_UDP_ADDR,
+    bike_profile, cmd_flags, hud_mode, plugin_action, surface, tel_flags, BridgeToPlugin,
+    CommandPacket, PluginToBridge, SpawnAtTarget, TelemetryPacket, BIKE_MODELS, BRIDGE_UDP_ADDR,
+    PLUGIN_UDP_ADDR,
 };
 use tokio::net::UdpSocket;
 use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify, RwLock};
@@ -66,6 +70,12 @@ pub enum BridgeCommand {
         #[command(subcommand)]
         action: map_sync::MapAction,
     },
+    /// Install the bundled GTBikeVI.asi plugin into VODKA's mods directory
+    DeployPlugin {
+        /// Optional explicit VODKA mods directory (defaults to auto-detection)
+        #[arg(long)]
+        mods_dir: Option<PathBuf>,
+    },
 }
 
 #[derive(Parser, Debug)]
@@ -76,6 +86,10 @@ pub enum BridgeCommand {
 pub struct Args {
     #[command(subcommand)]
     pub command: Option<BridgeCommand>,
+
+    /// Run without the desktop GUI window (used by GTBikeVI.exe service/CLI mode)
+    #[arg(long)]
+    pub headless: bool,
 
     /// Path to persistent config.toml (defaults to ~/.config/gtbikevi/config.toml)
     #[arg(long)]
@@ -136,9 +150,6 @@ pub struct Args {
     /// Rider weight in kg (overrides config.toml)
     #[arg(long)]
     pub weight: Option<f32>,
-    /// Bike weight override in kg (overrides per-bike automatic weight and config.toml)
-    #[arg(long)]
-    pub bike_weight: Option<f32>,
     /// Functional Threshold Power in watts (50..1000, overrides config.toml)
     #[arg(long)]
     pub ftp: Option<f32>,
@@ -319,7 +330,10 @@ fn load_graph_into_manager(rm: &Arc<RwLock<RouteManager>>, g_dir: &Path) {
     }
 }
 
-fn run_subcommand(command: BridgeCommand) -> anyhow::Result<()> {
+fn run_subcommand(
+    command: BridgeCommand,
+    embedded_asi: Option<&'static [u8]>,
+) -> anyhow::Result<()> {
     match command {
         BridgeCommand::Service { action } => service::run_service_command(action),
         BridgeCommand::Map { action } => match action {
@@ -347,14 +361,43 @@ fn run_subcommand(command: BridgeCommand) -> anyhow::Result<()> {
                 Ok(())
             }
         },
+        BridgeCommand::DeployPlugin { mods_dir } => {
+            let Some(bytes) = embedded_asi else {
+                anyhow::bail!(
+                    "GTBikeVI.asi is not bundled in this binary. Use the GTBikeVI.exe release build or run scripts/deploy-vodka.ps1."
+                );
+            };
+            let status = plugin_deploy::install_plugin(bytes, mods_dir.as_deref())?;
+            println!(
+                "[PLUGIN] Installed GTBikeVI.asi -> {} (status={}, vicehook_present={})",
+                status.installed_path.as_deref().unwrap_or("<unknown>"),
+                status.status,
+                status.vicehook_present,
+            );
+            if !status.vicehook_present {
+                eprintln!(
+                    "[PLUGIN] Warning: ViceHook.dll was not found in '{}'. Install ViceHook before launching GTA VI.",
+                    status.mods_dir.as_deref().unwrap_or("<unknown>")
+                );
+            }
+            Ok(())
+        }
     }
 }
 
-/// CLI entrypoint for `gtbikevi-bridge.exe`.
+/// CLI entrypoint for `gtbikevi-bridge.exe` (no embedded desktop assets).
 pub fn run_cli() -> anyhow::Result<()> {
+    run_cli_with_embedded(None, None)
+}
+
+/// CLI entrypoint accepting optional embedded `GTBikeVI.asi` and runtime `web/` lookup.
+pub fn run_cli_with_embedded(
+    embedded_asi: Option<&'static [u8]>,
+    embedded_web: Option<EmbeddedAssetLookup>,
+) -> anyhow::Result<()> {
     let args = Args::parse();
     if let Some(command) = args.command {
-        return run_subcommand(command);
+        return run_subcommand(command, embedded_asi);
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -366,17 +409,27 @@ pub fn run_cli() -> anyhow::Result<()> {
             let _ = tokio::signal::ctrl_c().await;
             let _ = shutdown_tx.send(());
         });
-        run_bridge_with_shutdown(args, shutdown_rx).await
+        run_bridge_with_embedded(args, shutdown_rx, embedded_asi, embedded_web).await
     })
 }
 
 /// Run the bridge daemon loop until `shutdown` resolves or is dropped.
 pub async fn run_bridge_with_shutdown(
     args: Args,
+    shutdown: oneshot::Receiver<()>,
+) -> anyhow::Result<()> {
+    run_bridge_with_embedded(args, shutdown, None, None).await
+}
+
+/// Run the bridge daemon loop with optional embedded `GTBikeVI.asi` and runtime `web/` assets.
+pub async fn run_bridge_with_embedded(
+    args: Args,
     mut shutdown: oneshot::Receiver<()>,
+    embedded_asi: Option<&'static [u8]>,
+    embedded_web: Option<EmbeddedAssetLookup>,
 ) -> anyhow::Result<()> {
     if let Some(command) = args.command {
-        return run_subcommand(command);
+        return run_subcommand(command, embedded_asi);
     }
 
     // E2E/simulated BLE runs stay strictly in-memory so they never read or mutate user files.
@@ -451,7 +504,6 @@ pub async fn run_bridge_with_shutdown(
     let mut effective_cfg = disk_cfg.clone();
     effective_cfg.merge_cli_overrides(CliConfigOverrides {
         weight: args.weight,
-        bike_weight_override: args.bike_weight,
         ftp: args.ftp,
         difficulty: args.difficulty,
         slope_scale: args.slope_scale,
@@ -508,12 +560,14 @@ pub async fn run_bridge_with_shutdown(
         web_addr: effective_cfg.web_addr.clone(),
     };
 
+    let initial_profile = bike_profile(0);
     let initial_bike_weight_kg = initial_control
         .bike_weight_override_kg
-        .unwrap_or_else(|| bike_model_weight_kg(0));
+        .unwrap_or(initial_profile.weight_kg);
     let trainer_cfg = TrainerConfig {
         rider_weight_kg: initial_control.rider_weight_kg,
         bike_weight_kg: initial_bike_weight_kg,
+        cda: initial_profile.cda,
         trainer_difficulty: initial_control.trainer_difficulty_pct / 100.0,
         slope_scale: initial_control.slope_scale,
         ..Default::default()
@@ -676,6 +730,14 @@ pub async fn run_bridge_with_shutdown(
     let (ble_cmd_tx, mut ble_cmd_rx) = mpsc::channel::<NativeBleAction>(32);
     let (notice_tx, _) = broadcast::channel::<ServerClientNotice>(64);
     let ws_clients_count = Arc::new(AtomicUsize::new(0));
+    let initial_plugin_status = if persist_enabled || embedded_asi.is_some() {
+        plugin_deploy::inspect_status(embedded_asi, None)
+    } else {
+        PluginDeployStatus::not_bundled()
+    };
+    let (plugin_status_tx, mut plugin_status_rx) = watch::channel(initial_plugin_status.clone());
+    let catalog = web::bike_catalog();
+
     let mut webbt_registry = WebBtRegistry::default();
     let initial_snapshot = UiSnapshot {
         game_state: "WAIT".to_string(),
@@ -685,10 +747,15 @@ pub async fn run_bridge_with_shutdown(
         autopilot: false,
         show_hud: true,
         hud_mode: "full".to_string(),
-        bike_model: BIKE_MODELS[0].to_string(),
-        active_bike_name: bike_model_name(0).to_string(),
+        bike_model: initial_profile.id.to_string(),
+        active_bike_brand: initial_profile.brand.to_string(),
+        active_bike_name: initial_profile.name.to_string(),
+        active_bike_archetype: initial_profile.archetype.to_string(),
         bike_index: 0,
         effective_bike_weight_kg: initial_bike_weight_kg,
+        effective_bike_cda: initial_profile.cda,
+        bike_catalog: catalog.clone(),
+        plugin_status: initial_plugin_status,
         pipe_connected: false,
         trainer_connected: false,
         sterzo_connected: false,
@@ -782,9 +849,11 @@ pub async fn run_bridge_with_shutdown(
             tunnel_manager: tunnel_manager.clone(),
             tunnel_bin_dir,
             local_web_port,
+            embedded_asi,
+            plugin_status_tx: plugin_status_tx.clone(),
         };
         tokio::spawn(async move {
-            if let Err(err) = web::run_web_server(web_addr, web_dir, web_state).await {
+            if let Err(err) = web::run_web_server(web_addr, web_dir, embedded_web, web_state).await {
                 eprintln!("[WEB] Server error: {err}");
             }
         });
@@ -830,6 +899,9 @@ pub async fn run_bridge_with_shutdown(
                 ui_dirty = true;
             }
             Ok(()) = ble_scan_rx.changed() => {
+                ui_dirty = true;
+            }
+            Ok(()) = plugin_status_rx.changed() => {
                 ui_dirty = true;
             }
             _ = route_notify.notified() => {
@@ -1123,14 +1195,15 @@ pub async fn run_bridge_with_shutdown(
                 let bike_index = tel_fresh
                     .map(|t| tel_flags::decode_bike_idx(t.flags))
                     .unwrap_or(last_bike_index);
-                let active_bike_name = bike_model_name(bike_index as u8);
+                let active_profile = bike_profile(bike_index as u8);
 
                 let ctrl = control_rx.borrow().clone();
                 let effective_bike_weight_kg = ctrl
                     .bike_weight_override_kg
-                    .unwrap_or_else(|| bike_model_weight_kg(bike_index as u8));
+                    .unwrap_or(active_profile.weight_kg);
                 trainer.cfg.rider_weight_kg = ctrl.rider_weight_kg;
                 trainer.cfg.bike_weight_kg = effective_bike_weight_kg;
+                trainer.cfg.cda = active_profile.cda;
                 trainer.cfg.trainer_difficulty = (ctrl.trainer_difficulty_pct / 100.0).clamp(0.0, 1.0);
                 trainer.cfg.slope_scale = ctrl.slope_scale;
                 sterzo_cal.invert = ctrl.invert_steer;
@@ -1178,7 +1251,7 @@ pub async fn run_bridge_with_shutdown(
                     .filter(|_| on_bike)
                     .map(|t| tel_flags::decode_surface_tier(t.flags))
                     .unwrap_or(surface::TARMAC);
-                let surface_crr = surface::crr(surface_tier);
+                let effective_crr = active_profile.effective_crr(surface_tier);
                 let surface_name = surface::as_str(surface_tier);
                 let actual_speed_mps = tel_fresh.map(|t| t.actual_speed_mps).unwrap_or(0.0);
 
@@ -1261,7 +1334,7 @@ pub async fn run_bridge_with_shutdown(
                     cadence_rpm,
                     effective_grade_for_physics,
                     wind_mps,
-                    surface_crr,
+                    effective_crr,
                     brake,
                 );
                 let ai_decel_active = on_bike
@@ -1283,17 +1356,18 @@ pub async fn run_bridge_with_shutdown(
                 // Force 0% grade to real smart trainers whenever FTMS is mocked for safety.
                 let phys_trainer_grade =
                     physical_trainer_grade_pct(ctrl.mock_ftms, grade_active, display_trainer_grade);
-                let cw = (trainer.cfg.aero_coeff() as f32).clamp(0.1, 2.0);
+                // FTMS 0x11 wind resistance coefficient Cw = CdA * rho (kg/m).
+                let cw = (active_profile.cda * trainer.cfg.air_density).clamp(0.1, 2.0);
                 let _ = sim_tx.send(SimTarget {
                     wind_mps,
                     grade_pct: phys_trainer_grade,
-                    crr: surface_crr,
+                    crr: effective_crr,
                     cw,
                 });
                 let sim_target_snapshot = SimTargetSnapshot {
                     wind_mps,
                     grade_pct: phys_trainer_grade,
-                    crr: surface_crr,
+                    crr: effective_crr,
                     cw,
                 };
 
@@ -1489,6 +1563,7 @@ pub async fn run_bridge_with_shutdown(
                     ui_dirty = false;
                     last_ui_push = now;
                     let ble_scan = ble_scan_rx.borrow().clone();
+                    let plugin_status = plugin_status_rx.borrow().clone();
                     let web_clients = ws_clients_count.load(Ordering::Relaxed);
                     let (pos_x, pos_y, heading_rad) = tel_fresh
                         .map(|t| (t.pos_x, t.pos_y, t.heading_rad))
@@ -1501,10 +1576,15 @@ pub async fn run_bridge_with_shutdown(
                         autopilot,
                         show_hud,
                         hud_mode: hud_mode_str.to_string(),
-                        bike_model: active_bike_name.to_string(),
-                        active_bike_name: active_bike_name.to_string(),
+                        bike_model: active_profile.id.to_string(),
+                        active_bike_brand: active_profile.brand.to_string(),
+                        active_bike_name: active_profile.name.to_string(),
+                        active_bike_archetype: active_profile.archetype.to_string(),
                         bike_index,
                         effective_bike_weight_kg,
+                        effective_bike_cda: active_profile.cda,
+                        bike_catalog: catalog.clone(),
+                        plugin_status,
                         pipe_connected,
                         trainer_connected: resolved.trainer_ok,
                         sterzo_connected: resolved.sterzo_ok,

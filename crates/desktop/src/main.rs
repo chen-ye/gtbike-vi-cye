@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::ffi::OsString;
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
@@ -11,6 +12,54 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::window::Color;
 use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tokio::sync::oneshot;
+
+#[cfg(has_embedded_asi)]
+const EMBEDDED_ASI: Option<&'static [u8]> = Some(include_bytes!(env!("GTBIKEVI_EMBEDDED_ASI")));
+#[cfg(not(has_embedded_asi))]
+const EMBEDDED_ASI: Option<&'static [u8]> = None;
+
+#[cfg(has_embedded_web)]
+mod embedded_web {
+    include!(concat!(env!("OUT_DIR"), "/embedded_web.rs"));
+}
+
+fn embedded_web_lookup() -> Option<gtbikevi_bridge::EmbeddedAssetLookup> {
+    #[cfg(has_embedded_web)]
+    {
+        Some(embedded_web::lookup)
+    }
+    #[cfg(not(has_embedded_web))]
+    {
+        None
+    }
+}
+
+fn embedded_web_count() -> usize {
+    #[cfg(has_embedded_web)]
+    {
+        embedded_web::EMBEDDED_WEB_COUNT
+    }
+    #[cfg(not(has_embedded_web))]
+    {
+        0
+    }
+}
+
+fn should_run_desktop_gui(args: &[OsString]) -> bool {
+    args.is_empty() || (args.len() == 1 && args[0] == "--desktop")
+}
+
+#[cfg(windows)]
+fn attach_parent_console() {
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
 
 const DEFAULT_WEB_PORT: u16 = 47612;
 const BRIDGE_READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -40,9 +89,12 @@ impl BridgeHandle {
                     .build()
                 {
                     Ok(rt) => {
-                        if let Err(err) =
-                            rt.block_on(gtbikevi_bridge::run_bridge_with_shutdown(args, shutdown_rx))
-                        {
+                        if let Err(err) = rt.block_on(gtbikevi_bridge::run_bridge_with_embedded(
+                            args,
+                            shutdown_rx,
+                            EMBEDDED_ASI,
+                            embedded_web_lookup(),
+                        )) {
                             eprintln!("[DESKTOP] Embedded bridge exited with error: {err:#}");
                         }
                     }
@@ -206,8 +258,20 @@ fn restore_main_window(app: &AppHandle) {
 }
 
 fn main() -> anyhow::Result<()> {
+    let cli_args: Vec<OsString> = std::env::args_os().skip(1).collect();
+    if !should_run_desktop_gui(&cli_args) {
+        #[cfg(windows)]
+        attach_parent_console();
+        return gtbikevi_bridge::run_cli_with_embedded(EMBEDDED_ASI, embedded_web_lookup());
+    }
+
     let port = resolve_configured_port();
     let web_dir = resolve_web_dir();
+    eprintln!(
+        "[DESKTOP] Embedded assets: web={} files, asi={}",
+        embedded_web_count(),
+        if EMBEDDED_ASI.is_some() { "yes" } else { "no" },
+    );
     let target_url = Url::parse(&desktop_url_for_port(port))?;
     let bridge = BridgeHandle::start(web_dir)?;
     let bridge_for_tray = Arc::clone(&bridge);
@@ -384,5 +448,20 @@ web_addr = "0.0.0.0:9999"
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dispatches_gui_only_for_empty_or_desktop_flag() {
+        let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
+        assert!(should_run_desktop_gui(&os(&[])));
+        assert!(should_run_desktop_gui(&os(&["--desktop"])));
+
+        assert!(!should_run_desktop_gui(&os(&["--headless"])));
+        assert!(!should_run_desktop_gui(&os(&["--help"])));
+        assert!(!should_run_desktop_gui(&os(&["service", "status"])));
+        assert!(!should_run_desktop_gui(&os(&["map", "sync"])));
+        assert!(!should_run_desktop_gui(&os(&["deploy-plugin"])));
+        assert!(!should_run_desktop_gui(&os(&["--mock"])));
+        assert!(!should_run_desktop_gui(&os(&["--desktop", "--headless"])));
     }
 }

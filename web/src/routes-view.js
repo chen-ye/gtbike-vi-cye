@@ -102,7 +102,8 @@ const EMPTY_MULTI_LINE_FC = { type: 'FeatureCollection', features: [] };
  * @typedef {{
  *   key: SurfaceClassKey;
  *   label: string;
- *   color: string;
+ *   colorNight: string;
+ *   colorDay: string;
  *   opacityNight: number;
  *   opacityDay: number;
  *   opacityNightZoomed?: number;
@@ -114,22 +115,32 @@ const EMPTY_MULTI_LINE_FC = { type: 'FeatureCollection', features: [] };
  * }} RoadLayerSpec
  */
 
-/** @param {SurfaceClassKey} key @param {Omit<RoadLayerSpec, 'key' | 'label' | 'color'>} spec @returns {RoadLayerSpec} */
+/** @param {SurfaceClassKey} key @param {Omit<RoadLayerSpec, 'key' | 'label' | 'colorNight' | 'colorDay'>} spec @returns {RoadLayerSpec} */
 function roadSpec(key, spec) {
   const meta = surfaceClassByKey(key);
   return {
     key,
     label: meta.label,
-    color: meta.color,
+    colorNight: meta.color,
+    colorDay: meta.colorDay,
     ...spec,
   };
+}
+
+/**
+ * @param {RoadLayerSpec} spec
+ * @param {'night' | 'day'} theme
+ * @returns {string}
+ */
+function roadColorForTheme(spec, theme) {
+  return theme === 'day' ? spec.colorDay : spec.colorNight;
 }
 
 /** Draw order (bottom to top) so prominent road classes sit above base paved roads. @type {readonly RoadLayerSpec[]} */
 const ROAD_LAYER_SPECS = Object.freeze([
   roadSpec('rail', {
     opacityNight: 0.5,
-    opacityDay: 0.5,
+    opacityDay: 0.65,
     widthMin: 0.9,
     widthMax: 1.6,
     dash: [1, 2],
@@ -137,9 +148,9 @@ const ROAD_LAYER_SPECS = Object.freeze([
   }),
   roadSpec('paved', {
     opacityNight: 0.35,
-    opacityDay: 0.5,
+    opacityDay: 0.58,
     opacityNightZoomed: 0.45,
-    opacityDayZoomed: 0.6,
+    opacityDayZoomed: 0.7,
     widthMin: 1.0,
     widthMax: 2.2,
     dash: null,
@@ -147,7 +158,7 @@ const ROAD_LAYER_SPECS = Object.freeze([
   }),
   roadSpec('dirt', {
     opacityNight: 0.84,
-    opacityDay: 0.84,
+    opacityDay: 0.92,
     widthMin: 1.3,
     widthMax: 2.6,
     dash: [3, 2],
@@ -155,7 +166,7 @@ const ROAD_LAYER_SPECS = Object.freeze([
   }),
   roadSpec('tunnel', {
     opacityNight: 0.82,
-    opacityDay: 0.82,
+    opacityDay: 0.88,
     widthMin: 1.5,
     widthMax: 2.8,
     dash: [2, 2],
@@ -163,7 +174,7 @@ const ROAD_LAYER_SPECS = Object.freeze([
   }),
   roadSpec('highway', {
     opacityNight: 0.85,
-    opacityDay: 0.85,
+    opacityDay: 0.92,
     widthMin: 1.8,
     widthMax: 3.4,
     dash: null,
@@ -283,7 +294,7 @@ function buildMapStyle(theme) {
           'line-join': 'round',
         }),
         paint: /** @type {import('maplibre-gl').LineLayerSpecification['paint']} */ ({
-          'line-color': spec.color,
+          'line-color': roadColorForTheme(spec, theme),
           'line-opacity': roadOpacityPaint(spec, theme),
           'line-width': ['interpolate', ['linear'], ['zoom'], 8, spec.widthMin, 15, spec.widthMax],
           ...(spec.dash ? { 'line-dasharray': spec.dash } : {}),
@@ -638,6 +649,8 @@ export class GtbRoutesView extends LitElement {
   #svgRoadPaths = null;
   /** @type {MapRoadsPayload | null} */
   #svgRoadPathsSource = null;
+  /** @type {'night' | 'day' | null} */
+  #svgRoadPathsTheme = null;
   /** @type {MapInteraction} */
   #interaction = IDLE;
   #markersDirty = false;
@@ -1668,9 +1681,15 @@ export class GtbRoutesView extends LitElement {
 
   #getSvgRoadPaths() {
     if (!this.showRoads || !this.roadsData?.lines) return [];
-    if (this.#svgRoadPathsSource !== this.roadsData || !this.#svgRoadPaths) {
+    const theme = this.mapTheme;
+    if (
+      this.#svgRoadPathsSource !== this.roadsData ||
+      this.#svgRoadPathsTheme !== theme ||
+      !this.#svgRoadPaths
+    ) {
       const linesByClass = this.roadsData.lines;
       this.#svgRoadPathsSource = this.roadsData;
+      this.#svgRoadPathsTheme = theme;
       this.#svgRoadPaths = ROAD_LAYER_SPECS.map((spec) => {
         const rawLines = Array.isArray(linesByClass[spec.key]) ? linesByClass[spec.key] : [];
         let d = '';
@@ -1687,10 +1706,10 @@ export class GtbRoutesView extends LitElement {
         }
         return {
           key: spec.key,
-          color: spec.color,
+          color: roadColorForTheme(spec, theme),
           dash: spec.svgDash,
           width: spec.widthMin,
-          opacity: spec.opacityNight,
+          opacity: theme === 'day' ? spec.opacityDay : spec.opacityNight,
           d: d.trim(),
         };
       }).filter((item) => item.d.length > 0);
@@ -1709,6 +1728,7 @@ export class GtbRoutesView extends LitElement {
       const layerId = `road-graph-${spec.key}`;
       if (!this.#map.getLayer(layerId)) continue;
       this.#map.setLayoutProperty(layerId, 'visibility', visible ? 'visible' : 'none');
+      this.#map.setPaintProperty(layerId, 'line-color', roadColorForTheme(spec, this.mapTheme));
       this.#map.setPaintProperty(layerId, 'line-opacity', roadOpacityPaint(spec, this.mapTheme));
     }
   }
@@ -2773,8 +2793,22 @@ export class GtbRoutesView extends LitElement {
     const riderBearing = gtaHeadingToBearing(this.snapshot?.heading_rad ?? 0);
     const chev = pinR * 1.1;
 
+    const isDay = this.mapTheme === 'day';
+    const gridStroke = isDay ? 'rgba(71,85,105,0.12)' : 'rgba(148,163,184,0.07)';
+    const landStateFill = isDay ? '#e8dfd0' : '#141b25';
+    const landCountyFill = isDay ? 'rgba(216, 204, 184, 0.5)' : 'rgba(30, 41, 59, 0.34)';
+    const landStroke = isDay ? '#c7ba9f' : '#283446';
+    const waterFill = isDay ? '#b8d0e0' : '#0b1724';
+    const waterStroke = isDay ? '#96b4c8' : '#182b40';
+    const placeFill = isDay ? 'rgba(51, 65, 85, 0.68)' : 'rgba(148, 163, 184, 0.55)';
+
     return html`
-      <div class="routes-svg-wrap" data-testid="routes-svg-map">
+      <div
+        class="routes-svg-wrap"
+        data-testid="routes-svg-map"
+        data-map-theme=${this.mapTheme}
+        style=${isDay ? 'background: #b8d0e0;' : ''}
+      >
         <svg
           class="routes-svg-canvas"
           viewBox="${v.x.toFixed(0)} ${v.y.toFixed(0)} ${v.w.toFixed(0)} ${v.h.toFixed(0)}"
@@ -2789,19 +2823,19 @@ export class GtbRoutesView extends LitElement {
         >
           ${gridXs.map(
             (x) =>
-              svg`<line x1=${x} y1=${gyStart} x2=${x} y2=${gyEnd} stroke="rgba(148,163,184,0.07)" stroke-width=${scaleFactor * 1} />`,
+              svg`<line x1=${x} y1=${gyStart} x2=${x} y2=${gyEnd} stroke=${gridStroke} stroke-width=${scaleFactor * 1} />`,
           )}
           ${gridYs.map(
             (y) =>
-              svg`<line x1=${gxStart} y1=${y} x2=${gxEnd} y2=${y} stroke="rgba(148,163,184,0.07)" stroke-width=${scaleFactor * 1} />`,
+              svg`<line x1=${gxStart} y1=${y} x2=${gxEnd} y2=${y} stroke=${gridStroke} stroke-width=${scaleFactor * 1} />`,
           )}
 
           ${landRegions.map(
             (reg) => svg`
               <path
                 d=${ringsToSvgPath(reg.rings)}
-                fill=${reg.level === 'state' ? '#141b25' : 'rgba(30, 41, 59, 0.34)'}
-                stroke="#283446"
+                fill=${reg.level === 'state' ? landStateFill : landCountyFill}
+                stroke=${landStroke}
                 stroke-width=${scaleFactor * 1.4}
               />
             `,
@@ -2811,8 +2845,8 @@ export class GtbRoutesView extends LitElement {
             (w) => svg`
               <path
                 d=${ringsToSvgPath(w.rings)}
-                fill="#0b1724"
-                stroke="#182b40"
+                fill=${waterFill}
+                stroke=${waterStroke}
                 stroke-width=${scaleFactor * 1}
               />
             `,
@@ -2823,7 +2857,7 @@ export class GtbRoutesView extends LitElement {
               <text
                 x=${p.x.toFixed(0)}
                 y=${(-p.y).toFixed(0)}
-                fill="rgba(148, 163, 184, 0.55)"
+                fill=${placeFill}
                 font-size=${labelSize.toFixed(0)}
                 font-family="Bahnschrift, sans-serif"
                 text-anchor="middle"
@@ -3219,7 +3253,12 @@ export class GtbRoutesView extends LitElement {
         ),
     );
     return html`
-      <aside class="roads-legend" aria-label="Road surface legend" data-testid="roads-legend">
+      <aside
+        class="roads-legend"
+        aria-label="Road surface legend"
+        data-testid="roads-legend"
+        data-map-theme=${this.mapTheme}
+      >
         ${ROAD_LEGEND_ITEMS.map(
           (spec) => html`
             <div class="roads-legend-item" data-road-legend=${spec.key}>
@@ -3229,7 +3268,7 @@ export class GtbRoutesView extends LitElement {
                   y1="2"
                   x2="20"
                   y2="2"
-                  stroke=${spec.color}
+                  stroke=${roadColorForTheme(spec, this.mapTheme)}
                   stroke-width="2.5"
                   stroke-linecap="round"
                   stroke-dasharray=${spec.key === 'rail' ? '1.5 3' : spec.key === 'tunnel' ? '3 3' : spec.key === 'dirt' ? '5 3' : 'none'}
@@ -3643,34 +3682,32 @@ export class GtbRoutesView extends LitElement {
           }
 
           <div class="routes-map-tools" role="toolbar" aria-label="Map tools" data-testid="routes-map-tools">
+            <div
+              class="seg-control"
+              role="group"
+              aria-label="Map tile theme"
+              data-testid="seg-map-theme"
+            >
+              <button
+                type="button"
+                class="seg-btn"
+                aria-pressed=${String(this.mapTheme === 'night')}
+                @click=${() => this.#setMapTheme('night')}
+              >
+                Night
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                aria-pressed=${String(this.mapTheme === 'day')}
+                @click=${() => this.#setMapTheme('day')}
+              >
+                Day
+              </button>
+            </div>
             ${
-              this.mapMode === 'maplibre'
+              this.mapMode !== 'maplibre'
                 ? html`
-                    <div
-                      class="seg-control"
-                      role="group"
-                      aria-label="Map tile theme"
-                      data-testid="seg-map-theme"
-                    >
-                      <button
-                        type="button"
-                        class="seg-btn"
-                        aria-pressed=${String(this.mapTheme === 'night')}
-                        @click=${() => this.#setMapTheme('night')}
-                      >
-                        Night
-                      </button>
-                      <button
-                        type="button"
-                        class="seg-btn"
-                        aria-pressed=${String(this.mapTheme === 'day')}
-                        @click=${() => this.#setMapTheme('day')}
-                      >
-                        Day
-                      </button>
-                    </div>
-                  `
-                : html`
                     <button
                       type="button"
                       class="keycap compact"
@@ -3680,6 +3717,7 @@ export class GtbRoutesView extends LitElement {
                       Fit
                     </button>
                   `
+                : null
             }
             <button
               type="button"

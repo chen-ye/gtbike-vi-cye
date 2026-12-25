@@ -564,7 +564,6 @@ impl Default for PersistedConfig {
 #[derive(Debug, Clone, Default)]
 pub struct CliConfigOverrides {
     pub weight: Option<f32>,
-    pub bike_weight_override: Option<f32>,
     pub ftp: Option<f32>,
     pub difficulty: Option<f32>,
     pub slope_scale: Option<f32>,
@@ -619,9 +618,6 @@ impl PersistedConfig {
     pub fn merge_cli_overrides(&mut self, cli: CliConfigOverrides) {
         if let Some(v) = cli.weight {
             self.rider_weight_kg = v;
-        }
-        if let Some(v) = cli.bike_weight_override {
-            self.bike_weight_override_kg = sanitize_bike_weight_override(Some(v));
         }
         if let Some(v) = cli.ftp {
             self.ftp_w = v;

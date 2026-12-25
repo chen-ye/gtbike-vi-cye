@@ -16,13 +16,13 @@ permissions:
 
 jobs:
   release-windows:
-    name: Build Windows Release Zip
+    name: Build Windows Release Artifacts
     runs-on: windows-latest
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Resolve release tag and archive name
+      - name: Resolve release tag
         id: meta
         shell: pwsh
         env:
@@ -56,82 +56,40 @@ jobs:
       - name: Install Bun
         uses: oven-sh/setup-bun@v2
 
-      - name: Build release bridge, plugin, and desktop app
-        run: cargo build --release -p gtbikevi-bridge -p gtbikevi-plugin -p gtbikevi-desktop
-
-      - name: Install web dependencies
+      - name: Install web dependencies for desktop embedding
         working-directory: web
         run: bun install --frozen-lockfile
 
-      - name: Stage release bundle and create zip + SHA256SUMS.txt
+      - name: Build release plugin first (for GTBikeVI.exe embedding)
+        run: cargo build --release -p gtbikevi-plugin
+
+      - name: Build release unified GTBikeVI.exe desktop/CLI app
+        run: cargo build --release -p gtbikevi-desktop
+
+      - name: Stage standalone GTBikeVI.exe, GTBikeVI.asi, and SHA256SUMS.txt
         shell: pwsh
-        env:
-          ARCHIVE_NAME: ${{ steps.meta.outputs.archive_name }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $stage = Join-Path "dist" $env:ARCHIVE_NAME
-          if (Test-Path $stage) {
-            Remove-Item -LiteralPath $stage -Recurse -Force
+          if (Test-Path "dist") {
+            Remove-Item -LiteralPath "dist" -Recurse -Force
           }
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          New-Item -ItemType Directory -Force -Path (Join-Path $stage "web\node_modules") | Out-Null
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
 
-          # Copy compiled Windows binaries
-          Copy-Item -LiteralPath "target\release\gtbikevi_plugin.dll" -Destination (Join-Path $stage "GTBikeVI.asi") -Force
-          Copy-Item -LiteralPath "target\release\gtbikevi-bridge.exe" -Destination (Join-Path $stage "gtbikevi-bridge.exe") -Force
-          Copy-Item -LiteralPath "target\release\GTBikeVI.exe" -Destination (Join-Path $stage "GTBikeVI.exe") -Force
+          $exeDst = "dist\GTBikeVI.exe"
+          $asiDst = "dist\GTBikeVI.asi"
+          Copy-Item -LiteralPath "target\release\GTBikeVI.exe" -Destination $exeDst -Force
+          Copy-Item -LiteralPath "target\release\gtbikevi_plugin.dll" -Destination $asiDst -Force
 
-          # Copy Web UI static assets
-          Copy-Item -LiteralPath "web\index.html" -Destination (Join-Path $stage "web\index.html") -Force
-          Copy-Item -LiteralPath "web\styles.css" -Destination (Join-Path $stage "web\styles.css") -Force
-          Copy-Item -LiteralPath "web\src" -Destination (Join-Path $stage "web\src") -Recurse -Force
-
-          # Copy only runtime import-map packages from web/node_modules
-          $runtimePackages = @(
-            'lit',
-            'lit-html',
-            'lit-element',
-            '@lit',
-            'maplibre-gl',
-            'pmtiles',
-            'fflate'
-          )
-          foreach ($pkg in $runtimePackages) {
-            $src = Join-Path "web\node_modules" $pkg
-            if (-not (Test-Path -LiteralPath $src)) {
-              throw "Missing runtime web package required by import map: $src"
-            }
-            $dst = Join-Path $stage "web\node_modules\$pkg"
-            Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force
+          $lines = @()
+          foreach ($file in @($exeDst, $asiDst)) {
+            $name = Split-Path -Leaf $file
+            $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
+            $lines += "$hash  $name"
           }
+          $sumsPath = "dist\SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, ($lines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
 
-          # Copy top-level documentation
-          Copy-Item -LiteralPath "README.md" -Destination (Join-Path $stage "README.md") -Force
-          if (Test-Path -LiteralPath "LICENSE") {
-            Copy-Item -LiteralPath "LICENSE" -Destination (Join-Path $stage "LICENSE") -Force
-          }
-
-          # Verify staged web/node_modules contains no devDependencies
-          $allowedTopLevel = @('lit', 'lit-html', 'lit-element', '@lit', 'maplibre-gl', 'pmtiles', 'fflate')
-          $actualTopLevel = Get-ChildItem -LiteralPath (Join-Path $stage "web\node_modules") | Select-Object -ExpandProperty Name
-          $unexpected = $actualTopLevel | Where-Object { $_ -notin $allowedTopLevel }
-          if ($unexpected) {
-            throw "Unexpected packages staged in web/node_modules: $($unexpected -join ', ')"
-          }
-
-          # Create zip archive and SHA256SUMS.txt
-          $zipName = "$($env:ARCHIVE_NAME).zip"
-          $zipPath = Join-Path "dist" $zipName
-          if (Test-Path -LiteralPath $zipPath) {
-            Remove-Item -LiteralPath $zipPath -Force
-          }
-          Compress-Archive -LiteralPath $stage -DestinationPath $zipPath -Force
-
-          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-          $sumsPath = Join-Path "dist" "SHA256SUMS.txt"
-          [System.IO.File]::WriteAllText($sumsPath, "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
-
-          Get-Item -LiteralPath $zipPath, $sumsPath | Format-Table Name, Length -AutoSize
+          Get-Item -LiteralPath $exeDst, $asiDst, $sumsPath | Format-Table Name, Length -AutoSize
 
       - name: Upload workflow artifact (manual dispatch)
         if: github.event_name == 'workflow_dispatch'
@@ -139,7 +97,8 @@ jobs:
         with:
           name: ${{ steps.meta.outputs.archive_name }}
           path: |
-            dist/${{ steps.meta.outputs.archive_name }}.zip
+            dist/GTBikeVI.exe
+            dist/GTBikeVI.asi
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
@@ -148,6 +107,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist/${{ steps.meta.outputs.archive_name }}.zip
+            dist/GTBikeVI.exe
+            dist/GTBikeVI.asi
             dist/SHA256SUMS.txt
           generate_release_notes: true

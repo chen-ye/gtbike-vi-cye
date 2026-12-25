@@ -166,6 +166,13 @@ fn cmd_quote(s: &str) -> String {
     out
 }
 
+pub fn exe_requires_headless_flag(exe_path: &Path) -> bool {
+    exe_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("gtbikevi"))
+}
+
 pub fn build_install_plan(
     args: &InstallArgs,
     exe_path: &Path,
@@ -185,11 +192,12 @@ pub fn build_install_plan(
         .map(normalize_cli_path)
         .or_else(|| default_config.map(Path::to_path_buf));
 
-    let mut bridge_argv = vec![
-        cmd_quote(&exe_path.to_string_lossy()),
-        "--web-dir".to_string(),
-        cmd_quote(&web_dir.to_string_lossy()),
-    ];
+    let mut bridge_argv = vec![cmd_quote(&exe_path.to_string_lossy())];
+    if exe_requires_headless_flag(exe_path) {
+        bridge_argv.push("--headless".to_string());
+    }
+    bridge_argv.push("--web-dir".to_string());
+    bridge_argv.push(cmd_quote(&web_dir.to_string_lossy()));
     if let Some(ref cfg) = config_path {
         bridge_argv.push("--config".to_string());
         bridge_argv.push(cmd_quote(&cfg.to_string_lossy()));
@@ -474,8 +482,8 @@ if ($t) {{ \
             Err(err) => println!("Task {TASK_NAME}: error ({err})"),
         }
 
-        let proc_script = "$p = Get-Process -Name gtbikevi-bridge -ErrorAction SilentlyContinue; \
-if ($p) { ($p | ForEach-Object { $_.Id }) -join ', ' } else { 'none' }";
+        let proc_script = "$p = Get-Process -Name gtbikevi-bridge,GTBikeVI -ErrorAction SilentlyContinue; \
+if ($p) { ($p | ForEach-Object { $_.Name + '(' + $_.Id + ')' }) -join ', ' } else { 'none' }";
         match run_powershell(proc_script) {
             Ok(out) => println!("Running PIDs: {}", out.trim()),
             Err(err) => println!("Running PIDs: error ({err})"),
@@ -687,5 +695,40 @@ mod tests {
         let resolved = resolve_service_web_dir(Some(Path::new("web")), &cwd);
         assert!(resolved.is_absolute());
         assert_eq!(resolved, cwd.join("web"));
+    }
+
+    #[test]
+    fn install_plan_adds_headless_only_for_unified_gtbikevi_exe() {
+        let args = InstallArgs {
+            dry_run: true,
+            config: None,
+            web_addr: Some("0.0.0.0:47612".to_string()),
+            web_dir: Some(PathBuf::from(r"V:\Projects\GTBikeVI\web")),
+            tailscale_port: None,
+            tailscale_service: None,
+        };
+
+        let bridge_exe = Path::new(r"V:\Projects\GTBikeVI\target\release\gtbikevi-bridge.exe");
+        assert!(!exe_requires_headless_flag(bridge_exe));
+        let bridge_plan = build_install_plan(&args, bridge_exe, "0.0.0.0:47612", None);
+        assert_eq!(
+            bridge_plan.conhost_args,
+            r"--headless V:\Projects\GTBikeVI\target\release\gtbikevi-bridge.exe --web-dir V:\Projects\GTBikeVI\web --web-addr 0.0.0.0:47612"
+        );
+
+        let unified_exe = Path::new(r"C:\Program Files\GTBikeVI\GTBikeVI.exe");
+        assert!(exe_requires_headless_flag(unified_exe));
+        let unified_plan = build_install_plan(&args, unified_exe, "0.0.0.0:47612", None);
+        assert!(
+            unified_plan
+                .conhost_args
+                .starts_with(r#"--headless "C:\Program Files\GTBikeVI\GTBikeVI.exe" --headless --web-dir "#),
+            "unexpected conhost_args: {}",
+            unified_plan.conhost_args
+        );
+
+        assert!(exe_requires_headless_flag(Path::new(r"C:\tmp\gtbikevi.exe")));
+        assert!(exe_requires_headless_flag(Path::new("/usr/local/bin/GTBikeVI")));
+        assert!(!exe_requires_headless_flag(Path::new(r"C:\tmp\gtbikevi-bridge.exe")));
     }
 }

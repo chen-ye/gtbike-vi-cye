@@ -24,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{broadcast, mpsc, watch, Notify, RwLock};
 use tower_http::services::ServeDir;
 
+use crate::plugin_deploy::{self, PluginDeployStatus};
 use crate::routes::{
     anchors_from_geometry, downsample_trail, snap_route_with_graph, ActiveRouteSummary,
     RouteManager, RouteSummary,
@@ -34,6 +35,9 @@ use crate::sensors::{
 };
 use crate::storage;
 use crate::tunnel::{TunnelManager, TunnelStatus};
+
+/// Lookup function for runtime web assets compiled into the binary (e.g. `GTBikeVI.exe`).
+pub type EmbeddedAssetLookup = fn(&str) -> Option<(&'static [u8], &'static str)>;
 
 static NEXT_WS_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -327,6 +331,37 @@ pub struct UiHistoryPoint {
     pub grade_pct: f32,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BikeCatalogItem {
+    pub index: usize,
+    pub id: String,
+    pub brand: String,
+    pub name: String,
+    pub archetype: String,
+    pub weight_kg: f32,
+    pub cda: f32,
+    pub paved_crr_mult: f32,
+    pub offroad_crr_mult: f32,
+}
+
+pub fn bike_catalog() -> Vec<BikeCatalogItem> {
+    gtbikevi_protocol::BIKE_PROFILES
+        .iter()
+        .enumerate()
+        .map(|(index, p)| BikeCatalogItem {
+            index,
+            id: p.id.to_string(),
+            brand: p.brand.to_string(),
+            name: p.name.to_string(),
+            archetype: p.archetype.to_string(),
+            weight_kg: p.weight_kg,
+            cda: p.cda,
+            paved_crr_mult: p.paved_crr_mult,
+            offroad_crr_mult: p.offroad_crr_mult,
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UiSnapshot {
     pub game_state: String,
@@ -337,9 +372,14 @@ pub struct UiSnapshot {
     pub show_hud: bool,
     pub hud_mode: String,
     pub bike_model: String,
+    pub active_bike_brand: String,
     pub active_bike_name: String,
+    pub active_bike_archetype: String,
     pub bike_index: usize,
     pub effective_bike_weight_kg: f32,
+    pub effective_bike_cda: f32,
+    pub bike_catalog: Vec<BikeCatalogItem>,
+    pub plugin_status: PluginDeployStatus,
     pub pipe_connected: bool,
     pub trainer_connected: bool,
     pub sterzo_connected: bool,
@@ -393,6 +433,8 @@ pub struct WebState {
     pub tunnel_manager: Arc<TunnelManager>,
     pub tunnel_bin_dir: Option<PathBuf>,
     pub local_web_port: Arc<AtomicU16>,
+    pub embedded_asi: Option<&'static [u8]>,
+    pub plugin_status_tx: watch::Sender<PluginDeployStatus>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -460,12 +502,57 @@ enum WsInbound {
     },
 }
 
-pub fn build_router(web_dir: PathBuf, state: WebState) -> Router {
-    Router::new()
+fn serve_embedded_asset(lookup: EmbeddedAssetLookup, raw_path: &str) -> Response {
+    let trimmed = raw_path.trim_start_matches('/');
+    if trimmed.contains("..") || trimmed.contains('\\') {
+        return (
+            StatusCode::NOT_FOUND,
+            [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+            "Not Found",
+        )
+            .into_response();
+    }
+    let key = if trimmed.is_empty() || trimmed.ends_with('/') {
+        format!("{trimmed}index.html")
+    } else {
+        trimmed.to_string()
+    };
+    if let Some((bytes, content_type)) = lookup(&key) {
+        let cache_control = if key == "index.html" || content_type.starts_with("text/html") {
+            "no-cache"
+        } else {
+            "public, max-age=3600"
+        };
+        return (
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, cache_control),
+            ],
+            bytes,
+        )
+            .into_response();
+    }
+    (
+        StatusCode::NOT_FOUND,
+        [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
+        "Not Found",
+    )
+        .into_response()
+}
+
+pub fn build_router(
+    web_dir: PathBuf,
+    embedded_web: Option<EmbeddedAssetLookup>,
+    state: WebState,
+) -> Router {
+    let router = Router::new()
         .route("/api/state", get(get_state))
         .route("/api/control", post(post_control))
         .route("/api/action", post(post_action))
         .route("/api/config/confirm", post(post_confirm_config))
+        .route("/api/plugin/status", get(get_plugin_status))
+        .route("/api/plugin/install", post(post_plugin_install))
         .route("/api/tunnel/status", get(get_tunnel_status))
         .route("/api/tunnel/start", post(post_tunnel_start))
         .route("/api/tunnel/stop", post(post_tunnel_stop))
@@ -489,8 +576,22 @@ pub fn build_router(web_dir: PathBuf, state: WebState) -> Router {
         .route("/api/routes/{id}/gpx", get(get_route_gpx))
         .route("/api/recordings", get(get_recordings))
         .route("/api/ride/trail", get(get_ride_trail))
-        .route("/ws", get(ws_handler))
-        .fallback_service(ServeDir::new(&web_dir))
+        .route("/ws", get(ws_handler));
+
+    let use_disk = web_dir.join("index.html").is_file();
+    let router = if !use_disk {
+        if let Some(lookup) = embedded_web {
+            router.fallback(get(move |uri: axum::http::Uri| async move {
+                serve_embedded_asset(lookup, uri.path())
+            }))
+        } else {
+            router.fallback_service(ServeDir::new(&web_dir))
+        }
+    } else {
+        router.fallback_service(ServeDir::new(&web_dir))
+    };
+
+    router
         .layer(middleware::from_fn_with_state(
             state.clone(),
             tunnel_auth_middleware,
@@ -501,6 +602,7 @@ pub fn build_router(web_dir: PathBuf, state: WebState) -> Router {
 pub async fn run_web_server(
     addr: SocketAddr,
     web_dir: PathBuf,
+    embedded_web: Option<EmbeddedAssetLookup>,
     state: WebState,
 ) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr).await?;
@@ -508,11 +610,15 @@ pub async fn run_web_server(
     state
         .local_web_port
         .store(bound_addr.port(), Ordering::Relaxed);
-    let app = build_router(web_dir.clone(), state);
-    eprintln!(
-        "[WEB] UI available at http://{bound_addr} (serving {})",
-        web_dir.display()
-    );
+    let source_label = if web_dir.join("index.html").is_file() {
+        web_dir.display().to_string()
+    } else if embedded_web.is_some() {
+        "embedded assets".to_string()
+    } else {
+        web_dir.display().to_string()
+    };
+    let app = build_router(web_dir, embedded_web, state);
+    eprintln!("[WEB] UI available at http://{bound_addr} (serving {source_label})");
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -787,6 +893,81 @@ async fn post_confirm_config(State(state): State<WebState>) -> impl IntoResponse
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "ok": false, "error": "bridge loop closed" })),
         ),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PluginInstallBody {
+    #[serde(default)]
+    mods_dir: Option<String>,
+}
+
+async fn get_plugin_status(State(state): State<WebState>) -> Json<PluginDeployStatus> {
+    let embedded = state.embedded_asi;
+    let tx = state.plugin_status_tx.clone();
+    let status = tokio::task::spawn_blocking(move || plugin_deploy::inspect_status(embedded, None))
+        .await
+        .unwrap_or_else(|_| tx.borrow().clone());
+    let _ = state.plugin_status_tx.send_if_modified(|cur| {
+        if *cur != status {
+            *cur = status.clone();
+            true
+        } else {
+            false
+        }
+    });
+    Json(status)
+}
+
+async fn post_plugin_install(State(state): State<WebState>, body: Bytes) -> impl IntoResponse {
+    let mods_dir = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        None
+    } else {
+        match serde_json::from_slice::<PluginInstallBody>(&body) {
+            Ok(b) => b
+                .mods_dir
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            Err(err) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("invalid request body: {err}") })),
+                )
+                    .into_response();
+            }
+        }
+    };
+
+    let Some(embedded) = state.embedded_asi else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "GTBikeVI.asi is not bundled in this build"
+            })),
+        )
+            .into_response();
+    };
+
+    match tokio::task::spawn_blocking(move || {
+        plugin_deploy::install_plugin(embedded, mods_dir.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(status)) => {
+            let _ = state.plugin_status_tx.send(status.clone());
+            (StatusCode::OK, Json(status)).into_response()
+        }
+        Ok(Err(err)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": err.to_string() })),
+        )
+            .into_response(),
+        Err(err) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("plugin install task failed: {err}") })),
+        )
+            .into_response(),
     }
 }
 
@@ -1981,6 +2162,8 @@ mod tests {
     fn make_test_web_state(map_dir: PathBuf, out_dir: PathBuf) -> WebState {
         let ctrl = default_ctrl();
         let (control_tx, _) = watch::channel(ctrl.clone());
+        let (plugin_status_tx, _) = watch::channel(PluginDeployStatus::not_bundled());
+        let p0 = gtbikevi_protocol::bike_profile(0);
         let snapshot = UiSnapshot {
             game_state: "WAIT".to_string(),
             on_bike: false,
@@ -1989,10 +2172,15 @@ mod tests {
             autopilot: false,
             show_hud: true,
             hud_mode: "full".to_string(),
-            bike_model: "tribike".to_string(),
-            active_bike_name: "tribike".to_string(),
+            bike_model: p0.id.to_string(),
+            active_bike_brand: p0.brand.to_string(),
+            active_bike_name: p0.name.to_string(),
+            active_bike_archetype: p0.archetype.to_string(),
             bike_index: 0,
-            effective_bike_weight_kg: 7.5,
+            effective_bike_weight_kg: p0.weight_kg,
+            effective_bike_cda: p0.cda,
+            bike_catalog: bike_catalog(),
+            plugin_status: PluginDeployStatus::not_bundled(),
             pipe_connected: false,
             trainer_connected: false,
             sterzo_connected: false,
@@ -2054,6 +2242,8 @@ mod tests {
             tunnel_manager: Arc::new(TunnelManager::new()),
             tunnel_bin_dir: None,
             local_web_port: Arc::new(AtomicU16::new(47612)),
+            embedded_asi: None,
+            plugin_status_tx,
         }
     }
 
@@ -2063,7 +2253,7 @@ mod tests {
             PathBuf::from("nonexistent-map-dir"),
             PathBuf::from("nonexistent-out-dir"),
         );
-        let app = build_router(PathBuf::from("."), state.clone());
+        let app = build_router(PathBuf::from("."), None, state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -2261,7 +2451,7 @@ mod tests {
             mgr.road_graph = Some(Arc::new(g));
         }
 
-        let app = build_router(PathBuf::from("."), state.clone());
+        let app = build_router(PathBuf::from("."), None, state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -2445,7 +2635,7 @@ mod tests {
         let secret = "0123456789abcdef0123456789abcdef";
         state.tunnel_manager.set_token_for_test(Some(secret.to_string()));
 
-        let app = build_router(PathBuf::from("."), state.clone());
+        let app = build_router(PathBuf::from("."), None, state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -2464,7 +2654,12 @@ mod tests {
         assert_eq!(status, 200);
         let snap: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(snap["effective_bike_weight_kg"], 7.5);
-        assert_eq!(snap["active_bike_name"], "tribike");
+        assert_eq!(snap["active_bike_brand"], "Endurex");
+        assert_eq!(snap["active_bike_name"], "Aerobike");
+        assert_eq!(snap["active_bike_archetype"], "Road");
+        assert!((snap["effective_bike_cda"].as_f64().unwrap() - 0.36).abs() < 1e-5);
+        assert_eq!(snap["bike_catalog"].as_array().unwrap().len(), 5);
+        assert_eq!(snap["plugin_status"]["status"], "not_bundled");
         assert_eq!(snap["config_exists"], true);
 
         // Cloudflare-proxied request without token or cookie -> 401 Unauthorized.
@@ -2558,7 +2753,7 @@ mod tests {
             PathBuf::from("nonexistent-out-dir"),
         );
         // Ephemeral mode (--no-config / --sim-native-ble): persist_enabled = false.
-        let app = build_router(PathBuf::from("."), state.clone());
+        let app = build_router(PathBuf::from("."), None, state.clone());
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -2595,7 +2790,7 @@ mod tests {
         state.action_tx = action_tx;
         state.route_manager.write().await.map_sync_status = "syncing".to_string();
 
-        let app2 = build_router(PathBuf::from("."), state);
+        let app2 = build_router(PathBuf::from("."), None, state);
         let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr2 = listener2.local_addr().unwrap();
         let server2 = tokio::spawn(async move {
@@ -2613,5 +2808,127 @@ mod tests {
         assert_eq!(act.kind, ActionKind::ConfirmProfile);
 
         server2.abort();
+    }
+
+    fn fake_embedded_lookup(path: &str) -> Option<(&'static [u8], &'static str)> {
+        match path {
+            "index.html" => Some((b"<!doctype html><title>Embedded</title>", "text/html; charset=utf-8")),
+            "styles.css" => Some((b"body{color:#fff}", "text/css; charset=utf-8")),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn embedded_web_fallback_and_disk_priority() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_root = std::env::temp_dir().join(format!(
+            "gtbikevi_web_embed_test_{}_{nanos}",
+            std::process::id()
+        ));
+        let absent_dir = tmp_root.join("no-web-here");
+        let state = make_test_web_state(tmp_root.join("map"), tmp_root.join("out"));
+
+        // Absent disk web_dir -> falls back to embedded assets.
+        let app = build_router(absent_dir, Some(fake_embedded_lookup), state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (status, headers, body) = http_req_with_headers(addr, "GET", "/", None).await;
+        assert_eq!(status, 200);
+        assert!(headers.to_ascii_lowercase().contains("content-type: text/html"));
+        assert!(headers.to_ascii_lowercase().contains("cache-control: no-cache"));
+        assert!(body.contains("Embedded"));
+
+        let (status, headers, body) = http_req_with_headers(addr, "GET", "/styles.css", None).await;
+        assert_eq!(status, 200);
+        assert!(headers.to_ascii_lowercase().contains("content-type: text/css"));
+        assert!(headers.to_ascii_lowercase().contains("cache-control: public, max-age=3600"));
+        assert_eq!(body, "body{color:#fff}");
+
+        let (status, _) = http_req(addr, "GET", "/missing.js", None).await;
+        assert_eq!(status, 404);
+        let (status, _) = http_req(addr, "GET", "/../secret.txt", None).await;
+        assert_eq!(status, 404);
+        server.abort();
+
+        // Present disk web_dir with index.html -> serves from disk, NOT embedded.
+        let disk_dir = tmp_root.join("disk-web");
+        fs::create_dir_all(&disk_dir).unwrap();
+        fs::write(disk_dir.join("index.html"), "<!doctype html><title>Disk</title>").unwrap();
+        let app2 = build_router(disk_dir, Some(fake_embedded_lookup), state);
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            axum::serve(listener2, app2).await.unwrap();
+        });
+
+        let (status, body) = http_req(addr2, "GET", "/", None).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("Disk"));
+        server2.abort();
+
+        let _ = fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
+    async fn plugin_status_and_install_endpoints_work() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let tmp_mods = std::env::temp_dir().join(format!(
+            "gtbikevi_web_plugin_test_{}_{nanos}",
+            std::process::id()
+        ));
+
+        // Not bundled -> GET returns not_bundled, POST returns 400.
+        let unbundled = make_test_web_state(tmp_mods.join("map"), tmp_mods.join("out"));
+        let app = build_router(PathBuf::from("nonexistent"), None, unbundled);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (status, body) = http_req(addr, "GET", "/api/plugin/status", None).await;
+        assert_eq!(status, 200);
+        let ps: PluginDeployStatus = serde_json::from_str(&body).unwrap();
+        assert!(!ps.embedded_available);
+        assert_eq!(ps.status, "not_bundled");
+
+        let (status, _) = http_req(addr, "POST", "/api/plugin/install", Some("{}")).await;
+        assert_eq!(status, 400);
+        server.abort();
+
+        // Bundled -> POST installs atomically to specified mods_dir and updates watch channel.
+        static FAKE_ASI: &[u8] = b"FAKE-GTBIKEVI-ASI-PAYLOAD";
+        let mut bundled = make_test_web_state(tmp_mods.join("map"), tmp_mods.join("out"));
+        let status_rx = bundled.plugin_status_tx.subscribe();
+        bundled.embedded_asi = Some(FAKE_ASI);
+
+        let app2 = build_router(PathBuf::from("nonexistent"), None, bundled);
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            axum::serve(listener2, app2).await.unwrap();
+        });
+
+        let body_json = serde_json::json!({ "mods_dir": tmp_mods }).to_string();
+        let (status, body) = http_req(addr2, "POST", "/api/plugin/install", Some(&body_json)).await;
+        assert_eq!(status, 200);
+        let ps: PluginDeployStatus = serde_json::from_str(&body).unwrap();
+        assert!(ps.embedded_available);
+        assert_eq!(ps.status, "up_to_date");
+        assert_eq!(status_rx.borrow().status, "up_to_date");
+        assert_eq!(fs::read(tmp_mods.join("GTBikeVI.asi")).unwrap(), FAKE_ASI);
+
+        server2.abort();
+        let _ = fs::remove_dir_all(&tmp_mods);
     }
 }

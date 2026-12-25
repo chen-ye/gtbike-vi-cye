@@ -4,7 +4,7 @@ This document specifies GTBikeVI's cycling physics solver, world environment sam
 
 ## Power-to-speed solver
 
-Source: `crates/physics/src/trainer.rs`, driven at ~30 Hz (`33 ms` tick) by `crates/bridge/src/main.rs`.
+Source: `crates/physics/src/trainer.rs`, driven at ~30 Hz (`33 ms` tick) by `crates/bridge/src/lib.rs`.
 
 ### Configuration parameters
 
@@ -12,12 +12,12 @@ Source: `crates/physics/src/trainer.rs`, driven at ~30 Hz (`33 ms` tick) by `cra
 | --- | --- | --- | --- | --- |
 | Gravity | `G_CONST` | `9.806 m/s^2` | fixed | Standard gravity constant |
 | Rider mass | `rider_weight_kg` | `75.0 kg` | `30.0..=200.0` | Sanitized in `storage.rs` |
-| Bike mass | `bike_weight_kg` | `7.5 kg` | `3.0..=40.0` | `total_mass_kg = max(rider + bike, 1.0)` (default `82.5 kg`) |
-| Drag area | `cda` | `0.40 m^2` | fixed in `TrainerConfig` | Matches GTBikeV road preset |
+| Bike mass | `bike_weight_kg` | `7.5 kg` (auto per bike) | `3.0..=40.0` | Follows active `BikeProfile::weight_kg` unless `bike_weight_override_kg` is set; `total_mass_kg = max(rider + bike, 1.0)` |
+| Drag area | `cda` | `0.40 m^2` (`TrainerConfig::default`) | per bike in bridge | Overridden each tick by active `BikeProfile::cda` (`0.36 m^2` on Endurex Aerobike) |
 | Air density | `air_density` ($\rho$) | `1.225 kg/m^3` | fixed in `TrainerConfig` | Sea-level ISA |
-| Aero coefficient | `aero_coeff()` ($K_a$) | `0.245 N/(m/s)^2` | $0.5 \cdot C_d A \cdot \rho$ | Fixes GTBikeV's `0.0006885` constructor bug |
+| Aero coefficient | `aero_coeff()` ($K_a$) | `0.245 N/(m/s)^2` (default) | $0.5 \cdot C_d A \cdot \rho$ | `0.2205` on Endurex Aerobike (`CdA = 0.36`); fixes GTBikeV's `0.0006885` constructor bug |
 | Drivetrain efficiency | none (implicit `1.0`) | `100%` | fixed | Input `power_w` enters force and cubic equations directly without a loss multiplier |
-| Base rolling resistance | `crr` | `0.004` | `0.001..=0.050` | Overridden per tick by live surface tier $C_{rr}$ |
+| Base rolling resistance | `crr` | `0.004` | `0.001..=0.050` | Overridden per tick by `BikeProfile::effective_crr(surface_tier)` |
 | Road slope scale | `slope_scale` | `0.5` | `0.0..=2.0` | Halves steep GTA VI hills (matches GTBikeV) |
 | Trainer difficulty | `trainer_difficulty` | `1.0` (`100%`) | `0.0..=1.0` | Scales positive (uphill) FTMS trainer grade only |
 | Virtual speed cap | `max_speed_mps` | `25.0 m/s` (`90 km/h`) | fixed | Hard upper bound on equilibrium and integrated speed |
@@ -69,7 +69,7 @@ After shifting each root back by $-b / (3a)$, `solve_equilibrium_speed` selects 
 
 `VirtualTrainer::step_with_crr` integrates speed forward using force balance rather than jumping to the equilibrium root:
 
-1. Clamp $\Delta t$ to `[0.0, 0.5]` s (`crates/bridge/src/main.rs` passes `dt_s` clamped to `[0.001, 0.25]` s).
+1. Clamp $\Delta t$ to `[0.0, 0.5]` s (`crates/bridge/src/lib.rs` passes `dt_s` clamped to `[0.001, 0.25]` s).
 2. Clamp `surface_crr` to `[0.001, 0.050]` (falling back to `cfg.crr` when non-finite) and sanitize non-finite wind to `0.0`.
 3. Compute the drive force from pedaling power:
    $$F_{\text{drive}} = \begin{cases} \min\!\left(\dfrac{P}{\max(v, 1.5)},\ m \cdot 4.5\right) & P > 0 \\ 0 & P \le 0 \end{cases}$$
@@ -171,6 +171,23 @@ Once per session (retrying every `5 s` on empty results), `WorldEnv::ensure_mate
 - **Hysteresis (`SurfaceHysteresis`):** Starts at `TARMAC`. Switching `active_tier` requires `SURFACE_HYSTERESIS_COUNT = 2` consecutive identical candidate observations (~`0.5 s` at `4 Hz`), filtering out single-frame curbs and lane markings. Any observation matching the active tier clears the pending counter; alternating between two non-active tiers resets the pending count to `1`. Dismounting resets hysteresis to `TARMAC`.
 - **Wire encoding:** The 3-bit tier (`0..=7`) packs into `TelemetryPacket::flags` across bit `7` (LSB, `0x0080`) and bits `14..=15` (MSBs, `0xC000`), combined mask `0xC080`. When off bike or when telemetry is stale, the bridge uses `TARMAC` (`0.0040`).
 
+## Per-bike profiles
+
+Source: `crates/protocol/src/lib.rs` (`BIKE_PROFILES`, `bike_profile`), applied per tick in `crates/bridge/src/lib.rs`.
+
+Each in-game bicycle maps to a `BikeProfile` defining mass, aerodynamic drag area (`CdA`), and separate paved vs. off-road rolling resistance multipliers:
+
+| Index | ID | Bike | Archetype | Weight | `CdA` | Paved $C_{rr}$ mult (`0..=2`) | Off-road $C_{rr}$ mult (`3..=7`) |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `0` | `tribike` | Endurex Aerobike | Road | `7.5 kg` | `0.36 m²` | `1.00×` | `1.50×` |
+| `1` | `scorcher` | Del Perro Scorcher | Classic MTB | `13.5 kg` | `0.50 m²` | `1.45×` | `0.72×` |
+| `2` | `erode` | Del Perro Erode | Modern MTB | `11.5 kg` | `0.46 m²` | `1.35×` | `0.70×` |
+| `3` | `cruiser` | Walter Cruiser | Beach Cruiser | `16.0 kg` | `0.60 m²` | `1.45×` | `0.80×` |
+| `4` | `bmx` | Tuff BMX | BMX | `11.0 kg` | `0.54 m²` | `1.25×` | `0.95×` |
+
+- **Effective rolling resistance:** `BikeProfile::effective_crr(surface_tier)` multiplies the base `surface::crr(surface_tier)` by `paved_crr_mult` for paved tiers `0..=2` (`SMOOTH_PAVED`, `TARMAC`, `ROUGH_PAVED`) and by `offroad_crr_mult` for off-road tiers `3..=7` (`HARDPACK`, `GRASS`, `GRAVEL`, `MUD`, `SAND`). For example, on `TARMAC` (`0.0040`), Endurex Aerobike yields `0.0040` while Del Perro Erode yields `0.0054`; on `GRAVEL` (`0.0120`), Endurex Aerobike yields `0.0180` while Del Perro Erode yields `0.0084`.
+- **Weight override:** Setting `bike_weight_override_kg` overrides only `weight_kg`; `cda` and the paved/off-road $C_{rr}$ multipliers continue to follow the active bicycle. Out-of-range bike indices fall back to `tribike` (`BIKE_PROFILES[0]`).
+
 ## Coasting and braking
 
 Sources: `crates/physics/src/trainer.rs`, `crates/plugin/src/lib.rs`.
@@ -207,7 +224,7 @@ $$C_{rr,\text{eff}} = \text{base\_crr} + \text{BRAKING\_CRR\_SCALE} \cdot 10.0 \
 
 ## Smart-trainer FTMS feedback and safety
 
-Sources: `crates/bridge/src/ble_ftms.rs`, `crates/bridge/src/sensors.rs`, `crates/bridge/src/main.rs`, `web/src/webbt.js`, `web/src/ble-parsers.js`.
+Sources: `crates/bridge/src/ble_ftms.rs`, `crates/bridge/src/sensors.rs`, `crates/bridge/src/lib.rs`, `web/src/webbt.js`, `web/src/ble-parsers.js`.
 
 ### BLE FTMS initialization and `0x11` payload layout
 
@@ -223,7 +240,7 @@ Both `encode_sim_params` (Rust) and `encodeFtmsSimParams` (Web Bluetooth) encode
 | `5` | `u8` | Rolling resistance ($C_{rr}$) | `round(crr * 10_000.0)` (`0.0001`) | `0..=255` (`0.0000..=0.0255`) |
 | `6` | `u8` | Wind resistance ($C_w$) | `round(cw * 100.0)` (`0.01 kg/m`) | `0..=255` (`0.00..=2.55 kg/m`) |
 
-During live ticks, `main.rs` sets `cw = (trainer.cfg.aero_coeff() as f32).clamp(0.1, 2.0)` (`0.245` default -> byte `25`). `SimTarget::default()` and disconnect safety resets use `wind_mps = 0.0`, `grade_pct = 0.0`, `crr = 0.004`, and `cw = 0.49` (byte `49`).
+During live ticks, `crates/bridge/src/lib.rs` computes FTMS wind resistance directly as `cw = (active_profile.cda * trainer.cfg.air_density).clamp(0.1, 2.0)` (no `0.5` factor, matching the FTMS specification: `0.36 * 1.225 = 0.44 kg/m`, byte `44` for Endurex Aerobike; `0.60 * 1.225 = 0.74 kg/m`, byte `74` for Walter Cruiser). `SimTarget::default()` and disconnect safety resets use `wind_mps = 0.0`, `grade_pct = 0.0`, `crr = 0.004`, and `cw = 0.49` (byte `49`).
 
 ### Update throttling and watchdogs
 
@@ -231,6 +248,7 @@ During live ticks, `main.rs` sets `cw = (trainer.cfg.aero_coeff() as f32).clamp(
   - `|grade_pct - last.grade_pct| >= 0.1%`
   - `|crr - last.crr| >= 0.001`
   - `|wind_mps - last.wind_mps| >= 0.5 m/s`
+  - `|cw - last.cw| >= 0.02 kg/m`
   or when `SIM_KEEPALIVE_INTERVAL = 2 s` elapses without a write. Five consecutive Control Point write errors tear down and reconnect the session. `STREAM_WATCHDOG = 5 s` verifies GATT connectivity if `0x2AD2` notifications stall.
 - **Web Bluetooth relay (`web/src/webbt.js`):** Writes the same 7-byte `0x11` frame to `0x2AD9` from bridge snapshots using the same `350 ms` minimum interval and `2000 ms` keepalive, triggering early whenever `|grade_pct - lastSimGradePct| >= 0.1%`.
 
@@ -238,9 +256,9 @@ During live ticks, `main.rs` sets `cw = (trainer.cfg.aero_coeff() as f32).clamp(
 
 Physical trainers never hold stale or mocked climbs:
 
-1. `main.rs` drops `tel_fresh` when `now - last_tel_ts > 1000 ms`, setting `on_bike = false` and `game_grade_pct = 0.0`. Without an explicit `mock_grade_override` on a non-mocked trainer, `grade_active` becomes `false` and the bridge commands `0.0%` grade.
+1. `crates/bridge/src/lib.rs` drops `tel_fresh` when `now - last_tel_ts > 1000 ms`, setting `on_bike = false` and `game_grade_pct = 0.0`. Without an explicit `mock_grade_override` on a non-mocked trainer, `grade_active` becomes `false` and the bridge commands `0.0%` grade.
 2. `physical_trainer_grade_pct` returns `0.0%` whenever `ctrl.mock_ftms` is true or `!grade_active`, even if `mock_grade_override` is enabled for testing virtual physics.
-3. `run_ftms_task`, `main.rs` shutdown, and `webbt.js` `dispose()` each write a best-effort `0.0%` grade frame before disconnecting from the trainer.
+3. `run_ftms_task`, bridge shutdown in `crates/bridge/src/lib.rs`, and `webbt.js` `dispose()` each write a best-effort `0.0%` grade frame before disconnecting from the trainer.
 
 ### Sensor source precedence
 
@@ -313,7 +331,7 @@ The plugin sets `tel_flags::AI_SLOWING` (`1 << 6`) whenever:
 ai_turning || ai_braking || (actual_speed + 0.8 < target_speed_mps && smoothed_accel < -0.25)
 ```
 
-On the bridge side, `main.rs` invokes `VirtualTrainer::sync_external_decel` whenever `AI_SLOWING` is set or when the bike is stalled (`actual_speed_mps < 0.5 && target_speed_mps > 2.5`), pulling virtual target speed down toward `actual_speed_mps + 0.5` m/s.
+On the bridge side, `crates/bridge/src/lib.rs` invokes `VirtualTrainer::sync_external_decel` whenever `AI_SLOWING` is set or when the bike is stalled (`actual_speed_mps < 0.5 && target_speed_mps > 2.5`), pulling virtual target speed down toward `actual_speed_mps + 0.5` m/s.
 
 ### `road_follower` fallback
 

@@ -133,6 +133,7 @@ fn should_send_sim_update(target: SimTarget, last_sim: SimTarget) -> bool {
     (target.grade_pct - last_sim.grade_pct).abs() >= 0.1
         || (target.crr - last_sim.crr).abs() >= 0.001
         || (target.wind_mps - last_sim.wind_mps).abs() >= 0.5
+        || (target.cw - last_sim.cw).abs() >= 0.02
 }
 
 /// Parse BLE Heart Rate Measurement (`0x2A37`).
@@ -670,6 +671,25 @@ mod tests {
             },
             base,
         ));
+        assert!(!should_send_sim_update(
+            SimTarget {
+                cw: 0.505,
+                ..base
+            },
+            base,
+        ));
+        assert!(should_send_sim_update(
+            SimTarget {
+                cw: 0.36 * 1.225, // switching from 0.40 to tribike (0.36 * 1.225 = 0.441)
+                ..base
+            },
+            base,
+        ));
+        // Confirm FTMS cw byte encoding uses profile.cda * 1.225 directly.
+        let tribike_cw = gtbikevi_protocol::bike_profile(0).cda * 1.225;
+        let cruiser_cw = gtbikevi_protocol::bike_profile(3).cda * 1.225;
+        assert_eq!(encode_sim_params(0.0, 0.0, 0.004, tribike_cw)[6], 44);
+        assert_eq!(encode_sim_params(0.0, 0.0, 0.0058, cruiser_cw)[6], 74);
     }
 
     #[test]

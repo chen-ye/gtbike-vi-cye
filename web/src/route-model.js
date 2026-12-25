@@ -27,6 +27,7 @@
  *   metersKey: SurfaceMetersKey;
  *   label: string;
  *   color: string;
+ *   colorDay: string;
  * }} SurfaceClassMeta
  */
 
@@ -113,6 +114,7 @@ export const SURFACE_CLASSES = Object.freeze([
     metersKey: 'paved_m',
     label: 'Paved',
     color: '#8da4be',
+    colorDay: '#4b6584',
   }),
   Object.freeze({
     key: 'highway',
@@ -120,6 +122,7 @@ export const SURFACE_CLASSES = Object.freeze([
     metersKey: 'highway_m',
     label: 'Highway',
     color: '#e0635a',
+    colorDay: '#c93b32',
   }),
   Object.freeze({
     key: 'dirt',
@@ -127,6 +130,7 @@ export const SURFACE_CLASSES = Object.freeze([
     metersKey: 'dirt_m',
     label: 'Dirt',
     color: '#c48b6c',
+    colorDay: '#8f4a2a',
   }),
   Object.freeze({
     key: 'tunnel',
@@ -134,6 +138,7 @@ export const SURFACE_CLASSES = Object.freeze([
     metersKey: 'tunnel_m',
     label: 'Tunnel',
     color: '#a78bfa',
+    colorDay: '#7c3aed',
   }),
   Object.freeze({
     key: 'rail',
@@ -141,8 +146,14 @@ export const SURFACE_CLASSES = Object.freeze([
     metersKey: 'rail_m',
     label: 'Rail',
     color: '#64748b',
+    colorDay: '#475569',
   }),
 ]);
+
+/** @param {SurfaceClassMeta} meta @param {'night' | 'day'} theme @returns {string} */
+export function surfaceClassColor(meta, theme) {
+  return theme === 'day' ? meta.colorDay : meta.color;
+}
 
 /** @param {number} classId @returns {SurfaceClassMeta} */
 export function surfaceClassById(classId) {

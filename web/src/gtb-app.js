@@ -1,4 +1,4 @@
-import { LitElement, html, svg } from 'lit';
+import { LitElement, html, nothing, svg } from 'lit';
 import { BridgeClient } from './client.js';
 import { encodeQr, qrToSvgPath } from './qr.js';
 import './ride-minimap.js';
@@ -13,6 +13,8 @@ import { WebBtManager } from './webbt.js';
  * @typedef {import('./client.js').BleScanSnapshot} BleScanSnapshot
  * @typedef {import('./client.js').HistorySample} HistorySample
  * @typedef {import('./client.js').ActiveRouteSummary} ActiveRouteSummary
+ * @typedef {import('./client.js').BikeCatalogEntry} BikeCatalogEntry
+ * @typedef {import('./client.js').PluginStatus} PluginStatus
  * @typedef {import('./client.js').UiSnapshot} UiSnapshot
  * @typedef {'ride' | 'routes' | 'settings'} NavTab
  */
@@ -25,14 +27,104 @@ const DEFAULT_FTP_W = 250;
 const HISTORY_CAPACITY = 300;
 const RESET_CONFIRM_TIMEOUT_MS = 8000;
 
-/** @type {ReadonlyArray<{ index: number; label: string }>} */
-const BIKE_MODELS = [
-  { index: 0, label: 'Tri-Bike' },
-  { index: 1, label: 'Scorcher (MTB)' },
-  { index: 2, label: 'Erode' },
-  { index: 3, label: 'Cruiser' },
-  { index: 4, label: 'BMX' },
-];
+/** @type {ReadonlyArray<BikeCatalogEntry>} */
+const DEFAULT_BIKE_CATALOG = Object.freeze([
+  {
+    index: 0,
+    id: 'tribike',
+    brand: 'Endurex',
+    name: 'Aerobike',
+    archetype: 'Road',
+    weight_kg: 7.5,
+    cda: 0.36,
+    paved_crr_mult: 1.0,
+    offroad_crr_mult: 1.5,
+  },
+  {
+    index: 1,
+    id: 'scorcher',
+    brand: 'Del Perro',
+    name: 'Scorcher',
+    archetype: 'Classic MTB',
+    weight_kg: 13.5,
+    cda: 0.5,
+    paved_crr_mult: 1.45,
+    offroad_crr_mult: 0.72,
+  },
+  {
+    index: 2,
+    id: 'erode',
+    brand: 'Del Perro',
+    name: 'Erode',
+    archetype: 'Modern MTB',
+    weight_kg: 11.5,
+    cda: 0.46,
+    paved_crr_mult: 1.35,
+    offroad_crr_mult: 0.7,
+  },
+  {
+    index: 3,
+    id: 'cruiser',
+    brand: 'Walter',
+    name: 'Cruiser',
+    archetype: 'Beach Cruiser',
+    weight_kg: 16.0,
+    cda: 0.6,
+    paved_crr_mult: 1.45,
+    offroad_crr_mult: 0.8,
+  },
+  {
+    index: 4,
+    id: 'bmx',
+    brand: 'Tuff',
+    name: 'BMX',
+    archetype: 'BMX',
+    weight_kg: 11.0,
+    cda: 0.54,
+    paved_crr_mult: 1.25,
+    offroad_crr_mult: 0.95,
+  },
+]);
+
+/**
+ * Format brand + model cleanly without duplicating a brand prefix.
+ * @param {string | undefined} brand
+ * @param {string | undefined} name
+ */
+function formatBikeFullName(brand, name) {
+  const b = brand?.trim() || '';
+  const n = name?.trim() || '';
+  if (b && n && !n.toLowerCase().startsWith(b.toLowerCase())) {
+    return `${b} ${n}`;
+  }
+  return n || b || 'Endurex Aerobike';
+}
+
+/**
+ * Derive a concise, non-redundant terrain cue from bike profile physics.
+ * @param {BikeCatalogEntry} bike
+ */
+function bikeTerrainCue(bike) {
+  const id = bike.id?.trim().toLowerCase() || '';
+  if (id === 'cruiser') return 'Soft sand & cruise';
+  if (id === 'bmx') return 'Street & park';
+  const paved = Number.isFinite(bike.paved_crr_mult) ? bike.paved_crr_mult : 1;
+  const offroad = Number.isFinite(bike.offroad_crr_mult) ? bike.offroad_crr_mult : 1;
+  if (paved <= 1.05 && offroad >= 1.3) return 'Fast on pavement';
+  if (offroad <= 0.75) return 'Fast on dirt';
+  if (offroad + 0.05 < paved) return 'Loose & mixed';
+  if (paved + 0.05 < offroad) return 'Fast on pavement';
+  return 'All-surface';
+}
+
+/**
+ * @param {number} weightKg
+ * @param {boolean} isImperial
+ */
+function formatBikeWeight(weightKg, isImperial) {
+  const val = isImperial ? weightKg * KG_TO_LB : weightKg;
+  return `${val.toFixed(1)} ${isImperial ? 'lb' : 'kg'}`;
+}
 
 /** @type {ReadonlyArray<{ index: number; id: 'full' | 'compact' | 'minimal' | 'off'; label: string }>} */
 const HUD_MODES = [
@@ -327,7 +419,14 @@ export class GtbApp extends LitElement {
     tunnelBusy: { state: true },
     tunnelError: { state: true },
     tunnelCopied: { state: true },
+    pluginBusy: { state: true },
+    pluginError: { state: true },
+    pluginNotice: { state: true },
+    pluginModsDirDraft: { state: true },
   };
+
+  /** @type {boolean} */
+  #pluginModsDirDirty = false;
 
   /** @type {MediaQueryList | null} */
   #dualPaneMq = null;
@@ -399,6 +498,12 @@ export class GtbApp extends LitElement {
     /** @type {string | null} */
     this.tunnelError = null;
     this.tunnelCopied = false;
+    this.pluginBusy = false;
+    /** @type {string | null} */
+    this.pluginError = null;
+    /** @type {string | null} */
+    this.pluginNotice = null;
+    this.pluginModsDirDraft = '';
     this.#desktopMode = isDesktopWebView();
 
     this.client = new BridgeClient();
@@ -445,6 +550,9 @@ export class GtbApp extends LitElement {
       if (snap.remote_tunnel?.state && snap.remote_tunnel.state !== 'error') {
         this.tunnelError = null;
       }
+      if (!this.#pluginModsDirDirty && typeof snap.plugin_status?.mods_dir === 'string') {
+        this.pluginModsDirDraft = snap.plugin_status.mods_dir;
+      }
       this.snapshot = snap;
       if (snap.sim_target) {
         this.webbt.updateSimTarget(snap.sim_target);
@@ -476,7 +584,7 @@ export class GtbApp extends LitElement {
 
     this.#onHashChange = () => {
       this.activeTab = parseHashTab();
-      this.respawnOpen = false;
+      this.#cancelRespawn();
       this.#disarmReset();
     };
 
@@ -485,7 +593,7 @@ export class GtbApp extends LitElement {
         if (this.resetArmed) {
           this.#disarmReset();
         } else if (this.respawnOpen) {
-          this.respawnOpen = false;
+          this.#cancelRespawn();
         } else if (this.activeTab === 'ride' && this.ridePage === 'menu') {
           this.#closeMenu();
         }
@@ -548,7 +656,7 @@ export class GtbApp extends LitElement {
       window.location.hash = targetHash;
     }
     this.activeTab = tab;
-    this.respawnOpen = false;
+    this.#cancelRespawn();
     this.#disarmReset();
     if (scrollSelector) {
       void this.updateComplete.then(() => {
@@ -565,7 +673,7 @@ export class GtbApp extends LitElement {
   }
 
   #toggleMapPage() {
-    this.respawnOpen = false;
+    this.#cancelRespawn();
     this.#disarmReset();
     const next = this.ridePage === 'map' ? 'data' : 'map';
     this.ridePage = next;
@@ -583,22 +691,114 @@ export class GtbApp extends LitElement {
 
   #closeMenu() {
     this.ridePage = this.isDualPane && this.#prevRidePage === 'map' ? 'data' : this.#prevRidePage;
-    this.respawnOpen = false;
+    this.#cancelRespawn();
     this.#disarmReset();
+  }
+
+  /** @param {UiSnapshot | null} snap @returns {ReadonlyArray<BikeCatalogEntry>} */
+  #bikeCatalog(snap) {
+    return Array.isArray(snap?.bike_catalog) && snap.bike_catalog.length > 0
+      ? snap.bike_catalog
+      : DEFAULT_BIKE_CATALOG;
   }
 
   /** @param {number} index */
   #selectBike(index) {
     this.selectedBikeIndex = index;
-    this.client.sendAction('select_bike', index);
+  }
+
+  #cancelRespawn() {
+    this.respawnOpen = false;
+    this.selectedBikeIndex = this.snapshot?.bike_index ?? this.#lastServerBikeIndex ?? 0;
+  }
+
+  /**
+   * WAI-ARIA radiogroup keyboard navigation for bike selection cards.
+   * @param {KeyboardEvent} ev
+   * @param {ReadonlyArray<BikeCatalogEntry>} catalog
+   * @param {number} currentPos
+   */
+  #onBikeRadioKeyDown(ev, catalog, currentPos) {
+    if (catalog.length === 0) return;
+    let nextPos = -1;
+    if (ev.key === 'ArrowDown' || ev.key === 'ArrowRight') {
+      nextPos = (currentPos + 1) % catalog.length;
+    } else if (ev.key === 'ArrowUp' || ev.key === 'ArrowLeft') {
+      nextPos = (currentPos - 1 + catalog.length) % catalog.length;
+    } else if (ev.key === 'Home') {
+      nextPos = 0;
+    } else if (ev.key === 'End') {
+      nextPos = catalog.length - 1;
+    } else if (ev.key === ' ' || ev.key === 'Enter') {
+      ev.preventDefault();
+      this.#selectBike(catalog[currentPos].index);
+      return;
+    } else {
+      return;
+    }
+    ev.preventDefault();
+    const target = catalog[nextPos];
+    this.#selectBike(target.index);
+    const group = /** @type {HTMLElement | null} */ (ev.currentTarget)?.closest(
+      '[role="radiogroup"]',
+    );
+    const btn = group?.querySelector(`[data-bike-model="${target.index}"]`);
+    if (btn instanceof HTMLElement) {
+      btn.focus();
+    }
+  }
+
+  async #installPlugin() {
+    if (this.pluginBusy) return;
+    this.pluginBusy = true;
+    this.pluginError = null;
+    this.pluginNotice = null;
+    const modsDir = this.pluginModsDirDraft.trim();
+    try {
+      const res = await this.client.installPlugin(modsDir || undefined);
+      if (res?.error) {
+        this.pluginError = res.error;
+        return;
+      }
+      const nextStatus = res?.plugin_status ?? null;
+      if (this.snapshot && nextStatus) {
+        this.snapshot = { ...this.snapshot, plugin_status: nextStatus };
+      } else if (this.snapshot && res?.status) {
+        const prev = this.snapshot.plugin_status ?? {
+          embedded_available: true,
+          status: res.status,
+          vicehook_present: res.vicehook_present ?? false,
+        };
+        this.snapshot = {
+          ...this.snapshot,
+          plugin_status: {
+            ...prev,
+            status: res.status,
+            ...(res.mods_dir !== undefined ? { mods_dir: res.mods_dir } : {}),
+            ...(res.installed_path !== undefined ? { installed_path: res.installed_path } : {}),
+            ...(res.vicehook_present !== undefined
+              ? { vicehook_present: res.vicehook_present }
+              : {}),
+          },
+        };
+      }
+      const dest = res?.installed_path || nextStatus?.installed_path || modsDir;
+      this.pluginNotice = dest ? `Installed to ${dest}` : 'Plugin installed.';
+    } catch (err) {
+      this.pluginError = err instanceof Error ? err.message : 'Plugin install failed.';
+    } finally {
+      this.pluginBusy = false;
+    }
   }
 
   #confirmRespawn() {
+    this.client.sendAction('select_bike', this.selectedBikeIndex);
     this.client.sendAction('spawn_bike', this.selectedBikeIndex);
     this.respawnOpen = false;
   }
 
   #confirmRespawnAtLastPos() {
+    this.client.sendAction('select_bike', this.selectedBikeIndex);
     this.client.respawnAtLastPos(this.selectedBikeIndex);
     this.respawnOpen = false;
   }
@@ -629,7 +829,7 @@ export class GtbApp extends LitElement {
   }
 
   #armReset() {
-    this.respawnOpen = false;
+    this.#cancelRespawn();
     this.resetArmed = true;
     this.#startResetTimer();
   }
@@ -1948,6 +2148,8 @@ export class GtbApp extends LitElement {
     const rawGrade = snap?.raw_grade_pct ?? 0;
     const hudMode = snap?.hud_mode ?? ((snap?.show_hud ?? true) ? 'full' : 'off');
     const bikeIndex = this.selectedBikeIndex;
+    const bikeCatalog = this.#bikeCatalog(snap);
+    const hasBikeMatch = bikeCatalog.some((m) => m.index === bikeIndex);
 
     const history = this.#activeHistory();
     const latestElevM = history.at(-1)?.elev_m ?? this.#localElevM;
@@ -2328,164 +2530,195 @@ export class GtbApp extends LitElement {
                       </div>
 
                       <div class="menu-stack">
-                        <div class="menu-list">
-                          <div class="menu-row">
-                            <button
-                              type="button"
-                              class="keycap primary menu-btn"
-                              data-testid="btn-menu-back"
-                              @click=${() => this.#closeMenu()}
-                            >
-                              Back to Ride
-                            </button>
-                          </div>
-
-                          <div class="menu-row">
-                            <button
-                              type="button"
-                              class="keycap menu-btn"
-                              data-testid="btn-save-gpx"
-                              title="Active ride checkpoints automatically to ~/.config/gtbikevi/active-session.jsonl"
-                              @click=${() => this.client.sendAction('save_gpx')}
-                            >
-                              Save GPX
-                            </button>
-                          </div>
-
-                          <div class="menu-row">
-                            ${
-                              this.respawnOpen
-                                ? html`
-                                    <div class="menu-respawn-panel" data-testid="respawn-panel">
-                                      <div class="menu-respawn-head">
-                                        <span class="lcd-label">SELECT BIKE MODEL</span>
-                                      </div>
-                                      <div class="bike-model-grid" role="group" aria-label="Bike model">
-                                        ${BIKE_MODELS.map(
-                                          (m) => html`
+                        ${
+                          this.respawnOpen
+                            ? html`
+                                <div class="menu-respawn-panel" data-testid="respawn-panel">
+                                  <div class="menu-respawn-head">
+                                    <span class="lcd-label">CHOOSE BICYCLE</span>
+                                  </div>
+                                  <div
+                                    class="bike-radio-group"
+                                    role="radiogroup"
+                                    aria-label="Choose bicycle"
+                                    data-testid="respawn-bike-radiogroup"
+                                  >
+                                    ${bikeCatalog.map((m, idx) => {
+                                      const isSelected = hasBikeMatch
+                                        ? bikeIndex === m.index
+                                        : idx === 0;
+                                      const cardId = m.id?.trim() || String(m.index);
+                                      return html`
+                                        <button
+                                          type="button"
+                                          role="radio"
+                                          class="bike-radio-card ${isSelected ? 'is-selected' : ''}"
+                                          data-testid="bike-card-${cardId}"
+                                          data-bike-model=${String(m.index)}
+                                          aria-checked=${String(isSelected)}
+                                          tabindex=${isSelected ? '0' : '-1'}
+                                          @click=${() => this.#selectBike(m.index)}
+                                          @keydown=${(/** @type {KeyboardEvent} */ e) =>
+                                            this.#onBikeRadioKeyDown(e, bikeCatalog, idx)}
+                                        >
+                                          <span class="bike-card-top">
+                                            <span class="bike-card-name">
+                                              <span class="bike-radio-dot" aria-hidden="true"></span>
+                                              <span class="bike-card-title">${formatBikeFullName(m.brand, m.name)}</span>
+                                            </span>
+                                            <span class="bike-card-arch">${m.archetype}</span>
+                                          </span>
+                                          <span class="bike-card-meta">
+                                            ${formatBikeWeight(m.weight_kg, isImperial)} · CdA ${m.cda.toFixed(2)} m² · ${bikeTerrainCue(m)}
+                                          </span>
+                                        </button>
+                                      `;
+                                    })}
+                                  </div>
+                                  <div class=${hasLastRidePos ? 'menu-respawn-actions' : 'menu-inline-confirm'}>
+                                    <button
+                                      type="button"
+                                      class="keycap primary"
+                                      data-testid="btn-spawn-bike-confirm"
+                                      @click=${() => this.#confirmRespawn()}
+                                    >
+                                      ${hasLastRidePos ? 'Respawn Here' : 'Confirm Respawn'}
+                                    </button>
+                                    ${
+                                      hasLastRidePos
+                                        ? html`
                                             <button
                                               type="button"
-                                              class="keycap compact ${bikeIndex === m.index ? 'is-selected' : ''}"
-                                              data-bike-model=${String(m.index)}
-                                              aria-pressed=${String(bikeIndex === m.index)}
-                                              @click=${() => this.#selectBike(m.index)}
+                                              class="keycap"
+                                              data-testid="btn-respawn-last-pos"
+                                              @click=${() => this.#confirmRespawnAtLastPos()}
                                             >
-                                              ${m.label}
+                                              At Last Ride Pos
                                             </button>
-                                          `,
-                                        )}
-                                      </div>
-                                      <div class=${hasLastRidePos ? 'menu-respawn-actions' : 'menu-inline-confirm'}>
-                                        <button
-                                          type="button"
-                                          class="keycap compact"
-                                          data-testid="btn-spawn-bike-confirm"
-                                          @click=${() => this.#confirmRespawn()}
-                                        >
-                                          ${hasLastRidePos ? 'Respawn Here' : 'Confirm Respawn'}
-                                        </button>
-                                        ${
-                                          hasLastRidePos
-                                            ? html`
-                                                <button
-                                                  type="button"
-                                                  class="keycap compact"
-                                                  data-testid="btn-respawn-last-pos"
-                                                  @click=${() => this.#confirmRespawnAtLastPos()}
-                                                >
-                                                  At Last Ride Pos
-                                                </button>
-                                              `
-                                            : null
-                                        }
-                                        <button
-                                          type="button"
-                                          class="keycap compact ${hasLastRidePos ? 'menu-respawn-cancel' : ''}"
-                                          data-testid="btn-spawn-bike-cancel"
-                                          @click=${() => {
-                                            this.respawnOpen = false;
-                                          }}
-                                        >
-                                          Cancel
-                                        </button>
-                                      </div>
-                                    </div>
-                                  `
-                                : html`
+                                          `
+                                        : null
+                                    }
+                                    <button
+                                      type="button"
+                                      class="keycap ${hasLastRidePos ? 'menu-respawn-cancel' : ''}"
+                                      data-testid="btn-spawn-bike-cancel"
+                                      @click=${() => this.#cancelRespawn()}
+                                    >
+                                      Cancel
+                                    </button>
+                                  </div>
+                                </div>
+                              `
+                            : html`
+                                <div class="menu-list">
+                                  <div class="menu-row">
+                                    <button
+                                      type="button"
+                                      class="keycap primary menu-btn"
+                                      data-testid="btn-menu-back"
+                                      @click=${() => this.#closeMenu()}
+                                    >
+                                      Back to Ride
+                                    </button>
+                                  </div>
+
+                                  <div class="menu-row">
+                                    <button
+                                      type="button"
+                                      class="keycap menu-btn"
+                                      data-testid="btn-save-gpx"
+                                      title="Active ride checkpoints automatically to ~/.config/gtbikevi/active-session.jsonl"
+                                      @click=${() => this.client.sendAction('save_gpx')}
+                                    >
+                                      Save GPX
+                                    </button>
+                                  </div>
+
+                                  <div class="menu-row">
                                     <button
                                       type="button"
                                       class="keycap menu-btn"
                                       data-testid="btn-spawn-bike"
                                       @click=${() => {
                                         this.#disarmReset();
+                                        this.selectedBikeIndex =
+                                          this.snapshot?.bike_index ??
+                                          this.#lastServerBikeIndex ??
+                                          0;
                                         this.respawnOpen = true;
                                       }}
                                     >
                                       Respawn Bike
                                     </button>
-                                  `
-                            }
-                          </div>
-
-                          ${
-                            activeRoute
-                              ? html`
-                                  <div class="menu-row">
-                                    <button
-                                      type="button"
-                                      class="keycap menu-btn"
-                                      data-testid="btn-menu-stop-route"
-                                      @click=${() => this.#stopActiveRoute()}
-                                    >
-                                      Stop Route (${activeRoute.name})
-                                    </button>
                                   </div>
-                                `
-                              : null
-                          }
 
-                          <div class="menu-row menu-reset-row" data-testid="menu-reset-row">
-                            ${
-                              this.resetArmed
-                                ? html`
-                                    <div
-                                      class="menu-inline-confirm"
-                                      role="group"
-                                      aria-label="Confirm ride reset"
-                                      @focusin=${() => this.#pauseResetTimer()}
-                                      @focusout=${(/** @type {FocusEvent} */ e) => this.#resumeResetTimerIfLeft(e)}
-                                    >
-                                      <button
-                                        type="button"
-                                        class="keycap danger-armed"
-                                        data-testid="btn-reset-ride-confirm"
-                                        @click=${() => this.#confirmReset()}
-                                      >
-                                        Discard ${distVal.toFixed(2)} ${distUnit} · ${formatDuration(snap?.elapsed_s ?? 0)}
-                                      </button>
-                                      <button
-                                        type="button"
-                                        class="keycap"
-                                        data-testid="btn-reset-ride-cancel"
-                                        @click=${() => this.#disarmReset()}
-                                      >
-                                        Cancel
-                                      </button>
-                                    </div>
-                                  `
-                                : html`
-                                    <button
-                                      type="button"
-                                      class="keycap danger menu-btn"
-                                      data-testid="btn-reset-ride"
-                                      @click=${() => this.#armReset()}
-                                    >
-                                      Reset Ride
-                                    </button>
-                                  `
-                            }
-                          </div>
-                        </div>
+                                  ${
+                                    activeRoute
+                                      ? html`
+                                          <div class="menu-row">
+                                            <button
+                                              type="button"
+                                              class="keycap menu-btn"
+                                              data-testid="btn-menu-stop-route"
+                                              @click=${() => this.#stopActiveRoute()}
+                                            >
+                                              Stop Route (${activeRoute.name})
+                                            </button>
+                                          </div>
+                                        `
+                                      : null
+                                  }
+
+                                  <div class="menu-row menu-reset-row" data-testid="menu-reset-row">
+                                    ${
+                                      this.resetArmed
+                                        ? html`
+                                            <div
+                                              class="menu-inline-confirm"
+                                              role="group"
+                                              aria-label="Confirm ride reset"
+                                              @focusin=${() => this.#pauseResetTimer()}
+                                              @focusout=${(/** @type {FocusEvent} */ e) => this.#resumeResetTimerIfLeft(e)}
+                                            >
+                                              <button
+                                                type="button"
+                                                class="keycap danger-armed menu-confirm-reset-btn"
+                                                data-testid="btn-reset-ride-confirm"
+                                                @click=${() => this.#confirmReset()}
+                                              >
+                                                <span class="menu-confirm-reset-label">
+                                                  ${
+                                                    (snap?.distance_m ?? 0) > 0
+                                                      ? `Confirm Reset · ${distVal.toFixed(2)} ${distUnit} · ${formatDuration(snap?.elapsed_s ?? 0)}`
+                                                      : 'Confirm Reset'
+                                                  }
+                                                </span>
+                                              </button>
+                                              <button
+                                                type="button"
+                                                class="keycap"
+                                                data-testid="btn-reset-ride-cancel"
+                                                @click=${() => this.#disarmReset()}
+                                              >
+                                                Cancel
+                                              </button>
+                                            </div>
+                                          `
+                                        : html`
+                                            <button
+                                              type="button"
+                                              class="keycap danger menu-btn"
+                                              data-testid="btn-reset-ride"
+                                              @click=${() => this.#armReset()}
+                                            >
+                                              Reset Ride
+                                            </button>
+                                          `
+                                    }
+                                  </div>
+                                </div>
+                              `
+                        }
 
                         ${
                           savedGpx
@@ -3267,18 +3500,140 @@ export class GtbApp extends LitElement {
   }
 
   #renderHotkeyTable() {
+    const bikeNames = this.#bikeCatalog(this.snapshot)
+      .map((b) => formatBikeFullName(b.brand, b.name))
+      .join(', ');
     return html`
       <table class="hotkey-table">
         <tbody>
           <tr><td><kbd>F11</kbd></td><td>Spawn selected bicycle &amp; mount</td></tr>
           <tr><td><kbd>F12</kbd></td><td>Toggle GTBikeVI speed override ON/OFF</td></tr>
-          <tr><td><kbd>[</kbd></td><td>Cycle model (Tri-Bike, Scorcher (MTB), Erode, Cruiser, BMX)</td></tr>
+          <tr><td><kbd>[</kbd></td><td>Cycle model (${bikeNames})</td></tr>
           <tr><td><kbd>]</kbd></td><td>Toggle autosteer (waypoint or road wander)</td></tr>
           <tr><td><kbd>\\</kbd></td><td>Cycle in-game HUD mode (Full / Compact / Minimal / Off)</td></tr>
           <tr><td><kbd>F4</kbd></td><td>Open / close ViceMenu</td></tr>
           <tr><td><kbd>Insert</kbd></td><td>Hot-reload ViceHook plugins</td></tr>
         </tbody>
       </table>
+    `;
+  }
+
+  /** @param {UiSnapshot | null} snap */
+  #renderPluginDeployCard(snap) {
+    const ps = snap?.plugin_status;
+    const needsAction = Boolean(
+      ps?.embedded_available === true && (ps.status === 'missing' || ps.status === 'outdated'),
+    );
+    if (!needsAction) {
+      if (this.pluginNotice) {
+        return html`
+          <section
+            class="panel plugin-deploy-panel is-done"
+            aria-label="Game plugin status"
+            data-testid="plugin-deploy-success"
+          >
+            <div class="panel-title-line">
+              <h2>Game Plugin</h2>
+              <span class="status-token is-ok">UP TO DATE</span>
+            </div>
+            <p class="sensor-notice" role="status">${this.pluginNotice}</p>
+          </section>
+        `;
+      }
+      return null;
+    }
+
+    const isOutdated = ps?.status === 'outdated';
+    const tokenLabel = isOutdated ? 'UPDATE AVAILABLE' : 'NOT INSTALLED';
+    const btnLabel = this.pluginBusy
+      ? 'Installing…'
+      : isOutdated
+        ? 'Update Plugin'
+        : 'Install Plugin';
+    const vicehookMissing = ps?.vicehook_present === false;
+    const showPluginPathNote = vicehookMissing || this.#pluginModsDirDirty;
+    const modsDirVal = this.pluginModsDirDraft;
+
+    return html`
+      <section
+        class="panel plugin-deploy-panel"
+        aria-label="Game plugin installation"
+        data-testid="plugin-deploy-card"
+      >
+        <div class="panel-header">
+          <div class="panel-title-group">
+            <div class="panel-title-line">
+              <h2>Game Plugin</h2>
+              <span class="status-token is-warn" data-testid="plugin-status-token">
+                ${tokenLabel}
+              </span>
+            </div>
+            <span class="panel-sub">
+              ${
+                isOutdated
+                  ? 'A newer embedded GTBikeVI.asi build is available for GTA VI.'
+                  : 'Deploy the embedded GTBikeVI.asi plugin into your GTA VI mods folder.'
+              }
+            </span>
+          </div>
+        </div>
+
+        <div class="control-row">
+          <label for="plugin-mods-dir">Mods Folder</label>
+          <input
+            id="plugin-mods-dir"
+            type="text"
+            class="plugin-mods-input"
+            data-testid="input-plugin-mods-dir"
+            placeholder="Path to GTA VI mods folder"
+            aria-describedby=${showPluginPathNote ? 'plugin-vicehook-warning' : nothing}
+            .value=${modsDirVal}
+            @input=${(/** @type {Event} */ e) => {
+              this.#pluginModsDirDirty = true;
+              this.pluginModsDirDraft = /** @type {HTMLInputElement} */ (e.currentTarget).value;
+            }}
+          />
+          ${
+            showPluginPathNote
+              ? html`<p
+                  id="plugin-vicehook-warning"
+                  class="plugin-vicehook-warning"
+                  role="status"
+                  data-testid="plugin-vicehook-warning"
+                >
+                  ${
+                    this.#pluginModsDirDirty
+                      ? 'Path edited. Click Install Plugin to verify and install.'
+                      : 'ViceHook.dll not found in this folder. Verify your VODKA mods path or install ViceHook first.'
+                  }
+                </p>`
+              : null
+          }
+        </div>
+
+        <div class="plugin-deploy-actions">
+          <button
+            type="button"
+            class="keycap primary"
+            data-testid="btn-install-plugin"
+            ?disabled=${this.pluginBusy}
+            @click=${() => void this.#installPlugin()}
+          >
+            ${btnLabel}
+          </button>
+        </div>
+
+        ${
+          this.pluginError
+            ? html`<p class="sensor-error" role="alert" data-testid="plugin-deploy-error">${this.pluginError}</p>`
+            : null
+        }
+        ${
+          this.pluginNotice
+            ? html`<p class="sensor-notice" role="status" data-testid="plugin-deploy-notice">${this.pluginNotice}</p>`
+            : null
+        }
+      </section>
     `;
   }
 
@@ -3541,17 +3896,27 @@ export class GtbApp extends LitElement {
     const ctrl = snap?.control;
     const riderDisplayWeight = isImperial
       ? Number(((ctrl?.rider_weight_kg ?? 75) * KG_TO_LB).toFixed(1))
-      : (ctrl?.rider_weight_kg ?? 75);
+      : Number((ctrl?.rider_weight_kg ?? 75).toFixed(1));
     const bikeOverrideKg =
       ctrl?.bike_weight_override_kg != null && ctrl.bike_weight_override_kg > 0
         ? ctrl.bike_weight_override_kg
         : null;
-    const effectiveBikeKg = snap?.effective_bike_weight_kg ?? bikeOverrideKg ?? 7.5;
-    const bikeDisplayWeight = isImperial
-      ? Number((effectiveBikeKg * KG_TO_LB).toFixed(1))
-      : Number(effectiveBikeKg.toFixed(1));
-    const activeBikeName =
-      snap?.active_bike_name?.trim() || BIKE_MODELS[snap?.bike_index ?? 0]?.label || 'Tribike';
+    const bikeCatalog = this.#bikeCatalog(snap);
+    const activeBikeEntry =
+      bikeCatalog.find((b) => b.index === (snap?.bike_index ?? 0)) ??
+      bikeCatalog[0] ??
+      DEFAULT_BIKE_CATALOG[0];
+    const effectiveBikeKg =
+      snap?.effective_bike_weight_kg ?? bikeOverrideKg ?? activeBikeEntry.weight_kg;
+    const effectiveBikeCda =
+      typeof snap?.effective_bike_cda === 'number' && Number.isFinite(snap.effective_bike_cda)
+        ? snap.effective_bike_cda
+        : activeBikeEntry.cda;
+    const activeBikeFullName = formatBikeFullName(
+      snap?.active_bike_brand?.trim() || activeBikeEntry.brand,
+      snap?.active_bike_name?.trim() || activeBikeEntry.name,
+    );
+    const activeBikeSpec = `${activeBikeFullName} · ${formatBikeWeight(effectiveBikeKg, isImperial)}${bikeOverrideKg !== null ? ' (override)' : ''} · CdA ${effectiveBikeCda.toFixed(2)} m²`;
     const bikeOverrideDisplay =
       bikeOverrideKg !== null
         ? isImperial
@@ -3585,6 +3950,7 @@ export class GtbApp extends LitElement {
           </div>
 
           <div class="settings-side-stack">
+            ${this.#renderPluginDeployCard(snap)}
             <section class="panel" aria-label="Physics and trainer settings">
           <div class="panel-header">
             <div class="panel-title-group">
@@ -3618,37 +3984,41 @@ export class GtbApp extends LitElement {
                   )}
               />
             </div>
+
             <div class="control-row">
-              <span class="control-label">Active Bike</span>
-              <div class="bike-weight-readout" data-testid="active-bike-weight">
-                <span>${activeBikeName} · ${bikeDisplayWeight.toFixed(1)} ${isImperial ? 'lb' : 'kg'}${bikeOverrideKg !== null ? ' (override)' : ''}</span>
+              <div class="control-head">
+                <label for="ftp-w">FTP (W)</label>
+                <span class="control-readout muted" data-testid="val-ftp-wkg">
+                  ${ftpWkg.toFixed(2)} W/kg
+                </span>
               </div>
+              <input
+                id="ftp-w"
+                type="number"
+                min="50"
+                max="1000"
+                step="5"
+                .value=${this.#numberVal('ftp_w', '#ftp-w', ftpW)}
+                @focus=${() => {
+                  this.#editingNumberField = 'ftp_w';
+                }}
+                @blur=${() => {
+                  this.#editingNumberField = null;
+                }}
+                @change=${(/** @type {Event} */ e) =>
+                  this.#commitNumber('ftp_w', ctrl?.ftp_w ?? DEFAULT_FTP_W, e)}
+              />
             </div>
           </div>
 
           <div class="control-row">
-            <div class="control-head">
-              <label for="ftp-w">FTP (W)</label>
-              <span class="control-readout muted" data-testid="val-ftp-wkg">
-                ${ftpWkg.toFixed(2)} W/kg
-              </span>
+            <span class="control-label">Active Bike</span>
+            <div class="bike-weight-readout" data-testid="active-bike-weight">
+              <span>${activeBikeSpec}</span>
             </div>
-            <input
-              id="ftp-w"
-              type="number"
-              min="50"
-              max="1000"
-              step="5"
-              .value=${this.#numberVal('ftp_w', '#ftp-w', ftpW)}
-              @focus=${() => {
-                this.#editingNumberField = 'ftp_w';
-              }}
-              @blur=${() => {
-                this.#editingNumberField = null;
-              }}
-              @change=${(/** @type {Event} */ e) =>
-                this.#commitNumber('ftp_w', ctrl?.ftp_w ?? DEFAULT_FTP_W, e)}
-            />
+            <p class="control-caption">
+              Switch bike in Ride → Menu or press [ · Override weight in Advanced.
+            </p>
           </div>
 
           <div class="control-row">

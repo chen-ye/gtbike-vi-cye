@@ -67,6 +67,13 @@
   --border-sep: #2e3746;
   --card-glass: rgba(16, 20, 27, 0.92);
   --scrim-dark: rgba(10, 14, 20, 0.82);
+  --day-card-glass: rgba(244, 241, 234, 0.94);
+  --day-card-border: rgba(15, 23, 42, 0.16);
+  --day-card-ink: #1e293b;
+  --day-card-muted: #475569;
+  --day-divider: rgba(15, 23, 42, 0.14);
+  --day-danger: #b91c1c;
+  --day-shadow: 0 8px 20px rgba(15, 23, 42, 0.18);
   --focus-ring: #7dd3fc;
 
   /* Semantic-Only Telemetry Accents (matched to crates/plugin/src/charts.rs + hud.rs) */
@@ -253,20 +260,21 @@ gtb-app {
 }
 
 .bike-weight-readout {
-  min-height: var(--control-h);
+  min-height: 28px;
   display: flex;
   align-items: center;
-  padding: 6px var(--space-3);
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--surface-lcd);
+  padding: 6px 0;
+  border-radius: 0;
+  border: 0;
+  border-top: 1px dashed var(--border-strong);
+  border-bottom: 1px dashed var(--border-strong);
+  background: transparent;
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: var(--text-sm);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
 }
 
 .remote-access-actions {
@@ -1350,8 +1358,8 @@ gtb-ride-minimap {
   z-index: 3;
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 16px 20px;
+  gap: 8px;
+  padding: 12px 18px;
   background: var(--surface-lcd);
   overflow-y: auto;
 }
@@ -1361,8 +1369,8 @@ gtb-ride-minimap {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px 12px;
-  padding-bottom: 10px;
+  gap: 6px 12px;
+  padding-bottom: 8px;
   border-bottom: 1px solid var(--lcd-divider);
 }
 
@@ -1404,7 +1412,7 @@ gtb-ride-minimap {
 
 .menu-list {
   display: grid;
-  gap: 8px;
+  gap: 6px;
   width: 100%;
 }
 
@@ -1430,8 +1438,8 @@ gtb-ride-minimap {
 .menu-respawn-panel {
   width: 100%;
   display: grid;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: 6px;
+  padding: 8px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-strong);
   background: var(--surface);
@@ -1445,9 +1453,22 @@ gtb-ride-minimap {
 
 .menu-inline-confirm {
   display: grid;
-  grid-template-columns: 1fr auto;
+  grid-template-columns: minmax(0, 1fr) minmax(96px, 0.32fr);
   gap: 8px;
   width: 100%;
+}
+
+.menu-confirm-reset-btn {
+  font-variant-numeric: tabular-nums;
+  padding-inline: var(--space-2);
+  min-width: 0;
+}
+
+.menu-confirm-reset-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .menu-respawn-actions {
@@ -1457,10 +1478,124 @@ gtb-ride-minimap {
   width: 100%;
 }
 
-.bike-model-grid {
+.bike-radio-group {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 6px;
+  gap: 4px;
+  width: 100%;
+}
+
+.bike-radio-card {
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  min-height: 44px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--surface-lcd);
+  color: var(--text);
+  font-family: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast)
+    var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+}
+
+.bike-radio-card:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-strong);
+}
+
+.bike-radio-card.is-selected,
+.bike-radio-card[aria-checked="true"] {
+  background: var(--sky-soft);
+  border-color: var(--sky);
+  box-shadow: inset 0 1px 0 var(--bevel-top);
+}
+
+.bike-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-width: 0;
+}
+
+.bike-card-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.bike-radio-dot {
+  position: relative;
+  flex: 0 0 14px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface);
+  transition: border-color var(--dur-fast) var(--ease-out);
+}
+
+.bike-radio-card.is-selected .bike-radio-dot,
+.bike-radio-card[aria-checked="true"] .bike-radio-dot {
+  border-color: var(--sky);
+}
+
+.bike-radio-card.is-selected .bike-radio-dot::after,
+.bike-radio-card[aria-checked="true"] .bike-radio-dot::after {
+  content: "";
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background: var(--sky);
+}
+
+.bike-card-title {
+  font-size: var(--text-sm);
+  font-weight: 600;
+  line-height: 1.2;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bike-card-arch {
+  flex: 0 0 auto;
+  font-family: var(--font-display);
+  font-stretch: condensed;
+  font-size: var(--text-2xs);
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  line-height: 1;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.bike-radio-card.is-selected .bike-card-arch,
+.bike-radio-card[aria-checked="true"] .bike-card-arch {
+  color: var(--sky-text);
+}
+
+.bike-card-meta {
+  padding-left: 22px;
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+  font-size: var(--text-xs);
+  line-height: 1.2;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.bike-radio-card.is-selected .bike-card-meta,
+.bike-radio-card[aria-checked="true"] .bike-card-meta {
+  color: var(--text-secondary);
 }
 
 .console-status-note {
@@ -1882,6 +2017,25 @@ gtb-routes-view {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 8px 20px rgba(0, 0, 0, 0.48);
   pointer-events: auto;
   max-width: 210px;
+}
+
+.roads-legend[data-map-theme="day"] {
+  background: var(--day-card-glass);
+  border-color: var(--day-card-border);
+  box-shadow: var(--day-shadow);
+}
+
+.roads-legend[data-map-theme="day"] .roads-legend-label {
+  color: var(--day-card-ink);
+}
+
+.roads-legend[data-map-theme="day"] .roads-legend-note {
+  border-top-color: var(--day-divider);
+  color: var(--day-card-muted);
+}
+
+.roads-legend[data-map-theme="day"] .roads-legend-note.is-err {
+  color: var(--day-danger);
 }
 
 .routes-stage:has(.routes-float-saved.is-collapsed) .roads-legend {
@@ -3199,6 +3353,7 @@ input[type="range"]:disabled {
 }
 
 input[type="number"],
+.plugin-mods-input,
 .settings-advanced-body input[type="text"] {
   width: 100%;
   min-height: var(--control-h);
@@ -3212,6 +3367,7 @@ input[type="number"],
   transition: border-color var(--dur-fast) var(--ease-out);
 }
 
+.plugin-mods-input::placeholder,
 .settings-advanced-body input[type="text"]::placeholder {
   color: var(--muted);
 }
@@ -3222,8 +3378,23 @@ input[type="number"],
 }
 
 input[type="number"]:hover,
+.plugin-mods-input:hover,
 .settings-advanced-body input[type="text"]:hover {
   border-color: var(--border-strong);
+}
+
+.plugin-vicehook-warning {
+  margin: 0;
+  font-size: var(--text-xs);
+  color: var(--amber-text);
+  line-height: 1.35;
+}
+
+.plugin-deploy-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
 }
 
 .fields-2col {
@@ -3811,9 +3982,24 @@ dialog h3 {
     flex: 1 1 auto;
   }
 
-  .routes-float-builder .routes-card-head,
-  .routes-float-saved .routes-card-head {
+  .routes-float-saved {
+    position: relative;
+  }
+
+  .routes-float-builder .routes-card-head {
     display: none;
+  }
+
+  .routes-float-saved .routes-card-head {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
   }
 
   .routes-float-builder.is-collapsed .routes-card-body,
@@ -4103,11 +4289,16 @@ dialog h3 {
 
   .lcd-page-menu {
     padding: 10px 12px;
-    gap: 10px;
+    gap: 8px;
   }
 
-  .bike-model-grid {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .bike-radio-card {
+    padding: 7px 10px;
+  }
+
+  .menu-inline-confirm .keycap {
+    font-size: var(--text-xs);
+    padding-inline: 8px;
   }
 
   .menu-respawn-actions {
@@ -4174,7 +4365,10 @@ dialog h3 {
   .settings-advanced-disclosure summary::after,
   .settings-hotkeys-disclosure summary::after,
   input[type="range"]::-webkit-slider-thumb,
+  .bike-radio-card,
+  .bike-radio-dot,
   input[type="number"],
+  .plugin-mods-input,
   .settings-advanced-body input[type="text"] {
     transition: none;
   }
