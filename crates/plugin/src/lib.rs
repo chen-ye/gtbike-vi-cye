@@ -15,10 +15,10 @@ mod kit;
 mod mem;
 mod probes;
 mod road_dump;
+mod route_gps;
 mod world_env;
 
 use std::net::UdpSocket;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -27,7 +27,7 @@ use gtbikevi_protocol::{
     PluginToBridge, RouteTarget, SpawnAtTarget, TelemetryPacket, BIKE_MODELS, BRIDGE_UDP_ADDR,
     PLUGIN_UDP_ADDR,
 };
-use vicehook::natives::{CAM, ENTITY, HUD, PED, PLAYER};
+use vicehook::natives::{CAM, ENTITY, HUD, MAP, PED, PLAYER};
 use vicehook::{sys, Entity, Vector3};
 
 const VK_F11: u32 = 0x7A;
@@ -37,18 +37,10 @@ const VK_OEM_5: u32 = 0xDC; // '\' — cycle HUD mode
 const VK_OEM_6: u32 = 0xDD; // ']' — toggle autopilot
 
 static PLUGIN_SOCKET: Mutex<Option<UdpSocket>> = Mutex::new(None);
-static ROUTE_MARKER_ID: AtomicI32 = AtomicI32::new(0);
 
 fn drop_plugin_socket() {
     if let Ok(mut guard) = PLUGIN_SOCKET.lock() {
         *guard = None;
-    }
-}
-
-fn remove_route_marker() {
-    let id = ROUTE_MARKER_ID.swap(0, Ordering::SeqCst);
-    if id > 0 {
-        unsafe { sys::mapMarkerRemove(id) };
     }
 }
 
@@ -58,7 +50,7 @@ unsafe extern "C" fn __gtbikevi_script() {
 
 unsafe extern "C" fn __gtbikevi_unload() {
     cadence_probe::restore_on_unload();
-    remove_route_marker();
+    route_gps::clear_waypoint_on_unload();
     autopilot::reset_active_speed_cap();
     kit::restore_and_release();
     hud_gfx::release_registered_resources();
@@ -223,8 +215,7 @@ fn main() {
 
     let mut latest_cmd: Option<(CommandPacket, Instant)> = None;
     let mut latest_route: Option<(RouteTarget, Instant)> = None;
-    let mut route_marker_id: i32 = 0;
-    let mut route_marker_pos: Option<(f32, f32, f32)> = None;
+    let mut route_gps = route_gps::RouteGpsController::new();
     let mut tel_seq: u32 = 0;
     let mut smoothed_grade: f32 = 0.0;
     let mut last_tel_send = start_now - Duration::from_millis(100);
@@ -364,36 +355,54 @@ fn main() {
             .as_ref()
             .filter(|(_, t)| now.duration_since(*t) < Duration::from_secs(3))
             .map(|(r, _)| r);
-        let manual_wp_active = HUD::IS_WAYPOINT_ACTIVE();
-
-        // Keep minimap route target pin in sync (manual in-game waypoint takes precedence).
-        if let Some(rt) =
-            route_fresh.filter(|r| !manual_wp_active && autopilot::route_target_is_finite(r))
-        {
-            let raw_pos = (rt.target_x, rt.target_y, rt.target_z);
-            let marker_vec = Vector3::new(raw_pos.0, raw_pos.1, raw_pos.2);
-            if route_marker_id == 0 {
-                let id = unsafe { sys::mapMarkerAdd(marker_vec, 0) };
-                if id > 0 {
-                    route_marker_id = id;
-                    ROUTE_MARKER_ID.store(id, Ordering::SeqCst);
-                    route_marker_pos = Some(raw_pos);
-                }
-            } else if route_marker_pos.is_none_or(|prev| autopilot::dist3(raw_pos, prev) > 1.5) {
-                unsafe { sys::mapMarkerMove(route_marker_id, marker_vec) };
-                route_marker_pos = Some(raw_pos);
-            }
+        let wp_active = HUD::IS_WAYPOINT_ACTIVE();
+        let wp_coords = if wp_active {
+            let w = MAP::_GET_WAYPOINT_COORDS();
+            (w.x.is_finite() && w.y.is_finite()).then_some((w.x, w.y))
         } else {
-            if route_marker_id > 0 {
-                remove_route_marker();
-                route_marker_id = 0;
-                route_marker_pos = None;
+            None
+        };
+        let me = PLAYER::PLAYER_PED_ID();
+        let player_pos_for_gps = if !wp_active && route_gps.has_owned_waypoint() {
+            let p = ENTITY::GET_ENTITY_COORDS(me, false);
+            (p.x.is_finite() && p.y.is_finite()).then_some((p.x, p.y))
+        } else {
+            None
+        };
+        let gameplay_cam = CAM::IS_GAMEPLAY_CAM_RENDERING();
+        let faded_in = CAM::IS_SCREEN_FADED_IN();
+        let pause_active = !gameplay_cam || !faded_in;
+
+        // Drive GTA VI's native Slot-0 GPS route line for Route Mode while respecting manual waypoints.
+        let route_target = route_fresh
+            .filter(|r| autopilot::route_target_is_finite(r))
+            .map(|r| (r.target_x, r.target_y, r.target_z));
+        match route_gps.decide(
+            now,
+            route_target,
+            player_pos_for_gps,
+            wp_active,
+            wp_coords,
+            pause_active,
+        ) {
+            route_gps::RouteGpsAction::SetWaypoint(x, y, z) => {
+                route_gps::set_global_waypoint(Some((x, y, z)));
+                route_gps::set_new_waypoint(x, y, z);
             }
+            route_gps::RouteGpsAction::ClearWaypoint => {
+                route_gps::set_global_waypoint(None);
+                HUD::SET_WAYPOINT_OFF();
+            }
+            route_gps::RouteGpsAction::None => {
+                route_gps::set_global_waypoint(route_gps.owned_waypoint());
+            }
+        }
+        let manual_wp_active = route_gps.is_manual_waypoint_active(wp_active);
+        if route_target.is_none() || manual_wp_active {
             autopilot_ctrl.clear_route_snap();
         }
 
         // 3. Read player & bike state
-        let me = PLAYER::PLAYER_PED_ID();
         let veh = PED::GET_VEHICLE_PED_IS_USING(me, false);
         let in_veh = veh.valid();
         let on_bike = in_veh
@@ -524,10 +533,8 @@ fn main() {
         });
 
         // 6. Concept B — WAHUU physical bike computer 2D HUD (records 1 Hz history even when hidden)
-        let hud_visible_context = on_bike
-            && CAM::IS_GAMEPLAY_CAM_RENDERING()
-            && CAM::IS_SCREEN_FADED_IN()
-            && !CAM::IS_CINEMATIC_CAM_RENDERING();
+        let hud_visible_context =
+            on_bike && gameplay_cam && faded_in && !CAM::IS_CINEMATIC_CAM_RENDERING();
         hud_renderer.update_and_draw(&hud::HudFrame {
             now,
             mode: hud_mode,

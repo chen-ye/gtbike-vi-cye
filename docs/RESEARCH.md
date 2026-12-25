@@ -115,8 +115,9 @@ From `0x000NULL/vicehook` (`sdk/inc/types.h`, `docs/SPAWNING.md`, `docs/DRIVING.
 | Physics speed cap (`native_ai`) | `HandlingData` | `vehicleHandlingSet(veh, VH_HANDLING_SPEED_CAP, v)` (`0x03F0E258`) | Live-verified `ok=true` on `tribike` |
 | Throttle / brake | `Vehicle.Throttle` | `vehiclePedal(veh, VH_PEDAL_GAS/BRAKE, value, ms)` | ViceHook `0.29.2+` (replaces driver pedal input for `ms`) |
 | Native steering bias | `SteeringAngle` / control | `VEHICLE::SET_VEHICLE_STEER_BIAS(veh, bias)` | Live-verified on `tribike` |
-| Waypoint | `World.WaypointPosition` | `HUD::IS_WAYPOINT_ACTIVE()` + `MAP::_GET_WAYPOINT_COORDS()` | Live-verified |
-| Minimap route pin | Blip native | `mapMarkerAdd` / `mapMarkerMove` / `mapMarkerRemove` | ViceHook `0.29.2` export |
+| Waypoint | `World.WaypointPosition` | `HUD::IS_WAYPOINT_ACTIVE()` + `MAP::_GET_WAYPOINT_COORDS()` + `HUD::SET_WAYPOINT_OFF()` | Live-verified |
+| Native GPS route line | `SetNewWaypoint` | `TASK::_0x43D5F41AED047FF0(x, y, z, 0)` (RVA `0x044C3730`, Slot 0 `WaypointManager`) | Implemented in `route_gps.rs` (pending live ride test) |
+| Minimap route pin | Blip native | `mapMarkerAdd` / `mapMarkerMove` / `mapMarkerRemove` | ViceHook `0.29.2` export (replaced in Route Mode by Slot-0 GPS waypoint) |
 | Road-node lookup | `GetClosestVehicleNode` | `PATHFIND::GET_CLOSEST_VEHICLE_NODE_WITH_HEADING` | Live-verified (heading in radians) |
 | Autopilot (waypoint / route) | `Task.DriveTo` | `TASK::TASK_VEHICLE_DRIVE_TO_COORD` (`0x9A6288581D5D55D0`) | Live-verified on `tribike` |
 | Autopilot (wander) | `Task.CruiseWithVehicle` | `TASK::TASK_VEHICLE_DRIVE_WANDER` (`0x62CC82FFB7FEBD6A`) | Live-verified |
@@ -184,15 +185,25 @@ Live testing ruled out both native rate overrides on bicycles in GTA VI `1.0.2.1
 
 Disassembly of `game_scarlett_master.exe` (`1.0.2.1`) established the real 3-stage ECS Blackboard → MoVE bicycle pedaling pipeline:
 
-1. **Stance writer (`0x0127B980` → `0x009F03F0`):** Computes bicycle pedaling state (`1` = coasting, `2` = pedaling) and writes integer key **`0x42DA9210`** (flags `0x8000`) plus `veh_control` (`RVA 0x04EC2D10`) fields `+0xE8` (`i32` state), `+0xEC` (`f32` effort), `+0xF0` (`u8` coast flag), and `+0xF1` (`u8` pedal active). Called at `0x0127BFE3` (`E8 rel32`, `disp_mod8 = 4`, fits in one aligned qword).
-2. **Rate runner (`0x01221FE0`, vtable `0x065C7310` → `0x051DB2E0`):** Evaluates and flushes float key **`0xFD3C3275`** (flags `0x000A`, bicycle pedal rate multiplier) into the rider's `CBlackboard` (`ped_bb_comp + 0x40`). Called at `0x051DB23A` (`E8 rel32`, `disp_mod8 = 3`, fits in one aligned qword).
-3. **MoVE graph reader (`0x05268890` → `0x0042FA70`):** Reads both keys from the rider's blackboard (`RVA 0x0027F120` float / `0x00140130` int) to drive leg pedaling clip selection and playback rate.
+1. **Stance writer (`0x0127B980` → `0x009F03F0`):** Computes bicycle pedaling state (`1` = coasting, `2` = pedaling) and writes integer key **`0x42DA9210`** (flags `0x8000`) plus `veh_control` (`RVA 0x04EC2D10`) fields `+0xE8` (`i32` state), `+0xEC` (`f32` effort), `+0xF0` (`u8` coast flag), and `+0xF1` (`u8` pedal active). The call at `0x0127BFE3` (`E8 rel32`, `disp_mod8 = 4`, signature `(ped_ptr, veh_id, state)`) is **edge-triggered** on `new_state != ctrl_state`; forcing a transition requires calling `0x009F03F0(ped_ptr, veh_id, desired_state)` once whenever `ctrl_state != desired_state`.
+2. **Rate runner (`0x01221FE0`, vtable `0x065C7310` → `0x051DB2E0`):** Evaluates and flushes float key **`0xFD3C3275`** (flags `0x000A`, bicycle pedal rate multiplier) into the rider's `CBlackboard` (`ped_bb_comp + 0x40`). Called at `0x051DB23A` (`E8 rel32`, `disp_mod8 = 3`); **`rdx` (`ctx`) is `CPed*`**, not `CBlackboard*`, so player matching compares `*(u32*)(ctx + 0x9C) == player_ped_id`.
+3. **MoVE graph reader (`0x05268890`, signature `(ctrl, dt)`):** Called from only two sites — `0x05268721` (`disp_mod8 = 2`) and `0x030A433B` (`disp_mod8 = 4`) — filtering player via `*(u32*)(*(ctrl + 0x10) + 0x9C) == player_ped_id`. Reads a data-driven `BB → MoVE` schema at `*(ctrl + 0x290)`: float bindings (`count = u8 @ +0x153`, `entries = +0xF0`, stride `0x3C`, current values `f32[count]` at `*(ctrl + 0x3F8)`) and int bindings (`count = u8 @ +0x154`, `entries = +0xF8`, stride `0x10`), and writes signals into three downward-packed `mvParameterBuffer`s on `player = *(ctrl + 0x280)` (`+0x18`, `+0x48`, `+0xE0`; entries at `[base + cap - used .. base + cap]`, float type `4` with `stride >= 0x14`, hash at `+0x08`, `f32` at `+0x10`).
 
 **How to run the `,` (`VK_OEM_COMMA`) Cadence MoVE Probe:**
 All modes default to `OFF` (zero code patching, zero per-frame overhead). Pressing `,` cycles:
-`OFF` → `OBSERVE` (4 Hz read-only telemetry of `bb_rate`, `bb_state`, `ctrl_state`, `effort`, `f0/f1`, `veh_type` [`8` = bicycle], `rpm`) → `SCRIPT 0.25x` → `SCRIPT 1.80x` (zero-patch direct calls to `0x00320C60`) → `HOOK 0.25x` → `HOOK 1.80x` (tests whether MoVE passes `>1.0` through or clamps at `1.0`) → `HOOK COAST` (`state = 1`) → `HOOK LIVE RPM` (`rpm <= 1.0` → `state = 1`; `rpm > 1.0` → `state = 2`, `rate = clamp(rpm / 75.0, 0.15, 2.2)`).
+`OFF` → `OBSERVE` (4 Hz read-only telemetry of `bb_rate`, `bb_state`, `ctrl_state`, `effort`, `f0/f1`, `veh_type` [`8` = bicycle], `rpm`) → `DUMP MOVE` (1-shot 2-second lock-free capture of the `[ctrl + 0x290]` schema and all `fwMoveNetworkPlayer` float signals, logged once to `ViceHook.log` as `GTBikeVI [MOVE-DUMP]`) → `HOOK COAST` (edge-triggers `0x009F03F0(ped_ptr, veh_id, 1)` when `ctrl_state != 1` and intercepts `0x0127BFE3` to test coasting while rolling) → `HOOK LIVE RPM` (fixed `CPed*` `cm` check + edge-triggered `state = 1/2`; `rpm <= 1.0` → `state = 1`; `rpm > 1.0` → `state = 2`, `rate = clamp(rpm / 75.0, 0.15, 2.2)`).
 
-Hook modes lazily allocate a single 4 KB trampoline page within ±1 GiB of the game image base, verify all 12 `[UNIQUE]` `1.0.2.1` signatures, and patch both `E8 rel32` call sites atomically via `VirtualProtect` + `AtomicU64::compare_exchange` + `FlushInstructionCache`. `__gtbikevi_unload` restores both original call sites, waits `20 ms` for in-flight frames to drain, and frees the trampoline page.
+Hook modes lazily allocate a single 4 KB trampoline page within ±1 GiB of the game image base, verify all 15 `[UNIQUE]` `1.0.2.1` signatures, and patch all 4 `E8 rel32` call sites (`0x051DB23A`, `0x0127BFE3`, `0x05268721`, `0x030A433B`) atomically via `VirtualProtect` + `AtomicU64::compare_exchange` + `FlushInstructionCache`. `__gtbikevi_unload` restores all 4 original call sites, waits `20 ms` for in-flight frames to drain, and frees the trampoline page.
+
+### 3.8 Native GPS Route Waypoint (`crates/plugin/src/route_gps.rs`)
+
+- **Verified `1.0.2.1` native:** `_0x43D5F41AED047FF0` (`SET_NEW_WAYPOINT`, wrapper RVA `0x044C3730`), signature `(x: f32, y: f32, z: f32, flags: i32) -> ()` (pass `0i32` for `flags`). Populates `WaypointManager` **Slot 0**, which drives the native minimap GPS route line.
+- **Why not `BLIP_ADD_MODIFIER`:** `MAP::BLIP_ADD_MODIFIER` (`0x40E921D099D2C9B5`) does not trigger GTA VI's Slot-0 GPS pathfinding/route line; custom pins via `mapMarkerAdd` likewise lack native road-line routing and would double-stack on top of Slot 0.
+- **Slot-0 coexistence rules (`RouteGpsController`):**
+  - Throttles `SET_NEW_WAYPOINT` updates to `> 15 m` 2D displacement to avoid per-frame blip teardown and UI event churn.
+  - Yields ownership to manual waypoints whenever Slot 0 is active without plugin ownership or moves `> 5 m` from the plugin's last placed coordinate, passing only *manual* waypoint status into `autopilot_ctrl`.
+  - Distinguishes arrival auto-clear (`0x022B3659`, player within `45 m` of Slot 0 while not exiting pause) from a manual clear in the Pause Map (`0x02325684`): arrival re-arms immediately, whereas a manual clear starts a `1.5 s` suppression grace window (`pause_active` is approximated via `!CAM::IS_GAMEPLAY_CAM_RENDERING() || !CAM::IS_SCREEN_FADED_IN()` since `IS_PAUSE_MENU_ACTIVE` is missing in `1.0.2.1`).
+  - Clears Slot 0 (`HUD::SET_WAYPOINT_OFF()`) on route teardown and `__gtbikevi_unload` **only** if Slot 0 is active and its coordinates still match the plugin's recorded waypoint within `5 m`.
 
 ---
 

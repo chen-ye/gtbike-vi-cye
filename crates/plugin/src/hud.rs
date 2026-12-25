@@ -1644,7 +1644,7 @@ fn draw_status_footer(layout: &HudLayout, y: f32, cmd: CommandPacket, override_e
     let (drive_label, drive_dot, drive_txt) = if override_enabled {
         ("BIKE CTRL", None, 0x4755_69FF)
     } else {
-        ("GAME CTRL", Some(0xF59E_0BFF), 0xF59E_0BFF)
+        ("BIKE CTRL OFF", Some(0xF59E_0BFF), 0xF59E_0BFF)
     };
     let rec_on = (cmd.flags & cmd_flags::RECORDING) != 0;
 
@@ -1784,7 +1784,7 @@ mod tests {
 
     #[test]
     fn footer_chips_fit_within_content_width() {
-        let left_candidates = [("BIKE CTRL", false), ("GAME CTRL", true)];
+        let left_candidates = [("BIKE CTRL", false), ("BIKE CTRL OFF", true)];
         let right_candidates = [("REC", true), ("IDLE", false)];
         for aspect in [16.0 / 9.0, 5120.0 / 2160.0] {
             for mode in [hud_mode::FULL, hud_mode::COMPACT] {
