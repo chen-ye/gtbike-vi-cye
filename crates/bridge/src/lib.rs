@@ -312,9 +312,32 @@ fn load_graph_into_manager(rm: &Arc<RwLock<RouteManager>>, g_dir: &Path) {
     }
 }
 
+fn resolve_deploy_mods_dir(
+    cli_mods_dir: Option<&Path>,
+    config_override: Option<&Path>,
+    no_config: bool,
+) -> Option<PathBuf> {
+    if let Some(dir) = cli_mods_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(dir.to_path_buf());
+    }
+    if no_config {
+        return None;
+    }
+    let cfg_path = config_override
+        .map(|p| storage::expand_tilde(&p.to_string_lossy()))
+        .or_else(storage::default_config_path)?;
+    storage::load_config(&cfg_path)
+        .ok()
+        .flatten()
+        .and_then(|cfg| cfg.plugin_mods_dir)
+        .map(|s| storage::expand_tilde(&s))
+}
+
 fn run_subcommand(
     command: BridgeCommand,
     embedded_asi: Option<&'static [u8]>,
+    config_override: Option<&Path>,
+    no_config: bool,
 ) -> anyhow::Result<()> {
     match command {
         BridgeCommand::Map { action } => match action {
@@ -345,10 +368,11 @@ fn run_subcommand(
         BridgeCommand::DeployPlugin { mods_dir } => {
             let Some(bytes) = embedded_asi else {
                 anyhow::bail!(
-                    "GTBikeVI.asi is not bundled in this binary. Use the GTBikeVI.exe release build or run scripts/deploy-vodka.ps1."
+                    "GTBikeVI.asi is not bundled in this binary. Use the GTBikeVI.exe release build or copy target/release/GTBikeVI.asi into VODKA's mods folder."
                 );
             };
-            let status = plugin_deploy::install_plugin(bytes, mods_dir.as_deref())?;
+            let target_dir = resolve_deploy_mods_dir(mods_dir.as_deref(), config_override, no_config);
+            let status = plugin_deploy::install_plugin(bytes, target_dir.as_deref())?;
             println!(
                 "[PLUGIN] Installed GTBikeVI.asi -> {} (status={}, vicehook_present={})",
                 status.installed_path.as_deref().unwrap_or("<unknown>"),
@@ -378,7 +402,7 @@ pub fn run_cli_with_embedded(
 ) -> anyhow::Result<()> {
     let args = Args::parse();
     if let Some(command) = args.command {
-        return run_subcommand(command, embedded_asi);
+        return run_subcommand(command, embedded_asi, args.config.as_deref(), args.no_config);
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -421,7 +445,7 @@ pub async fn run_bridge_with_embedded(
     ready_tx: Option<oneshot::Sender<SocketAddr>>,
 ) -> anyhow::Result<()> {
     if let Some(command) = args.command {
-        return run_subcommand(command, embedded_asi);
+        return run_subcommand(command, embedded_asi, args.config.as_deref(), args.no_config);
     }
 
     // E2E/simulated BLE runs stay strictly in-memory so they never read or mutate user files.
@@ -708,8 +732,13 @@ pub async fn run_bridge_with_embedded(
     let (ble_cmd_tx, mut ble_cmd_rx) = mpsc::channel::<NativeBleAction>(32);
     let (notice_tx, _) = broadcast::channel::<ServerClientNotice>(64);
     let ws_clients_count = Arc::new(AtomicUsize::new(0));
+    let initial_mods_dir = initial_control
+        .persisted
+        .plugin_mods_dir
+        .as_deref()
+        .map(PathBuf::from);
     let initial_plugin_status = if persist_enabled || embedded_asi.is_some() {
-        plugin_deploy::inspect_status(embedded_asi, None)
+        plugin_deploy::inspect_status(embedded_asi, initial_mods_dir.as_deref())
     } else {
         PluginDeployStatus::not_bundled()
     };
@@ -884,8 +913,25 @@ pub async fn run_bridge_with_embedded(
                 if updated_ctrl.persisted.min_distance_m != prev_ctrl.persisted.min_distance_m {
                     min_distance = updated_ctrl.persisted.min_distance_m;
                 }
-                if disk_cfg.apply_control_diff(&prev_ctrl, &updated_ctrl) && config_path.is_some() {
-                    config_save_due = Some(Instant::now() + CONFIG_SAVE_DEBOUNCE);
+                let mods_dir_changed =
+                    updated_ctrl.persisted.plugin_mods_dir != prev_ctrl.persisted.plugin_mods_dir;
+                if disk_cfg.apply_control_diff(&prev_ctrl, &updated_ctrl) {
+                    if let Some(ref cfg_path) = config_path {
+                        if mods_dir_changed {
+                            config_save_due = None;
+                            match storage::save_config(cfg_path, &disk_cfg) {
+                                Ok(()) => config_exists = true,
+                                Err(err) => {
+                                    eprintln!(
+                                        "\n[BRIDGE] Failed to save config ({}): {err}",
+                                        storage::contract_tilde(cfg_path)
+                                    );
+                                }
+                            }
+                        } else {
+                            config_save_due = Some(Instant::now() + CONFIG_SAVE_DEBOUNCE);
+                        }
+                    }
                 }
                 prev_ctrl = updated_ctrl;
                 ui_dirty = true;

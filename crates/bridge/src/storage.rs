@@ -732,6 +732,7 @@ mod tests {
             trainer_filter: Some("KICKR".to_string()),
             hrm_filter: Some("TICKR".to_string()),
             sterzo_filter: Some("STERZO".to_string()),
+            plugin_mods_dir: Some(r"C:\Games\vodka\mods".to_string()),
             out_dir: "~/rides".to_string(),
             min_distance_m: 120.0,
             web_addr: "127.0.0.1:48000".to_string(),
@@ -814,6 +815,19 @@ mod tests {
         disk_cfg.sanitize();
         let serialized = toml::to_string_pretty(&disk_cfg).unwrap();
         assert!(!serialized.contains("mock_"));
+        assert!(serialized.contains("plugin_mods_dir"));
+
+        // Optional plugin_mods_dir is omitted when None in both TOML and JSON.
+        let none_mods = PersistedConfig {
+            plugin_mods_dir: None,
+            ..Default::default()
+        };
+        assert!(!toml::to_string_pretty(&none_mods)
+            .unwrap()
+            .contains("plugin_mods_dir"));
+        assert!(!serde_json::to_string(&none_mods)
+            .unwrap()
+            .contains("plugin_mods_dir"));
 
         let _ = fs::remove_dir_all(&dir);
     }

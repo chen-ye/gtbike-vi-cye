@@ -30,7 +30,7 @@ Ride a Bluetooth smart trainer, heart rate monitor, and Elite Sterzo Smart steer
 
 1. Run the installer (or double-click portable `GTBikeVI.exe`) to launch in desktop mode (closes to the system tray and zeros trainer grade on quit). You can enable `Start at Windows login` in `#settings` to launch minimized to the tray.
 2. On a fresh install, set your units, weight, and FTP on the Rider Setup screen.
-3. Open `#settings` and click `Install Plugin` to copy the embedded `GTBikeVI.asi` into VODKA's `mods\` folder.
+3. Open `#settings` and click `Install Plugin` to copy the embedded `GTBikeVI.asi` into VODKA's `mods\` folder (prefers `vodka-continued` and `vodka` installs over legacy paths).
 4. Launch GTA VI, press `F11` (or open `Menu` -> `Respawn Bike` in `#ride`) to mount a bike, and pedal.
 
 ## Riding guide
@@ -97,12 +97,12 @@ Data layout:
 Requires the [Rust toolchain](https://rustup.rs/) and [Bun](https://bun.sh/) (or Node.js):
 
 ```powershell
-# Build and deploy GTBikeVI.asi + slim dev bridge (gtbikevi-bridge.exe)
-.\scripts\deploy-vodka.ps1
-
-# Or build the self-contained GTBikeVI.exe (install web/ deps first so runtime UI embeds)
+# Build GTBikeVI.asi and the self-contained GTBikeVI.exe (install web/ deps first so runtime UI embeds)
 cd web && bun install && cd ..
 cargo build --release -p gtbikevi-plugin -p gtbikevi-desktop
+
+# Install GTBikeVI.asi into VODKA's mods folder (prefers vodka-continued / vodka)
+.\target\release\GTBikeVI.exe deploy-plugin
 
 # Tests and checks
 cargo test --workspace

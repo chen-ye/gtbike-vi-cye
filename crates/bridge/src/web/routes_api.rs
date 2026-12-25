@@ -292,9 +292,18 @@ struct PluginInstallBody {
 pub(super) async fn get_plugin_status(State(state): State<WebState>) -> Json<PluginDeployStatus> {
     let embedded = state.embedded_asi;
     let tx = state.plugin_status_tx.clone();
-    let status = tokio::task::spawn_blocking(move || plugin_deploy::inspect_status(embedded, None))
-        .await
-        .unwrap_or_else(|_| tx.borrow().clone());
+    let saved_mods_dir = state
+        .control_tx
+        .borrow()
+        .persisted
+        .plugin_mods_dir
+        .as_deref()
+        .map(PathBuf::from);
+    let status = tokio::task::spawn_blocking(move || {
+        plugin_deploy::inspect_status(embedded, saved_mods_dir.as_deref())
+    })
+    .await
+    .unwrap_or_else(|_| tx.borrow().clone());
     let _ = state.plugin_status_tx.send_if_modified(|cur| {
         if *cur != status {
             *cur = status.clone();
@@ -310,15 +319,14 @@ pub(super) async fn post_plugin_install(
     State(state): State<WebState>,
     body: Bytes,
 ) -> impl IntoResponse {
-    let mods_dir = if body.iter().all(|b| b.is_ascii_whitespace()) {
+    let explicit_mods_dir = if body.iter().all(|b| b.is_ascii_whitespace()) {
         None
     } else {
         match serde_json::from_slice::<PluginInstallBody>(&body) {
             Ok(b) => b
                 .mods_dir
                 .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from),
+                .filter(|s| !s.is_empty()),
             Err(err) => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -339,12 +347,24 @@ pub(super) async fn post_plugin_install(
             .into_response();
     };
 
+    let target_mods_dir = explicit_mods_dir
+        .clone()
+        .or_else(|| state.control_tx.borrow().persisted.plugin_mods_dir.clone())
+        .map(PathBuf::from);
+
     match tokio::task::spawn_blocking(move || {
-        plugin_deploy::install_plugin(embedded, mods_dir.as_deref())
+        plugin_deploy::install_plugin(embedded, target_mods_dir.as_deref())
     })
     .await
     {
         Ok(Ok(status)) => {
+            if state.persist_enabled {
+                if let Some(dir) = explicit_mods_dir {
+                    state.control_tx.send_modify(|cur| {
+                        cur.persisted.plugin_mods_dir = Some(dir);
+                    });
+                }
+            }
             let _ = state.plugin_status_tx.send(status.clone());
             (StatusCode::OK, Json(status)).into_response()
         }

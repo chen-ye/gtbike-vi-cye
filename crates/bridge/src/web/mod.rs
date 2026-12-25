@@ -1511,6 +1511,7 @@ mod tests {
         static FAKE_ASI: &[u8] = b"FAKE-GTBIKEVI-ASI-PAYLOAD";
         let mut bundled = make_test_web_state(tmp_mods.join("map"), tmp_mods.join("out"));
         let status_rx = bundled.plugin_status_tx.subscribe();
+        let control_tx = bundled.control_tx.clone();
         bundled.embedded_asi = Some(FAKE_ASI);
 
         let app2 = build_router(PathBuf::from("nonexistent"), None, bundled);
@@ -1520,6 +1521,7 @@ mod tests {
             axum::serve(listener2, app2).await.unwrap();
         });
 
+        // Ephemeral mode (persist_enabled = false) installs without persisting plugin_mods_dir.
         let body_json = serde_json::json!({ "mods_dir": tmp_mods }).to_string();
         let (status, body) = http_req(addr2, "POST", "/api/plugin/install", Some(&body_json)).await;
         assert_eq!(status, 200);
@@ -1528,8 +1530,39 @@ mod tests {
         assert_eq!(ps.status, "up_to_date");
         assert_eq!(status_rx.borrow().status, "up_to_date");
         assert_eq!(fs::read(tmp_mods.join("GTBikeVI.asi")).unwrap(), FAKE_ASI);
+        assert_eq!(control_tx.borrow().persisted.plugin_mods_dir, None);
 
         server2.abort();
+
+        // Persistent mode saves explicit mods_dir into control state and uses it on GET /api/plugin/status.
+        let mut persisted = make_test_web_state(tmp_mods.join("map"), tmp_mods.join("out"));
+        let persisted_ctrl = persisted.control_tx.clone();
+        persisted.persist_enabled = true;
+        persisted.embedded_asi = Some(FAKE_ASI);
+        let app3 = build_router(PathBuf::from("nonexistent"), None, persisted);
+        let listener3 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let server3 = tokio::spawn(async move {
+            axum::serve(listener3, app3).await.unwrap();
+        });
+
+        let (status, _) = http_req(addr3, "POST", "/api/plugin/install", Some(&body_json)).await;
+        assert_eq!(status, 200);
+        assert_eq!(
+            persisted_ctrl.borrow().persisted.plugin_mods_dir.as_deref(),
+            Some(tmp_mods.to_string_lossy().as_ref())
+        );
+
+        let (status, body) = http_req(addr3, "GET", "/api/plugin/status", None).await;
+        assert_eq!(status, 200);
+        let ps_saved: PluginDeployStatus = serde_json::from_str(&body).unwrap();
+        assert_eq!(ps_saved.status, "up_to_date");
+        assert_eq!(
+            ps_saved.mods_dir.as_deref(),
+            Some(tmp_mods.to_string_lossy().as_ref())
+        );
+
+        server3.abort();
         let _ = fs::remove_dir_all(&tmp_mods);
     }
 

@@ -339,10 +339,11 @@
 /**
  * @typedef {Object} PluginStatus
  * @property {boolean} embedded_available
- * @property {'not_bundled' | 'missing' | 'outdated' | 'up_to_date'} status
+ * @property {'not_bundled' | 'missing' | 'outdated' | 'disabled' | 'up_to_date'} status
  * @property {string | null} [mods_dir]
  * @property {boolean} vicehook_present
  * @property {string | null} [installed_path]
+ * @property {string[]} [candidates]
  */
 
 /**
@@ -657,7 +658,7 @@ export class BridgeClient extends EventTarget {
   /**
    * Install or update the embedded GTBikeVI.asi plugin into the GTA VI mods folder.
    * @param {string} [modsDir]
-   * @returns {Promise<{ ok?: boolean; status?: PluginStatus['status']; mods_dir?: string | null; vicehook_present?: boolean; installed_path?: string | null; plugin_status?: PluginStatus; error?: string | null }>}
+   * @returns {Promise<{ ok?: boolean; status?: PluginStatus['status']; mods_dir?: string | null; vicehook_present?: boolean; installed_path?: string | null; candidates?: string[]; plugin_status?: PluginStatus; error?: string | null }>}
    */
   installPlugin(modsDir) {
     const trimmed = typeof modsDir === 'string' ? modsDir.trim() : '';

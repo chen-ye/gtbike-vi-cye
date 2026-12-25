@@ -66,6 +66,8 @@ export function renderHotkeyTable(snap) {
   `;
 }
 
+const PLUGIN_CUSTOM_DIR_VALUE = '__custom__';
+
 export class GtbSettingsView extends LitElement {
   static properties = {
     client: { attribute: false },
@@ -82,6 +84,9 @@ export class GtbSettingsView extends LitElement {
     pluginError: { state: true },
     pluginNotice: { state: true },
     pluginModsDirDraft: { state: true },
+    pluginCustomMode: { state: true },
+    pluginCardPickerOpen: { state: true },
+    pluginAdvPickerOpen: { state: true },
     autostartBusy: { state: true },
     autostartError: { state: true },
   };
@@ -122,6 +127,9 @@ export class GtbSettingsView extends LitElement {
     /** @type {string | null} */
     this.pluginNotice = null;
     this.pluginModsDirDraft = '';
+    this.pluginCustomMode = false;
+    this.pluginCardPickerOpen = false;
+    this.pluginAdvPickerOpen = false;
     this.autostartBusy = false;
     /** @type {string | null} */
     this.autostartError = null;
@@ -146,8 +154,14 @@ export class GtbSettingsView extends LitElement {
       if (snap?.remote_tunnel?.state && snap.remote_tunnel.state !== 'error') {
         this.tunnelError = null;
       }
-      if (!this.#pluginModsDirDirty && typeof snap?.plugin_status?.mods_dir === 'string') {
-        this.pluginModsDirDraft = snap.plugin_status.mods_dir;
+      if (!this.#pluginModsDirDirty && snap?.plugin_status) {
+        const ps = snap.plugin_status;
+        if (typeof ps.mods_dir === 'string' && ps.mods_dir.trim()) {
+          this.pluginModsDirDraft = ps.mods_dir;
+        } else {
+          const candidates = this.#pluginCandidates(ps);
+          this.pluginModsDirDraft = candidates[0] ?? '';
+        }
       }
     }
   }
@@ -262,12 +276,33 @@ export class GtbSettingsView extends LitElement {
     this.webbt?.disconnect(sensor);
   }
 
+  /** @param {PluginStatus | undefined} ps @returns {string[]} */
+  #pluginCandidates(ps) {
+    if (!Array.isArray(ps?.candidates)) return [];
+    /** @type {string[]} */
+    const out = [];
+    for (const c of ps.candidates) {
+      const trimmed = typeof c === 'string' ? c.trim() : '';
+      if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+    }
+    return out;
+  }
+
+  /** @param {PluginStatus | undefined} ps @returns {string} */
+  #resolvedPluginModsDir(ps) {
+    const draft = this.pluginModsDirDraft.trim();
+    if (this.pluginCustomMode) return draft;
+    if (draft) return draft;
+    if (typeof ps?.mods_dir === 'string' && ps.mods_dir.trim()) return ps.mods_dir.trim();
+    return this.#pluginCandidates(ps)[0] ?? '';
+  }
+
   async #installPlugin() {
     if (this.pluginBusy || !this.client) return;
     this.pluginBusy = true;
     this.pluginError = null;
     this.pluginNotice = null;
-    const modsDir = this.pluginModsDirDraft.trim();
+    const modsDir = this.#resolvedPluginModsDir(this.snapshot?.plugin_status);
     try {
       const res = await this.client.installPlugin(modsDir || undefined);
       if (res?.error) {
@@ -296,6 +331,7 @@ export class GtbSettingsView extends LitElement {
           ...(res.mods_dir !== undefined ? { mods_dir: res.mods_dir } : {}),
           ...(res.installed_path !== undefined ? { installed_path: res.installed_path } : {}),
           ...(res.vicehook_present !== undefined ? { vicehook_present: res.vicehook_present } : {}),
+          ...(res.candidates !== undefined ? { candidates: res.candidates } : {}),
         };
         this.dispatchEvent(
           new CustomEvent('gtb-plugin-status', {
@@ -306,6 +342,10 @@ export class GtbSettingsView extends LitElement {
         );
       }
       const dest = res?.installed_path || nextStatus?.installed_path || modsDir;
+      this.#pluginModsDirDirty = false;
+      this.pluginCustomMode = false;
+      this.pluginCardPickerOpen = false;
+      this.pluginAdvPickerOpen = false;
       this.pluginNotice = dest ? `Installed to ${dest}` : 'Plugin installed.';
     } catch (err) {
       this.pluginError = err instanceof Error ? err.message : 'Plugin install failed.';
@@ -1297,13 +1337,113 @@ export class GtbSettingsView extends LitElement {
     }
   }
 
+  /**
+   * Render a compact `<select>` of detected mods folders + "Custom path…" text input.
+   * @param {PluginStatus | undefined} ps
+   * @param {{ idPrefix: string; testIdPrefix: string; showVicehookNote?: boolean }} opts
+   */
+  #renderPluginFolderPicker(ps, opts) {
+    const candidates = this.#pluginCandidates(ps);
+    const draft = this.pluginModsDirDraft;
+    const isCustom =
+      this.pluginCustomMode ||
+      candidates.length === 0 ||
+      (draft.trim().length > 0 && !candidates.includes(draft));
+    const selectVal = isCustom
+      ? PLUGIN_CUSTOM_DIR_VALUE
+      : candidates.includes(draft)
+        ? draft
+        : (candidates[0] ?? PLUGIN_CUSTOM_DIR_VALUE);
+    const vicehookMissing = opts.showVicehookNote && ps?.vicehook_present === false;
+    const showNote = Boolean(
+      opts.showVicehookNote && (vicehookMissing || this.#pluginModsDirDirty),
+    );
+    const warningId = `${opts.idPrefix}-vicehook-warning`;
+
+    return html`
+      <div class="plugin-folder-picker">
+        <select
+          id="${opts.idPrefix}-mods-select"
+          class="plugin-mods-select"
+          data-testid="${opts.testIdPrefix}select-plugin-mods-dir"
+          aria-label="GTA VI mods folder"
+          .value=${selectVal}
+          @change=${(/** @type {Event} */ e) => {
+            const val = /** @type {HTMLSelectElement} */ (e.currentTarget).value;
+            this.#pluginModsDirDirty = true;
+            if (val === PLUGIN_CUSTOM_DIR_VALUE) {
+              this.pluginCustomMode = true;
+            } else {
+              this.pluginCustomMode = false;
+              this.pluginModsDirDraft = val;
+            }
+          }}
+        >
+          ${candidates.map(
+            (dir) => html`<option value=${dir} ?selected=${selectVal === dir}>${dir}</option>`,
+          )}
+          <option
+            value=${PLUGIN_CUSTOM_DIR_VALUE}
+            ?selected=${selectVal === PLUGIN_CUSTOM_DIR_VALUE}
+          >
+            Custom path…
+          </option>
+        </select>
+        ${
+          isCustom
+            ? html`
+                <input
+                  id="${opts.idPrefix}-mods-dir"
+                  type="text"
+                  class="plugin-mods-input"
+                  data-testid="${opts.testIdPrefix}input-plugin-mods-dir"
+                  placeholder="Path to GTA VI mods folder"
+                  aria-describedby=${showNote ? warningId : nothing}
+                  .value=${draft}
+                  @input=${(/** @type {Event} */ e) => {
+                    this.#pluginModsDirDirty = true;
+                    this.pluginCustomMode = true;
+                    this.pluginModsDirDraft = /** @type {HTMLInputElement} */ (
+                      e.currentTarget
+                    ).value;
+                  }}
+                />
+              `
+            : null
+        }
+        ${
+          showNote
+            ? html`<p
+                id=${warningId}
+                class="plugin-vicehook-warning"
+                role="status"
+                data-testid="plugin-vicehook-warning"
+              >
+                ${
+                  this.#pluginModsDirDirty
+                    ? 'Path edited. Click Install Plugin to verify and install.'
+                    : 'ViceHook.dll not found in this folder. Verify your VODKA mods path or install ViceHook first.'
+                }
+              </p>`
+            : null
+        }
+      </div>
+    `;
+  }
+
   /** @param {UiSnapshot | null} snap */
   #renderPluginDeployCard(snap) {
     const ps = snap?.plugin_status;
+    const embedded = ps?.embedded_available === true;
+    const status = ps?.status;
+    const candidates = this.#pluginCandidates(ps);
+    const hasMultipleCandidates = candidates.length > 1;
     const needsAction = Boolean(
-      ps?.embedded_available === true && (ps.status === 'missing' || ps.status === 'outdated'),
+      embedded && (status === 'missing' || status === 'outdated' || status === 'disabled'),
     );
-    if (!needsAction) {
+    const showMultiFolderCard = Boolean(embedded && hasMultipleCandidates);
+
+    if (!needsAction && !showMultiFolderCard) {
       if (this.pluginNotice) {
         return html`
           <section
@@ -1322,13 +1462,36 @@ export class GtbSettingsView extends LitElement {
       return null;
     }
 
-    const isOutdated = ps?.status === 'outdated';
-    const tokenLabel = isOutdated ? 'UPDATE AVAILABLE' : 'NOT INSTALLED';
+    const isOutdated = status === 'outdated';
+    const isDisabled = status === 'disabled';
+    const isUpToDate = status === 'up_to_date';
+    const tokenLabel = isDisabled
+      ? 'DISABLED'
+      : isOutdated
+        ? 'UPDATE AVAILABLE'
+        : isUpToDate
+          ? 'UP TO DATE'
+          : 'NOT INSTALLED';
+    const tokenTone = isDisabled ? 'is-nominal' : isUpToDate ? 'is-ok' : 'is-warn';
     const btnLabel = this.pluginBusy
       ? 'Installing…'
       : isOutdated
         ? 'Update Plugin'
-        : 'Install Plugin';
+        : isUpToDate
+          ? 'Install'
+          : 'Install Plugin';
+    const btnPrimary = !isDisabled && !isUpToDate;
+    const subText = isDisabled
+      ? 'GTBikeVI.asi is installed in a disabled state.'
+      : isOutdated
+        ? 'A newer embedded GTBikeVI.asi build is available for GTA VI.'
+        : isUpToDate
+          ? 'Multiple GTA VI mods folders detected. Choose where to install GTBikeVI.asi.'
+          : 'Deploy the embedded GTBikeVI.asi plugin into your GTA VI mods folder.';
+
+    const showPicker = hasMultipleCandidates || this.pluginCardPickerOpen;
+    const showDirectInput = !showPicker && !isDisabled && !isUpToDate;
+    const showChangeToggle = !hasMultipleCandidates && (isDisabled || candidates.length === 1);
     const vicehookMissing = ps?.vicehook_present === false;
     const showPluginPathNote = vicehookMissing || this.#pluginModsDirDirty;
     const modsDirVal = this.pluginModsDirDraft;
@@ -1343,63 +1506,145 @@ export class GtbSettingsView extends LitElement {
           <div class="panel-title-group">
             <div class="panel-title-line">
               <h2>Game Plugin</h2>
-              <span class="status-token is-warn" data-testid="plugin-status-token">
+              <span class="status-token ${tokenTone}" data-testid="plugin-status-token">
                 ${tokenLabel}
               </span>
             </div>
-            <span class="panel-sub">
-              ${
-                isOutdated
-                  ? 'A newer embedded GTBikeVI.asi build is available for GTA VI.'
-                  : 'Deploy the embedded GTBikeVI.asi plugin into your GTA VI mods folder.'
-              }
-            </span>
+            <span class="panel-sub">${subText}</span>
           </div>
         </div>
 
-        <div class="control-row">
-          <label for="plugin-mods-dir">Mods Folder</label>
-          <input
-            id="plugin-mods-dir"
-            type="text"
-            class="plugin-mods-input"
-            data-testid="input-plugin-mods-dir"
-            placeholder="Path to GTA VI mods folder"
-            aria-describedby=${showPluginPathNote ? 'plugin-vicehook-warning' : nothing}
-            .value=${modsDirVal}
-            @input=${(/** @type {Event} */ e) => {
-              this.#pluginModsDirDirty = true;
-              this.pluginModsDirDraft = /** @type {HTMLInputElement} */ (e.currentTarget).value;
-            }}
-          />
-          ${
-            showPluginPathNote
-              ? html`<p
-                  id="plugin-vicehook-warning"
-                  class="plugin-vicehook-warning"
-                  role="status"
-                  data-testid="plugin-vicehook-warning"
-                >
-                  ${
-                    this.#pluginModsDirDirty
-                      ? 'Path edited. Click Install Plugin to verify and install.'
-                      : 'ViceHook.dll not found in this folder. Verify your VODKA mods path or install ViceHook first.'
-                  }
-                </p>`
+        ${
+          isDisabled
+            ? html`<p class="control-caption plugin-disabled-note" data-testid="plugin-disabled-note">
+                GTBikeVI.asi is disabled (<code>.off</code> / <code>.disabled</code>) in your launcher.
+              </p>`
+            : null
+        }
+
+        ${
+          showPicker
+            ? html`
+                <div class="control-row">
+                  <div class="plugin-folder-label-row">
+                    <label for="plugin-mods-select">Mods Folder</label>
+                    ${
+                      !hasMultipleCandidates
+                        ? html`
+                            <button
+                              type="button"
+                              class="plugin-change-toggle"
+                              data-testid="btn-change-plugin-folder"
+                              @click=${() => {
+                                this.pluginCardPickerOpen = false;
+                                this.pluginCustomMode = false;
+                              }}
+                            >
+                              Cancel
+                            </button>
+                          `
+                        : null
+                    }
+                  </div>
+                  ${this.#renderPluginFolderPicker(ps, {
+                    idPrefix: 'plugin',
+                    testIdPrefix: '',
+                    showVicehookNote: !isUpToDate,
+                  })}
+                </div>
+              `
+            : showDirectInput
+              ? html`
+                  <div class="control-row">
+                    <div class="plugin-folder-label-row">
+                      <label for="plugin-mods-dir">Mods Folder</label>
+                      ${
+                        showChangeToggle
+                          ? html`
+                              <button
+                                type="button"
+                                class="plugin-change-toggle"
+                                data-testid="btn-change-plugin-folder"
+                                @click=${() => {
+                                  this.pluginCardPickerOpen = true;
+                                }}
+                              >
+                                Change folder
+                              </button>
+                            `
+                          : null
+                      }
+                    </div>
+                    <input
+                      id="plugin-mods-dir"
+                      type="text"
+                      class="plugin-mods-input"
+                      data-testid="input-plugin-mods-dir"
+                      placeholder="Path to GTA VI mods folder"
+                      aria-describedby=${showPluginPathNote ? 'plugin-vicehook-warning' : nothing}
+                      .value=${modsDirVal}
+                      @input=${(/** @type {Event} */ e) => {
+                        this.#pluginModsDirDirty = true;
+                        this.pluginModsDirDraft = /** @type {HTMLInputElement} */ (
+                          e.currentTarget
+                        ).value;
+                      }}
+                    />
+                    ${
+                      showPluginPathNote
+                        ? html`<p
+                            id="plugin-vicehook-warning"
+                            class="plugin-vicehook-warning"
+                            role="status"
+                            data-testid="plugin-vicehook-warning"
+                          >
+                            ${
+                              this.#pluginModsDirDirty
+                                ? 'Path edited. Click Install Plugin to verify and install.'
+                                : 'ViceHook.dll not found in this folder. Verify your VODKA mods path or install ViceHook first.'
+                            }
+                          </p>`
+                        : null
+                    }
+                  </div>
+                `
               : null
-          }
-        </div>
+        }
+
+        ${
+          this.pluginNotice && showMultiFolderCard
+            ? html`<p class="sensor-notice" role="status" data-testid="plugin-deploy-notice">
+                ${this.pluginNotice}
+              </p>`
+            : null
+        }
 
         <div class="plugin-deploy-actions">
           <button
             type="button"
-            class="keycap primary settings-plugin-btn"
+            class="keycap ${btnPrimary ? 'primary' : ''} settings-plugin-btn"
             data-testid="btn-install-plugin"
             ?disabled=${this.pluginBusy}
             @click=${() => void this.#installPlugin()}
           >
             ${btnLabel}
           </button>
+          ${
+            !showPicker && !showDirectInput && showChangeToggle
+              ? html`
+                  <button
+                    type="button"
+                    class="keycap compact"
+                    data-testid="btn-change-plugin-folder"
+                    @click=${() => {
+                      this.pluginCardPickerOpen = true;
+                    }}
+                  >
+                    Change folder
+                  </button>
+                `
+              : null
+          }
         </div>
       </section>
     `;
@@ -1587,10 +1832,15 @@ export class GtbSettingsView extends LitElement {
       });
     }
     const ps = snap?.plugin_status;
+    const hasMultipleCandidates = this.#pluginCandidates(ps).length > 1;
     const pluginNeedsAction = Boolean(
-      ps?.embedded_available === true && (ps.status === 'missing' || ps.status === 'outdated'),
+      ps?.embedded_available === true &&
+        (ps.status === 'missing' || ps.status === 'outdated' || ps.status === 'disabled'),
     );
-    if (pluginNeedsAction && this.pluginError) {
+    const cardShowsNotice = Boolean(
+      this.pluginNotice && (!pluginNeedsAction || hasMultipleCandidates),
+    );
+    if (this.pluginError) {
       toasts.push({
         id: 'plugin-err',
         tone: 'err',
@@ -1601,7 +1851,7 @@ export class GtbSettingsView extends LitElement {
         },
       });
     }
-    if (pluginNeedsAction && this.pluginNotice) {
+    if (this.pluginNotice && !cardShowsNotice) {
       toasts.push({
         id: 'plugin-notice',
         tone: 'ok',
@@ -2148,6 +2398,57 @@ export class GtbSettingsView extends LitElement {
                 </div>
               </div>
             </div>
+
+            ${
+              snap?.plugin_status?.embedded_available === true
+                ? html`
+                    <div class="settings-advanced-group" data-testid="adv-plugin-folder-group">
+                      <h3>Game Plugin Folder</h3>
+                      <div class="settings-plugin-adv-row">
+                        <span class="settings-plugin-adv-path" data-testid="adv-plugin-mods-path">
+                          ${snap.plugin_status.mods_dir || 'Not detected'}
+                        </span>
+                        <button
+                          type="button"
+                          class="keycap compact"
+                          data-testid="btn-adv-change-plugin-folder"
+                          @click=${() => {
+                            this.pluginAdvPickerOpen = !this.pluginAdvPickerOpen;
+                            if (!this.pluginAdvPickerOpen) {
+                              this.pluginCustomMode = false;
+                            }
+                          }}
+                        >
+                          ${this.pluginAdvPickerOpen ? 'Cancel' : 'Change folder'}
+                        </button>
+                      </div>
+                      ${
+                        this.pluginAdvPickerOpen
+                          ? html`
+                              <div class="settings-plugin-adv-picker">
+                                ${this.#renderPluginFolderPicker(snap.plugin_status, {
+                                  idPrefix: 'adv-plugin',
+                                  testIdPrefix: 'adv-',
+                                })}
+                                <div class="plugin-deploy-actions">
+                                  <button
+                                    type="button"
+                                    class="keycap compact primary"
+                                    data-testid="btn-adv-install-plugin"
+                                    ?disabled=${this.pluginBusy}
+                                    @click=${() => void this.#installPlugin()}
+                                  >
+                                    ${this.pluginBusy ? 'Installing…' : 'Install'}
+                                  </button>
+                                </div>
+                              </div>
+                            `
+                          : null
+                      }
+                    </div>
+                  `
+                : null
+            }
 
             <div class="settings-advanced-group">
               <h3>Bridge Server</h3>

@@ -218,6 +218,8 @@ pub struct PersistedConfig {
     pub trainer_filter: Option<String>,
     pub hrm_filter: Option<String>,
     pub sterzo_filter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plugin_mods_dir: Option<String>,
     pub out_dir: String,
     pub min_distance_m: f32,
     pub web_addr: String,
@@ -242,6 +244,7 @@ impl Default for PersistedConfig {
             trainer_filter: None,
             hrm_filter: None,
             sterzo_filter: None,
+            plugin_mods_dir: None,
             out_dir: "recordings".to_string(),
             min_distance_m: 50.0,
             web_addr: DEFAULT_WEB_ADDR.to_string(),
@@ -292,6 +295,7 @@ impl PersistedConfig {
         sanitize_filter(&mut self.trainer_filter);
         sanitize_filter(&mut self.hrm_filter);
         sanitize_filter(&mut self.sterzo_filter);
+        sanitize_filter(&mut self.plugin_mods_dir);
     }
 
     /// Apply explicit CLI overrides (`default < config.toml < CLI`) and sanitize.
@@ -391,6 +395,9 @@ impl PersistedConfig {
         }
         if n.sterzo_filter != p.sterzo_filter {
             self.sterzo_filter = n.sterzo_filter.clone();
+        }
+        if n.plugin_mods_dir != p.plugin_mods_dir {
+            self.plugin_mods_dir = n.plugin_mods_dir.clone();
         }
         if n.out_dir != p.out_dir {
             self.out_dir = n.out_dir.clone();

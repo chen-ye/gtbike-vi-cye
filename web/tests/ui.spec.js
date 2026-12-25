@@ -2150,7 +2150,7 @@ test('settings Remote Phone Access toggles quick tunnel and renders QR code and 
 test('settings Game Plugin inline deploy card shows when missing and stays silent when up_to_date', async ({
   page,
 }) => {
-  /** @type {{ embedded_available: boolean; status: 'not_bundled' | 'missing' | 'outdated' | 'up_to_date'; mods_dir: string | null; vicehook_present: boolean; installed_path: string | null }} */
+  /** @type {{ embedded_available: boolean; status: 'not_bundled' | 'missing' | 'outdated' | 'disabled' | 'up_to_date'; mods_dir: string | null; vicehook_present: boolean; installed_path: string | null; candidates?: string[] }} */
   let pluginStatus = {
     embedded_available: true,
     status: 'missing',
@@ -2240,6 +2240,129 @@ test('settings Game Plugin inline deploy card shows when missing and stays silen
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
   await expect(page.getByTestId('plugin-deploy-card')).toHaveCount(0);
   await expect(page.getByTestId('plugin-deploy-success')).toHaveCount(0);
+});
+
+test('settings Game Plugin multiple candidates selector, disabled note, and Advanced folder switch', async ({
+  page,
+}) => {
+  const dirA = 'C:\\VODKA-A\\mods';
+  const dirB = 'D:\\VODKA-B\\mods';
+  const customDir = 'E:\\Custom\\mods';
+
+  /** @type {{ embedded_available: boolean; status: 'not_bundled' | 'missing' | 'outdated' | 'disabled' | 'up_to_date'; mods_dir: string | null; vicehook_present: boolean; installed_path: string | null; candidates?: string[] }} */
+  let pluginStatus = {
+    embedded_available: true,
+    status: 'missing',
+    mods_dir: dirA,
+    vicehook_present: true,
+    installed_path: null,
+    candidates: [dirA, dirB],
+  };
+  /** @type {Array<{ mods_dir?: string }>} */
+  const installBodies = [];
+
+  await page.route('**/api/plugin/install', async (route) => {
+    const body = route.request().postDataJSON() ?? {};
+    installBodies.push(body);
+    const destDir = body.mods_dir || pluginStatus.mods_dir || '';
+    pluginStatus = {
+      ...pluginStatus,
+      status: 'up_to_date',
+      mods_dir: destDir,
+      vicehook_present: true,
+      installed_path: `${destDir}\\GTBikeVI.asi`,
+    };
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        ok: true,
+        ...pluginStatus,
+      }),
+    });
+  });
+
+  await page.routeWebSocket('**/ws', (ws) => {
+    const server = ws.connectToServer();
+    server.onMessage((msg) => {
+      if (typeof msg === 'string') {
+        try {
+          const parsed = JSON.parse(msg);
+          if (parsed?.type !== 'welcome' && parsed?.type !== 'sensor_released') {
+            parsed.plugin_status = pluginStatus;
+            ws.send(JSON.stringify(parsed));
+            return;
+          }
+        } catch {
+          // Pass through unmodified.
+        }
+      }
+      ws.send(msg);
+    });
+  });
+
+  // 1. Multiple candidates render a <select> and send the chosen mods_dir.
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/#settings');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  const select = page.getByTestId('select-plugin-mods-dir');
+  await expect(select).toBeVisible();
+  await expect(select).toHaveValue(dirA);
+  await expect(page.getByTestId('input-plugin-mods-dir')).toHaveCount(0);
+
+  await select.selectOption(dirB);
+  await page.getByTestId('btn-install-plugin').click();
+  await expect.poll(() => installBodies.length).toBe(1);
+  expect(installBodies[0]).toEqual({ mods_dir: dirB });
+
+  // 2. Disabled status renders quiet note (.off/.disabled) with normal Install Plugin button.
+  pluginStatus = {
+    embedded_available: true,
+    status: 'disabled',
+    mods_dir: dirA,
+    vicehook_present: true,
+    installed_path: null,
+    candidates: [dirA],
+  };
+  await page.reload();
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('plugin-status-token')).toHaveText('DISABLED');
+  await expect(page.getByTestId('plugin-disabled-note')).toContainText('.off');
+  await expect(page.getByTestId('plugin-disabled-note')).toContainText('.disabled');
+  await expect(page.getByTestId('btn-install-plugin')).toHaveText('Install Plugin');
+  await expect(page.getByTestId('btn-install-plugin')).not.toHaveClass(/primary/);
+  await expect(page.getByTestId('select-plugin-mods-dir')).toHaveCount(0);
+
+  // Clicking "Change folder" reveals the <select> + Custom path input.
+  await page.getByTestId('btn-change-plugin-folder').click();
+  await expect(page.getByTestId('select-plugin-mods-dir')).toBeVisible();
+  await page.getByTestId('select-plugin-mods-dir').selectOption('__custom__');
+  await page.getByTestId('input-plugin-mods-dir').fill(customDir);
+  await page.getByTestId('btn-install-plugin').click();
+  await expect.poll(() => installBodies.length).toBe(2);
+  expect(installBodies[1]).toEqual({ mods_dir: customDir });
+
+  // 3. Single candidate + up_to_date is silent on main card, but switchable in Advanced.
+  pluginStatus = {
+    embedded_available: true,
+    status: 'up_to_date',
+    mods_dir: dirA,
+    vicehook_present: true,
+    installed_path: `${dirA}\\GTBikeVI.asi`,
+    candidates: [dirA],
+  };
+  await page.reload();
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('plugin-deploy-card')).toHaveCount(0);
+
+  await page.getByTestId('settings-advanced').locator('summary').click();
+  await expect(page.getByTestId('adv-plugin-mods-path')).toHaveText(dirA);
+  await page.getByTestId('btn-adv-change-plugin-folder').click();
+  await page.getByTestId('adv-select-plugin-mods-dir').selectOption('__custom__');
+  await page.getByTestId('adv-input-plugin-mods-dir').fill(customDir);
+  await page.getByTestId('btn-adv-install-plugin').click();
+  await expect.poll(() => installBodies.length).toBe(3);
+  expect(installBodies[2]).toEqual({ mods_dir: customDir });
 });
 
 test('Routes regions, shields attribution, Landmarks toggle lazy-fetch, popover, and Add to Route', async ({
@@ -2989,6 +3112,7 @@ test('Routes collapsible Routing controls snap/save options and Elevation Profil
   await expect.poll(() => saveBodies.length).toBe(1);
   expect(saveBodies[0].routing.surface_preference).toBe('prefer_paved');
   expect(saveBodies[0].routing.highway_penalty).toBe(3.5);
+  await expect(page.getByTestId('routes-view-bar')).toBeVisible();
 
   await page.reload();
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
