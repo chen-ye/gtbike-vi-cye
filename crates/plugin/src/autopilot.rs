@@ -21,6 +21,39 @@ pub const AI_CRUISE_MPS: f32 = 20.0;
 
 const ROUTE_SNAP_MAX_DIST_M: f32 = 1.5;
 const ROUTE_SNAP_TTL: Duration = Duration::from_millis(500);
+const COM_ASSIST_VEL_ALIGN_MIN_MPS: f32 = 2.0;
+const COM_ASSIST_YAW_FULL_RAD_S: f32 = 0.05;
+const COM_ASSIST_YAW_ZERO_RAD_S: f32 = 0.12;
+const COM_ASSIST_LEAN_FULL_DEG: f32 = 4.0;
+const COM_ASSIST_LEAN_ZERO_DEG: f32 = 9.0;
+
+/// Hash for `ENTITY::GET_ENTITY_SPEED_VECTOR(Entity, bool relative) -> Vector3`.
+/// Called via `vicehook::invoke` because the generated wrapper in `vicehook::natives::ENTITY`
+/// types `p0` as `Vector3` instead of `Entity`.
+const NATIVE_GET_ENTITY_SPEED_VECTOR: u64 = 0x95BE_623A_0D24_F67E;
+
+fn get_entity_speed_vector(veh: Entity, relative: bool) -> Vector3 {
+    unsafe { vicehook::invoke::<Vector3>(NATIVE_GET_ENTITY_SPEED_VECTOR, &[&veh, &relative]) }
+}
+
+fn unit_vec3(v: Vector3) -> Option<Vector3> {
+    if !(v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) {
+        return None;
+    }
+    let mag = (v.x * v.x + v.y * v.y + v.z * v.z).sqrt();
+    if mag.is_finite() && mag > 1e-4 {
+        Some(Vector3::new(v.x / mag, v.y / mag, v.z / mag))
+    } else {
+        None
+    }
+}
+
+fn linear_taper(value: f32, full: f32, zero: f32) -> f32 {
+    if !value.is_finite() {
+        return 0.0;
+    }
+    ((zero - value) / (zero - full)).clamp(0.0, 1.0)
+}
 
 static APPLIED_SPEED_CAP_VEH: Mutex<Option<Entity>> = Mutex::new(None);
 
@@ -182,6 +215,8 @@ pub struct SpeedControlInput {
     pub actual_speed_mps: f32,
     pub smoothed_grade: f32,
     pub smoothed_yaw_rate: f32,
+    pub raw_yaw_rate: f32,
+    pub roll_deg: f32,
     pub smoothed_accel: f32,
     pub in_air: bool,
     pub in_water: bool,
@@ -239,12 +274,23 @@ pub fn compute_speed_control(inp: &SpeedControlInput) -> SpeedControlDecision {
             }
 
             let speed_err = inp.target_speed_mps - inp.actual_speed_mps;
-            let want_assist = !ai_turning
+            let yaw_mag = if inp.smoothed_yaw_rate.is_finite() && inp.raw_yaw_rate.is_finite() {
+                inp.smoothed_yaw_rate.abs().max(inp.raw_yaw_rate.abs())
+            } else {
+                f32::NAN
+            };
+            let yaw_factor = linear_taper(yaw_mag, COM_ASSIST_YAW_FULL_RAD_S, COM_ASSIST_YAW_ZERO_RAD_S);
+            let lean_factor = linear_taper(
+                inp.roll_deg.abs(),
+                COM_ASSIST_LEAN_FULL_DEG,
+                COM_ASSIST_LEAN_ZERO_DEG,
+            );
+            let want_assist = !ai_slowing
                 && !ai_braking
                 && inp.brake <= 0.05
                 && (inp.power_w > 5.0 || inp.smoothed_grade < -1.5);
-            com_assist_accel = if want_assist && speed_err > 0.6 {
-                ((speed_err - 0.6) * 1.2).clamp(0.0, 2.2)
+            com_assist_accel = if want_assist && speed_err > 0.8 {
+                ((speed_err - 0.8) * 0.9).clamp(0.0, 1.5) * yaw_factor * lean_factor
             } else if !inp.speed_cap_ok && speed_err < -0.5 {
                 (speed_err * 3.0).clamp(-6.0, 0.0)
             } else {
@@ -548,6 +594,8 @@ pub struct AutopilotFrame<'a> {
     pub actual_speed_mps: f32,
     pub smoothed_grade: f32,
     pub smoothed_yaw_rate: f32,
+    pub raw_yaw_rate: f32,
+    pub roll_deg: f32,
     pub smoothed_accel: f32,
 }
 
@@ -896,6 +944,8 @@ impl AutopilotController {
             actual_speed_mps: frame.actual_speed_mps,
             smoothed_grade: frame.smoothed_grade,
             smoothed_yaw_rate: frame.smoothed_yaw_rate,
+            raw_yaw_rate: frame.raw_yaw_rate,
+            roll_deg: frame.roll_deg,
             smoothed_accel: frame.smoothed_accel,
             in_air: frame.in_air,
             in_water: frame.in_water,
@@ -925,12 +975,17 @@ impl AutopilotController {
                 }
                 ai.ai_slowing = decision.ai_slowing;
                 if decision.com_assist_accel != 0.0 {
-                    let fwd = ENTITY::GET_ENTITY_FORWARD_VECTOR(frame.veh);
+                    let dir = if frame.actual_speed_mps > COM_ASSIST_VEL_ALIGN_MIN_MPS {
+                        let vel = get_entity_speed_vector(frame.veh, false);
+                        unit_vec3(vel).unwrap_or_else(|| ENTITY::GET_ENTITY_FORWARD_VECTOR(frame.veh))
+                    } else {
+                        ENTITY::GET_ENTITY_FORWARD_VECTOR(frame.veh)
+                    };
                     let a = decision.com_assist_accel;
                     ENTITY::APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS(
                         frame.veh,
                         1,
-                        Vector3::new(fwd.x * a, fwd.y * a, fwd.z * a),
+                        Vector3::new(dir.x * a, dir.y * a, dir.z * a),
                         false,
                         false,
                         true,
@@ -947,22 +1002,26 @@ impl AutopilotController {
                     if let Some((rn, rhdg)) = snap_to_road(pos) {
                         let dist = (px - rn.x).hypot(py - rn.y);
                         vicehook::log(&format!(
-                            "GTBikeVI: auto [native_ai] pos=({px:.1},{py:.1}) hdg={hdg:.2} spd={:.1}/{:.1} cruise={cruise:.1} cap_ok={} yaw={:+.2} dv={:+.2} assist={:+.2} slow={} on_road={on_road} road_dist={dist:.1}m rhdg={rhdg:.2}",
+                            "GTBikeVI: auto [native_ai] pos=({px:.1},{py:.1}) hdg={hdg:.2} spd={:.1}/{:.1} cruise={cruise:.1} cap_ok={} yaw={:+.2} raw_yaw={:+.2} roll={:+.1} dv={:+.2} assist={:+.2} slow={} on_road={on_road} road_dist={dist:.1}m rhdg={rhdg:.2}",
                             frame.actual_speed_mps,
                             cmd.target_speed_mps,
                             ai.speed_cap_ok,
                             frame.smoothed_yaw_rate,
+                            frame.raw_yaw_rate,
+                            frame.roll_deg,
                             frame.smoothed_accel,
                             decision.com_assist_accel,
                             decision.ai_slowing,
                         ));
                     } else {
                         vicehook::log(&format!(
-                            "GTBikeVI: auto [native_ai] pos=({px:.1},{py:.1}) hdg={hdg:.2} spd={:.1}/{:.1} cruise={cruise:.1} cap_ok={} yaw={:+.2} dv={:+.2} assist={:+.2} slow={} on_road={on_road} road=none",
+                            "GTBikeVI: auto [native_ai] pos=({px:.1},{py:.1}) hdg={hdg:.2} spd={:.1}/{:.1} cruise={cruise:.1} cap_ok={} yaw={:+.2} raw_yaw={:+.2} roll={:+.1} dv={:+.2} assist={:+.2} slow={} on_road={on_road} road=none",
                             frame.actual_speed_mps,
                             cmd.target_speed_mps,
                             ai.speed_cap_ok,
                             frame.smoothed_yaw_rate,
+                            frame.raw_yaw_rate,
+                            frame.roll_deg,
                             frame.smoothed_accel,
                             decision.com_assist_accel,
                             decision.ai_slowing,
@@ -1018,6 +1077,8 @@ mod tests {
             actual_speed_mps: 8.0,
             smoothed_grade: 0.0,
             smoothed_yaw_rate: 0.0,
+            raw_yaw_rate: 0.0,
+            roll_deg: 0.0,
             smoothed_accel: 0.0,
             in_air: false,
             in_water: false,
@@ -1159,6 +1220,88 @@ mod tests {
         assert_eq!(ctrl.mode().kind(), ModeKind::Idle);
         assert!(ctrl.cached_route_snap.is_none());
         assert!(!ctrl.applied_steer_bias);
+    }
+
+    #[test]
+    fn native_ai_com_assist_yaw_lean_taper_and_slowing_gate() {
+        // Straight & upright with speed_err = 2.0 -> ((2.0 - 0.8) * 0.9) = 1.08 m/s^2.
+        let base = compute_speed_control(&base_speed_input());
+        assert!((base.com_assist_accel - 1.08).abs() < 1e-4);
+        assert!(!base.ai_slowing);
+
+        // Threshold deadband (speed_err <= 0.8) and gentle peak clamp (1.5).
+        let mut small_err = base_speed_input();
+        small_err.actual_speed_mps = 9.25;
+        assert_eq!(compute_speed_control(&small_err).com_assist_accel, 0.0);
+
+        let mut large_err = base_speed_input();
+        large_err.actual_speed_mps = 4.0;
+        assert!((compute_speed_control(&large_err).com_assist_accel - 1.5).abs() < 1e-4);
+
+        // Small yaw (<= 0.05 rad/s) and small roll (<= 4.0 deg) keep full assist.
+        let mut slight = base_speed_input();
+        slight.smoothed_yaw_rate = 0.05;
+        slight.roll_deg = -4.0;
+        assert!((compute_speed_control(&slight).com_assist_accel - base.com_assist_accel).abs() < 1e-4);
+
+        // Sweeping curve (0.14 rad/s, below old 0.22 cutoff) suppresses assist via either yaw signal.
+        let mut sweep_smooth = base_speed_input();
+        sweep_smooth.smoothed_yaw_rate = 0.14;
+        let dec = compute_speed_control(&sweep_smooth);
+        assert_eq!(dec.com_assist_accel, 0.0);
+        assert!(!dec.ai_slowing);
+
+        let mut sweep_raw = base_speed_input();
+        sweep_raw.raw_yaw_rate = -0.14;
+        assert_eq!(compute_speed_control(&sweep_raw).com_assist_accel, 0.0);
+
+        // Leaned bike (10 deg, even with yaw=0) suppresses assist completely.
+        let mut leaned = base_speed_input();
+        leaned.roll_deg = 10.0;
+        assert_eq!(compute_speed_control(&leaned).com_assist_accel, 0.0);
+        leaned.roll_deg = -10.0;
+        assert_eq!(compute_speed_control(&leaned).com_assist_accel, 0.0);
+
+        // Mid-taper smoothly attenuates assist to ~50%.
+        let mut mid_yaw = base_speed_input();
+        mid_yaw.smoothed_yaw_rate = 0.085;
+        assert!((compute_speed_control(&mid_yaw).com_assist_accel - base.com_assist_accel * 0.5).abs() < 1e-4);
+
+        let mut mid_lean = base_speed_input();
+        mid_lean.roll_deg = 6.5;
+        assert!((compute_speed_control(&mid_lean).com_assist_accel - base.com_assist_accel * 0.5).abs() < 1e-4);
+
+        // Combined taper multiplies both factors (0.5 * 0.5 = 0.25).
+        let mut mid_both = base_speed_input();
+        mid_both.raw_yaw_rate = 0.085;
+        mid_both.roll_deg = -6.5;
+        assert!((compute_speed_control(&mid_both).com_assist_accel - base.com_assist_accel * 0.25).abs() < 1e-4);
+
+        // ai_slowing (smoothed_accel = -0.35, below old -0.65 braking cutoff) suppresses assist.
+        let mut slowing = base_speed_input();
+        slowing.smoothed_accel = -0.35;
+        let dec = compute_speed_control(&slowing);
+        assert!(dec.ai_slowing);
+        assert_eq!(dec.com_assist_accel, 0.0);
+
+        // Non-finite yaw/roll inputs safely disable positive assist.
+        let mut nan_yaw = base_speed_input();
+        nan_yaw.raw_yaw_rate = f32::NAN;
+        assert_eq!(compute_speed_control(&nan_yaw).com_assist_accel, 0.0);
+
+        let mut nan_roll = base_speed_input();
+        nan_roll.roll_deg = f32::NAN;
+        assert_eq!(compute_speed_control(&nan_roll).com_assist_accel, 0.0);
+    }
+
+    #[test]
+    fn unit_vec3_normalizes_and_rejects_degenerate() {
+        let u = unit_vec3(Vector3::new(3.0, 4.0, 0.0)).unwrap();
+        assert!((u.x - 0.6).abs() < 1e-5);
+        assert!((u.y - 0.8).abs() < 1e-5);
+        assert!(u.z.abs() < 1e-5);
+        assert!(unit_vec3(Vector3::new(0.0, 0.0, 0.0)).is_none());
+        assert!(unit_vec3(Vector3::new(f32::NAN, 1.0, 0.0)).is_none());
     }
 
     #[test]

@@ -18,8 +18,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::storage::{self, SessionRecord};
 
-const MIN_LOOKAHEAD_RADIUS_M: f32 = 30.0;
-const LOOKAHEAD_TIME_S: f32 = 3.0;
+const MIN_LOOKAHEAD_RADIUS_M: f32 = 45.0;
+const LOOKAHEAD_TIME_S: f32 = 5.5;
+const MAX_LOOKAHEAD_RADIUS_M: f32 = 180.0;
+const SHARP_TURN_MAX_LOOKAHEAD_M: f32 = 50.0;
+const SHARP_TURN_DOT_THRESHOLD: f32 = -0.174; // cos(100°) ≈ -0.1736
 const FINAL_FINISH_RADIUS_M: f32 = 12.0;
 const DEFAULT_SHAPE_PREVIEW_POINTS: usize = 40;
 pub const UPCOMING_WINDOW_M: f64 = 2000.0;
@@ -46,6 +49,21 @@ fn dist_3d_wp(a: RouteWaypoint, b: RouteWaypoint) -> f32 {
     let dy = b.y - a.y;
     let dz = b.z - a.z;
     (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+#[inline]
+fn is_sharp_turn(prev: RouteWaypoint, wp: RouteWaypoint, next: RouteWaypoint) -> bool {
+    let in_dx = wp.x - prev.x;
+    let in_dy = wp.y - prev.y;
+    let in_len = (in_dx * in_dx + in_dy * in_dy).sqrt();
+    let out_dx = next.x - wp.x;
+    let out_dy = next.y - wp.y;
+    let out_len = (out_dx * out_dx + out_dy * out_dy).sqrt();
+    if in_len < 1e-3 || out_len < 1e-3 {
+        return false;
+    }
+    let dot = (in_dx * out_dx + in_dy * out_dy) / (in_len * out_len);
+    dot < SHARP_TURN_DOT_THRESHOLD
 }
 
 /// Compact route listing item (omits dense `geometry`).
@@ -102,6 +120,15 @@ impl From<&RouteDefinition> for RouteSummary {
             updated_at_unix_s: r.updated_at_unix_s,
         }
     }
+}
+
+/// Where a newly activated route should begin tracking from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteStartMode {
+    #[default]
+    Start,
+    Nearest,
 }
 
 /// Live active-route telemetry summary included in `UiSnapshot` and `/api/routes/activate`.
@@ -170,11 +197,21 @@ pub struct ActiveRouteRunner {
 
 impl ActiveRouteRunner {
     pub fn new(route: RouteDefinition, loop_route: Option<bool>, reverse: Option<bool>) -> Self {
+        Self::new_with_start_mode(route, loop_route, reverse, RouteStartMode::Start, None)
+    }
+
+    pub fn new_with_start_mode(
+        route: RouteDefinition,
+        loop_route: Option<bool>,
+        reverse: Option<bool>,
+        start_mode: RouteStartMode,
+        rider_pos: Option<(f32, f32)>,
+    ) -> Self {
         let loop_route = loop_route.unwrap_or(route.loop_route);
         let reverse = reverse.unwrap_or(route.reverse);
         let total = route.total_distance_m.max(0.0);
         let finished = route.waypoints.is_empty();
-        Self {
+        let mut runner = Self {
             route,
             current_index: 0,
             visited_count: 0,
@@ -185,7 +222,59 @@ impl ActiveRouteRunner {
             distance_remaining_m: if finished { 0.0 } else { total },
             distance_to_next_m: 0.0,
             last_advance_pos: None,
+        };
+
+        if start_mode != RouteStartMode::Nearest || runner.finished {
+            return runner;
         }
+        let Some((px, py)) = rider_pos else {
+            return runner;
+        };
+        if !px.is_finite() || !py.is_finite() {
+            return runner;
+        }
+
+        let wps = runner.effective_waypoints();
+        let mut best_idx = 0usize;
+        let mut best_dist = f32::INFINITY;
+        for (i, wp) in wps.iter().enumerate() {
+            let d = dist_2d(px, py, wp.x, wp.y);
+            if d < best_dist {
+                best_dist = d;
+                best_idx = i;
+            }
+        }
+
+        // Advance one waypoint forward if the rider is already past `best_idx` along the
+        // outgoing segment so rejoining doesn't force an unnecessary U-turn.
+        let mut join_idx = best_idx;
+        if wps.len() > 1 && (best_idx + 1 < wps.len() || runner.loop_route) {
+            let next_idx = if best_idx + 1 < wps.len() {
+                best_idx + 1
+            } else {
+                0
+            };
+            let wp = wps[best_idx];
+            let next = wps[next_idx];
+            let seg_dx = next.x - wp.x;
+            let seg_dy = next.y - wp.y;
+            let seg_len = (seg_dx * seg_dx + seg_dy * seg_dy).sqrt();
+            if seg_len > 1e-3 {
+                let proj = (px - wp.x) * (seg_dx / seg_len) + (py - wp.y) * (seg_dy / seg_len);
+                if proj > 0.0 {
+                    join_idx = next_idx;
+                }
+            }
+        }
+
+        let dist_to_next = dist_2d(px, py, wps[join_idx].x, wps[join_idx].y).max(0.0);
+        let rem_segs = runner.remaining_segments_from(join_idx);
+        runner.current_index = join_idx;
+        runner.visited_count = join_idx;
+        runner.distance_to_next_m = dist_to_next;
+        runner.distance_remaining_m = (dist_to_next + rem_segs).max(0.0);
+        runner.distance_done_m = (total - rem_segs).max(0.0);
+        runner
     }
 
     pub fn restore(
@@ -306,10 +395,18 @@ impl ActiveRouteRunner {
             let is_final = self.current_index + 1 >= wps.len();
 
             if !is_final {
-                let threshold = wp
+                let mut threshold = wp
                     .radius_m
                     .max(MIN_LOOKAHEAD_RADIUS_M)
-                    .max(speed * LOOKAHEAD_TIME_S);
+                    .max(speed * LOOKAHEAD_TIME_S)
+                    .min(MAX_LOOKAHEAD_RADIUS_M);
+                if self.current_index > 0 {
+                    let prev = wps[self.current_index - 1];
+                    let next = wps[self.current_index + 1];
+                    if is_sharp_turn(prev, wp, next) {
+                        threshold = threshold.min(SHARP_TURN_MAX_LOOKAHEAD_M);
+                    }
+                }
                 if dist_to_next <= threshold {
                     self.current_index += 1;
                     self.visited_count += 1;
@@ -324,7 +421,8 @@ impl ActiveRouteRunner {
                 let threshold = wp
                     .radius_m
                     .max(MIN_LOOKAHEAD_RADIUS_M)
-                    .max(speed * LOOKAHEAD_TIME_S);
+                    .max(speed * LOOKAHEAD_TIME_S)
+                    .min(MAX_LOOKAHEAD_RADIUS_M);
                 if wps.len() > 1 && dist_to_next <= threshold {
                     self.current_index = 0;
                     self.visited_count += 1;
@@ -643,14 +741,22 @@ impl RouteManager {
         format!("{base}-{}", now_unix_s())
     }
 
-    pub fn activate_route(
+    pub fn activate_route_with_mode(
         &mut self,
         id: &str,
         loop_route: Option<bool>,
         reverse: Option<bool>,
+        start_mode: RouteStartMode,
+        rider_pos: Option<(f32, f32)>,
     ) -> io::Result<ActiveRouteSummary> {
         let route = self.load_route(id)?;
-        let runner = ActiveRouteRunner::new(route, loop_route, reverse);
+        let runner = ActiveRouteRunner::new_with_start_mode(
+            route,
+            loop_route,
+            reverse,
+            start_mode,
+            rider_pos,
+        );
         let summary = runner.to_ui_summary();
         let rec = runner.to_session_record();
         self.active = Some(runner);
@@ -1067,27 +1173,27 @@ mod tests {
     fn speed_scaled_lookahead_advances_smoothly_and_finishes() {
         let mut runner = ActiveRouteRunner::new(sample_route(false, false), None, None);
 
-        // Start 55 m away from wp[0] at 0 m/s: threshold is max(20, 30, 0) = 30 m -> no advance.
+        // Start 55 m away from wp[0] at 0 m/s: threshold is max(20, 45, 0) = 45 m -> no advance.
         assert!(!runner.update(-55.0, 0.0, 0.0));
         assert_eq!(runner.current_index, 0);
         assert!((runner.distance_to_next_m - 55.0).abs() < 0.01);
         assert!((runner.distance_remaining_m - 355.0).abs() < 0.01);
         assert_eq!(runner.distance_done_m, 0.0);
 
-        // Move to 40 m before wp[0] at 15 m/s: lookahead = 45 m -> advances to wp[1] (100, 0).
+        // Move to 40 m before wp[0] at 15 m/s: lookahead = 82.5 m -> advances to wp[1] (100, 0).
         assert!(runner.update(-40.0, 0.0, 15.0));
         assert_eq!(runner.current_index, 1);
         assert_eq!(runner.visited_count, 1);
         assert!(!runner.finished);
 
-        // At x = 65 (35 m before wp[1]), speed = 5 m/s -> threshold = 30 m -> no advance.
-        assert!(!runner.update(65.0, 0.0, 5.0));
+        // At x = 50 (50 m before wp[1]), speed = 5 m/s -> threshold = 45 m -> no advance.
+        assert!(!runner.update(50.0, 0.0, 5.0));
         assert_eq!(runner.current_index, 1);
-        assert!((runner.distance_to_next_m - 35.0).abs() < 0.01);
-        assert!((runner.distance_remaining_m - 235.0).abs() < 0.01);
-        assert!((runner.distance_done_m - 65.0).abs() < 0.01);
+        assert!((runner.distance_to_next_m - 50.0).abs() < 0.01);
+        assert!((runner.distance_remaining_m - 250.0).abs() < 0.01);
+        assert!((runner.distance_done_m - 50.0).abs() < 0.01);
 
-        // Pass wp[1] at x = 95 (within 30 m lookahead) -> advances to wp[2] (200, 0).
+        // Pass wp[1] at x = 95 (within 55 m lookahead at 10 m/s) -> advances to wp[2] (200, 0).
         assert!(runner.update(95.0, 0.0, 10.0));
         assert_eq!(runner.current_index, 2);
 
@@ -1116,6 +1222,74 @@ mod tests {
 
         // Subsequent updates after finish are no-ops.
         assert!(!runner.update(289.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn fast_downhill_advances_early_on_straight_and_caps_at_max() {
+        let mut route = sample_route(false, false);
+        route.waypoints = vec![
+            RouteWaypoint { x: 0.0, y: 0.0, z: 0.0, radius_m: 20.0 },
+            RouteWaypoint { x: 300.0, y: 0.0, z: 0.0, radius_m: 20.0 },
+            RouteWaypoint { x: 600.0, y: 0.0, z: 0.0, radius_m: 20.0 },
+            RouteWaypoint { x: 900.0, y: 0.0, z: 0.0, radius_m: 20.0 },
+        ];
+        route.total_distance_m = 900.0;
+
+        let mut runner = ActiveRouteRunner::new(route, None, None);
+        // Advance past wp[0] to wp[1].
+        assert!(runner.update(0.0, 0.0, 0.0));
+        assert_eq!(runner.current_index, 1);
+
+        // At 18 m/s on a straight: lookahead = 18 * 5.5 = 99 m.
+        assert!(!runner.update(200.0, 0.0, 18.0)); // 100 m away -> no advance.
+        assert_eq!(runner.current_index, 1);
+        assert!(runner.update(201.5, 0.0, 18.0)); // 98.5 m away -> advances to wp[2].
+        assert_eq!(runner.current_index, 2);
+
+        // At 40 m/s: raw 40 * 5.5 = 220 m is capped at MAX_LOOKAHEAD_RADIUS_M (180 m).
+        assert!(!runner.update(419.0, 0.0, 40.0)); // 181 m before wp[2] -> no advance.
+        assert_eq!(runner.current_index, 2);
+        assert!(runner.update(421.0, 0.0, 40.0)); // 179 m before wp[2] -> advances to wp[3].
+        assert_eq!(runner.current_index, 3);
+    }
+
+    #[test]
+    fn sharp_hairpin_caps_lookahead_at_50m() {
+        // 150° switchback at wp[1] = (200, 0): incoming (+1, 0), outgoing (-cos 30°, sin 30°).
+        let cos30 = 3.0_f32.sqrt() * 0.5;
+        let sin30 = 0.5_f32;
+        let wp1 = RouteWaypoint { x: 200.0, y: 0.0, z: 0.0, radius_m: 20.0 };
+        let wp2 = RouteWaypoint {
+            x: 200.0 - 200.0 * cos30,
+            y: 200.0 * sin30,
+            z: 0.0,
+            radius_m: 20.0,
+        };
+        let mut route = sample_route(false, false);
+        route.waypoints = vec![
+            RouteWaypoint { x: 0.0, y: 0.0, z: 0.0, radius_m: 20.0 },
+            wp1,
+            wp2,
+            RouteWaypoint {
+                x: wp2.x - 200.0,
+                y: wp2.y,
+                z: 0.0,
+                radius_m: 20.0,
+            },
+        ];
+        route.total_distance_m = 600.0;
+
+        let mut runner = ActiveRouteRunner::new(route, None, None);
+        assert!(runner.update(0.0, 0.0, 0.0));
+        assert_eq!(runner.current_index, 1);
+
+        // At 18 m/s (uncapped lookahead = 99 m), 150° switchback caps threshold at 50 m.
+        assert!(!runner.update(115.0, 0.0, 18.0)); // 85 m away -> must NOT skip hairpin.
+        assert_eq!(runner.current_index, 1);
+        assert!(!runner.update(149.0, 0.0, 18.0)); // 51 m away -> still capped at 50 m.
+        assert_eq!(runner.current_index, 1);
+        assert!(runner.update(152.0, 0.0, 18.0)); // 48 m away -> advances cleanly to wp[2].
+        assert_eq!(runner.current_index, 2);
     }
 
     #[test]
@@ -1209,7 +1383,9 @@ mod tests {
         assert_eq!(mgr.list_routes().len(), 1);
         assert_eq!(mgr.load_route(&id).unwrap().name, "Ocean Drive!");
 
-        let summary = mgr.activate_route(&id, Some(true), Some(false)).unwrap();
+        let summary = mgr
+            .activate_route_with_mode(&id, Some(true), Some(false), RouteStartMode::Start, None)
+            .unwrap();
         assert_eq!(summary.id, id);
         assert!(summary.loop_route);
         assert!(mgr.take_udp_send_needed());
@@ -1485,5 +1661,139 @@ mod tests {
         assert!(fin_ui.upcoming_elev_m.is_empty());
         assert_eq!(fin_pkt.upcoming_step_m, 0);
         assert!(fin_pkt.upcoming_elev_dm.is_empty());
+    }
+
+    #[test]
+    fn start_mode_start_ignores_midpoint_rider_pos() {
+        let runner = ActiveRouteRunner::new_with_start_mode(
+            sample_route(false, false),
+            None,
+            None,
+            RouteStartMode::Start,
+            Some((115.0, 0.0)),
+        );
+        assert_eq!(runner.current_index, 0);
+        assert_eq!(runner.visited_count, 0);
+        assert_eq!(runner.distance_done_m, 0.0);
+        assert!((runner.distance_remaining_m - 300.0).abs() < 1e-3);
+        assert_eq!(runner.distance_to_next_m, 0.0);
+    }
+
+    #[test]
+    fn start_mode_nearest_joins_midpoint_and_avoids_uturn() {
+        // Waypoints at x = 0, 100, 200, 300 (total = 300 m).
+        // Slightly behind wp[1] (x = 92) -> stays on wp[1].
+        let behind = ActiveRouteRunner::new_with_start_mode(
+            sample_route(false, false),
+            None,
+            None,
+            RouteStartMode::Nearest,
+            Some((92.0, 3.0)),
+        );
+        assert_eq!(behind.current_index, 1);
+        assert_eq!(behind.visited_count, 1);
+        assert!((behind.distance_to_next_m - (64.0_f32 + 9.0).sqrt()).abs() < 1e-3);
+        assert!((behind.distance_done_m - 100.0).abs() < 1e-3);
+        assert!((behind.distance_remaining_m - (behind.distance_to_next_m + 200.0)).abs() < 1e-3);
+
+        // Slightly past wp[1] (x = 115) -> advances forward to wp[2] (200, 0).
+        let ahead = ActiveRouteRunner::new_with_start_mode(
+            sample_route(false, false),
+            None,
+            None,
+            RouteStartMode::Nearest,
+            Some((115.0, 4.0)),
+        );
+        assert_eq!(ahead.current_index, 2);
+        assert_eq!(ahead.visited_count, 2);
+        let expected_d = (85.0_f32 * 85.0 + 16.0).sqrt();
+        assert!((ahead.distance_to_next_m - expected_d).abs() < 1e-3);
+        assert!((ahead.distance_done_m - 200.0).abs() < 1e-3);
+        assert!((ahead.distance_remaining_m - (expected_d + 100.0)).abs() < 1e-3);
+
+        // Past the last waypoint on a non-loop stays on the final waypoint.
+        let past_end = ActiveRouteRunner::new_with_start_mode(
+            sample_route(false, false),
+            None,
+            None,
+            RouteStartMode::Nearest,
+            Some((325.0, 0.0)),
+        );
+        assert_eq!(past_end.current_index, 3);
+        assert_eq!(past_end.visited_count, 3);
+        assert!((past_end.distance_to_next_m - 25.0).abs() < 1e-3);
+        assert!((past_end.distance_done_m - 300.0).abs() < 1e-3);
+        assert!((past_end.distance_remaining_m - 25.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn start_mode_nearest_respects_reverse_waypoint_order() {
+        // Reversed waypoints: [0]=(300,0), [1]=(200,0), [2]=(100,0), [3]=(0,0).
+        // Rider at (185, 0) is closest to eff[1]=(200,0) and already past it heading toward (100,0),
+        // so forward-join advances to eff[2]=(100,0).
+        let runner = ActiveRouteRunner::new_with_start_mode(
+            sample_route(false, true),
+            None,
+            None,
+            RouteStartMode::Nearest,
+            Some((185.0, 0.0)),
+        );
+        assert_eq!(runner.current_index, 2);
+        assert_eq!(runner.visited_count, 2);
+        assert_eq!(runner.to_protocol_target().target_x, 100.0);
+        assert!((runner.distance_to_next_m - 85.0).abs() < 1e-3);
+        assert!((runner.distance_done_m - 200.0).abs() < 1e-3);
+        assert!((runner.distance_remaining_m - 185.0).abs() < 1e-3);
+
+        // Rider at (215, 0) is behind eff[1]=(200,0) in reverse direction -> joins eff[1]=(200,0).
+        let before = ActiveRouteRunner::new_with_start_mode(
+            sample_route(false, true),
+            None,
+            None,
+            RouteStartMode::Nearest,
+            Some((215.0, 0.0)),
+        );
+        assert_eq!(before.current_index, 1);
+        assert_eq!(before.to_protocol_target().target_x, 200.0);
+    }
+
+    #[test]
+    fn start_mode_nearest_handles_loop_wraparound() {
+        // Square loop: [0]=(0,0), [1]=(100,0), [2]=(100,100), [3]=(0,100).
+        let mut route = sample_route(true, false);
+        route.waypoints = vec![
+            RouteWaypoint { x: 0.0, y: 0.0, z: 0.0, radius_m: 20.0 },
+            RouteWaypoint { x: 100.0, y: 0.0, z: 0.0, radius_m: 20.0 },
+            RouteWaypoint { x: 100.0, y: 100.0, z: 0.0, radius_m: 20.0 },
+            RouteWaypoint { x: 0.0, y: 100.0, z: 0.0, radius_m: 20.0 },
+        ];
+        route.total_distance_m = 400.0;
+
+        // Rider at (0, 80) is closest to wp[3]=(0,100) and already past it toward wp[0]=(0,0)
+        // along the closing segment (0, -1), so it wraps cleanly to join_idx = 0.
+        let wrapped = ActiveRouteRunner::new_with_start_mode(
+            route.clone(),
+            Some(true),
+            Some(false),
+            RouteStartMode::Nearest,
+            Some((0.0, 80.0)),
+        );
+        assert_eq!(wrapped.current_index, 0);
+        assert_eq!(wrapped.visited_count, 0);
+        assert!((wrapped.distance_to_next_m - 80.0).abs() < 1e-3);
+        assert!((wrapped.distance_done_m - 100.0).abs() < 1e-3);
+        assert!((wrapped.distance_remaining_m - 380.0).abs() < 1e-3);
+
+        // Rider at (15, 100) is approaching wp[3]=(0,100) (before it) -> joins at wp[3].
+        let approaching = ActiveRouteRunner::new_with_start_mode(
+            route,
+            Some(true),
+            Some(false),
+            RouteStartMode::Nearest,
+            Some((15.0, 100.0)),
+        );
+        assert_eq!(approaching.current_index, 3);
+        assert_eq!(approaching.visited_count, 3);
+        assert!((approaching.distance_to_next_m - 15.0).abs() < 1e-3);
     }
 }

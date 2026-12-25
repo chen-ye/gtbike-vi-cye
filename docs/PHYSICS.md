@@ -299,9 +299,9 @@ Waypoint and route targets issue `TASK::TASK_VEHICLE_DRIVE_TO_COORD(me, veh, wp,
   - Decelerating (`power_w <= 5.0 || brake > 0.05 || actual_speed > target_speed_mps + 0.4`): sets `target_speed_mps.clamp(0.5, 25.0)` with a `0.4 m/s` update deadband.
   - Normal pedaling or climbing: sets `(target_speed_mps + 1.5).clamp(4.0, 25.0)` with a `1.0 m/s` update deadband so the AI accelerates briskly right up to the handling cap.
 
-#### Layer 2: yaw/brake-gated CoM assist and proportional braking
+#### Layer 2: yaw/lean-tapered CoM assist and proportional braking
 
-The plugin estimates vehicle yaw rate and longitudinal acceleration from frame deltas (`dt` in `0.005..=0.25 s`) using a `0.75 / 0.25` IIR filter (`smoothed_yaw_rate` in rad/s, `smoothed_accel` in m/s^2):
+The plugin estimates instantaneous and smoothed yaw rate and longitudinal acceleration from frame deltas (`dt` in `0.005..=0.25 s`) using a `0.75 / 0.25` IIR filter (`raw_yaw_rate` and `smoothed_yaw_rate` in rad/s, `smoothed_accel` in m/s^2), plus bicycle lean angle `roll_deg` from `ENTITY::GET_ENTITY_ROTATION(veh, 2).y`:
 
 - `ai_turning = |smoothed_yaw_rate| > 0.22 rad/s`
 - `ai_braking = smoothed_accel < -0.65 m/s^2 && target_speed_mps >= actual_speed - 0.2`
@@ -309,9 +309,14 @@ The plugin estimates vehicle yaw rate and longitudinal acceleration from frame d
 When `!in_air && !in_water`:
 
 - Braking applies `VH_PEDAL_BRAKE` for explicit `cmd.brake > 0.05` or zero-effort deceleration (`power_w <= 1.0 && cadence_rpm <= 1.0 && actual_speed > target_speed_mps + 0.45`), as described in [Coasting and braking](#coasting-and-braking).
-- Forward assist runs only when `!ai_turning && !ai_braking && cmd.brake <= 0.05 && (cmd.power_w > 5.0 || smoothed_grade < -1.5)`. With `speed_err = target_speed_mps - actual_speed`:
-  - If `speed_err > 0.6 m/s`, applies `accel = ((speed_err - 0.6) * 1.2).clamp(0.0, 2.2) m/s^2` along the vehicle forward vector via `ENTITY::APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS` (`forceType = 1`).
+- Forward assist runs only when `!ai_slowing && !ai_braking && cmd.brake <= 0.05 && (cmd.power_w > 5.0 || smoothed_grade < -1.5)` (with `ai_slowing` defined in Layer 4). With `speed_err = target_speed_mps - actual_speed`:
+  - Two linear tapers attenuate positive assist smoothly into corners:
+    - `yaw_mag = max(|smoothed_yaw_rate|, |raw_yaw_rate|)`: `yaw_factor` is `1.0` for `yaw_mag <= 0.05 rad/s`, tapering linearly to `0.0` at `0.12 rad/s`.
+    - `lean_factor` is `1.0` for `|roll_deg| <= 4.0°`, tapering linearly to `0.0` at `9.0°`.
+    - Non-finite yaw or roll safely yields `0.0`.
+  - If `speed_err > 0.8 m/s`, applies `accel = ((speed_err - 0.8) * 0.9).clamp(0.0, 1.5) * yaw_factor * lean_factor m/s^2` via `ENTITY::APPLY_FORCE_TO_ENTITY_CENTER_OF_MASS` (`forceType = 1`).
   - If `VH_HANDLING_SPEED_CAP` failed (`!speed_cap_ok`) and `speed_err < -0.5 m/s`, applies fallback retarding force `(speed_err * 3.0).clamp(-6.0, 0.0) m/s^2`.
+  - Force direction aligns along the unit 3D world velocity vector (`ENTITY::GET_ENTITY_SPEED_VECTOR` `0x95BE_623A_0D24_F67E` invoked with `relative = false`) whenever `actual_speed > 2.0 m/s`, falling back to `GET_ENTITY_FORWARD_VECTOR` at low launch speed (`<= 2.0 m/s`) or degenerate velocity, so CoM assist never injects lateral force during steering or counter-steering.
 
 #### Layer 3: coast-to-stop and standstill hysteresis
 

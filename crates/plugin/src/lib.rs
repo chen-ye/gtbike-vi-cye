@@ -221,6 +221,7 @@ fn main() {
     let mut last_tel_send = start_now - Duration::from_millis(100);
     let mut prev_kinematics: Option<(Entity, Instant, f32, f32)> = None;
     let mut smoothed_yaw_rate: f32 = 0.0;
+    let mut raw_yaw_rate: f32 = 0.0;
     let mut smoothed_accel: f32 = 0.0;
     let mut ai_slowing_for_tel = false;
     let mut recv_buf = [0u8; 512];
@@ -419,29 +420,42 @@ fn main() {
         probes.tick(now, me, veh, on_bike, cadence_rpm, &mut world_env);
         world_env.tick_surface(now, veh, on_bike);
 
-        if on_bike {
+        let roll_deg = if on_bike {
             let veh_hdg = ENTITY::GET_ENTITY_HEADING(veh);
+            // Rotation order 2 returns (pitch, roll, yaw) in degrees.
+            let rot = ENTITY::GET_ENTITY_ROTATION(veh, 2);
             match prev_kinematics {
                 Some((v, prev_ts, prev_spd, prev_hdg)) if v == veh => {
                     let dt = now.duration_since(prev_ts).as_secs_f32();
                     if (0.005..=0.25).contains(&dt) {
                         let inst_yaw = autopilot::wrap_angle_rad(veh_hdg - prev_hdg) / dt;
                         let inst_acc = (actual_speed - prev_spd) / dt;
-                        smoothed_yaw_rate = smoothed_yaw_rate * 0.75 + inst_yaw * 0.25;
+                        raw_yaw_rate = if inst_yaw.is_finite() { inst_yaw } else { 0.0 };
+                        smoothed_yaw_rate = smoothed_yaw_rate * 0.75 + raw_yaw_rate * 0.25;
                         smoothed_accel = smoothed_accel * 0.75 + inst_acc * 0.25;
+                    } else if dt > 0.25 {
+                        raw_yaw_rate = 0.0;
                     }
                 }
                 _ => {
                     smoothed_yaw_rate = 0.0;
+                    raw_yaw_rate = 0.0;
                     smoothed_accel = 0.0;
                 }
             }
             prev_kinematics = Some((veh, now, actual_speed, veh_hdg));
+            if rot.y.is_finite() {
+                rot.y
+            } else {
+                0.0
+            }
         } else {
             prev_kinematics = None;
             smoothed_yaw_rate = 0.0;
+            raw_yaw_rate = 0.0;
             smoothed_accel = 0.0;
-        }
+            0.0
+        };
 
         if on_bike && !in_air && !in_water {
             let fwd = ENTITY::GET_ENTITY_FORWARD_VECTOR(veh);
@@ -529,6 +543,8 @@ fn main() {
             actual_speed_mps: actual_speed,
             smoothed_grade,
             smoothed_yaw_rate,
+            raw_yaw_rate,
+            roll_deg,
             smoothed_accel,
         });
 

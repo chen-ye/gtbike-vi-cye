@@ -1532,4 +1532,114 @@ mod tests {
         server2.abort();
         let _ = fs::remove_dir_all(&tmp_mods);
     }
+
+    #[tokio::test]
+    async fn activate_route_supports_start_mode_nearest_from_live_and_last_pos() {
+        use gtbikevi_physics::RouteWaypoint;
+
+        let mut state = make_test_web_state(
+            PathBuf::from("nonexistent-map-dir"),
+            PathBuf::from("nonexistent-out-dir"),
+        );
+        let mut snap = state.snapshot_rx.borrow().clone();
+        snap.game_state = GameState::Bike;
+        snap.pos_x = 115.0;
+        snap.pos_y = 0.0;
+        let (_snap_tx, snap_rx) = watch::channel(snap.clone());
+        state.snapshot_rx = snap_rx;
+
+        {
+            let mut mgr = state.route_manager.write().await;
+            mgr.save_route(&RouteDefinition {
+                id: "mid-join".to_string(),
+                name: "Mid Join".to_string(),
+                description: String::new(),
+                loop_route: false,
+                reverse: false,
+                anchors: vec![],
+                waypoints: vec![
+                    RouteWaypoint { x: 0.0, y: 0.0, z: 0.0, radius_m: 20.0 },
+                    RouteWaypoint { x: 100.0, y: 0.0, z: 0.0, radius_m: 20.0 },
+                    RouteWaypoint { x: 200.0, y: 0.0, z: 0.0, radius_m: 20.0 },
+                    RouteWaypoint { x: 300.0, y: 0.0, z: 0.0, radius_m: 20.0 },
+                ],
+                geometry: vec![
+                    RoutePoint { x: 0.0, y: 0.0, z: 0.0 },
+                    RoutePoint { x: 300.0, y: 0.0, z: 0.0 },
+                ],
+                total_distance_m: 300.0,
+                elev_gain_m: 0.0,
+                profile_samples: vec![0, 0, 0, 0],
+                surface: Default::default(),
+                surface_spans: vec![],
+                routing: Default::default(),
+                created_at_unix_s: 1,
+                updated_at_unix_s: 1,
+            })
+            .unwrap();
+        }
+
+        let app = build_router(PathBuf::from("nonexistent"), None, state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/routes/activate",
+            Some(r#"{"id":"mid-join","start_mode":"nearest"}"#),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let active: ActiveRouteSummary = serde_json::from_str(&body).unwrap();
+        assert_eq!(active.current_wp, 2);
+        assert!((active.distance_to_next_m - 85.0).abs() < 1e-3);
+        assert!((active.distance_done_m - 200.0).abs() < 1e-3);
+
+        // Explicit start_mode: "start" begins at wp[0] even when live pos is past wp[1].
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/routes/activate",
+            Some(r#"{"id":"mid-join","start_mode":"start"}"#),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let active_start: ActiveRouteSummary = serde_json::from_str(&body).unwrap();
+        assert_eq!(active_start.current_wp, 0);
+        assert_eq!(active_start.distance_done_m, 0.0);
+
+        server.abort();
+
+        // When game_state is Wait, fall back to last_ride_pos.
+        snap.game_state = GameState::Wait;
+        snap.pos_x = 0.0;
+        snap.pos_y = 0.0;
+        snap.last_ride_pos = Some([92.0, 0.0, 0.0]);
+        let (_snap_tx2, snap_rx2) = watch::channel(snap);
+        state.snapshot_rx = snap_rx2;
+        let app2 = build_router(PathBuf::from("nonexistent"), None, state);
+        let listener2 = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            axum::serve(listener2, app2).await.unwrap();
+        });
+
+        let (st, body) = http_req(
+            addr2,
+            "POST",
+            "/api/routes/activate",
+            Some(r#"{"id":"mid-join","start_mode":"nearest"}"#),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let active_last: ActiveRouteSummary = serde_json::from_str(&body).unwrap();
+        assert_eq!(active_last.current_wp, 1);
+        assert!((active_last.distance_to_next_m - 8.0).abs() < 1e-3);
+
+        server2.abort();
+    }
 }

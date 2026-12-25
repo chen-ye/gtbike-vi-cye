@@ -19,12 +19,12 @@ use gtbikevi_physics::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ControlPatch, ControlState};
+use crate::config::{ControlPatch, ControlState, GameState};
 use crate::map_sync::{HIGHWAY_SHIELDS_FILE, LANDMARKS_FILE, REGIONS_FILE};
 use crate::plugin_deploy::{self, PluginDeployStatus};
 use crate::routes::{
     anchors_from_geometry, downsample_trail, snap_route_with_graph_and_options, ActiveRouteSummary,
-    MapGraphState, RouteSummary,
+    MapGraphState, RouteStartMode, RouteSummary,
 };
 use crate::storage;
 use crate::tunnel::TunnelStatus;
@@ -1089,15 +1089,35 @@ pub(super) struct ActivateRouteBody {
     loop_route: Option<bool>,
     #[serde(default)]
     reverse: Option<bool>,
+    #[serde(default)]
+    pub start_mode: RouteStartMode,
 }
 
 pub(super) async fn post_activate_route(
     State(state): State<WebState>,
     Json(body): Json<ActivateRouteBody>,
 ) -> impl IntoResponse {
+    let rider_pos = {
+        let snap = state.snapshot_rx.borrow();
+        let live_pos = (snap.game_state != GameState::Wait
+            && snap.pos_x.is_finite()
+            && snap.pos_y.is_finite())
+        .then_some((snap.pos_x, snap.pos_y));
+        live_pos.or_else(|| {
+            snap.last_ride_pos
+                .filter(|[x, y, _]| x.is_finite() && y.is_finite())
+                .map(|[x, y, _]| (x, y))
+        })
+    };
     let res = {
         let mut mgr = state.route_manager.write().await;
-        mgr.activate_route(&body.id, body.loop_route, body.reverse)
+        mgr.activate_route_with_mode(
+            &body.id,
+            body.loop_route,
+            body.reverse,
+            body.start_mode,
+            rider_pos,
+        )
     };
     match res {
         Ok(summary) => {
