@@ -322,7 +322,7 @@ export class GtbRideView extends LitElement {
 
     const steerDeg = snap?.steer_angle_deg ?? 0;
     const steerNorm = snap?.steer_norm ?? 0;
-    const braking = mockFtms && mockBrake > 0.05;
+    const braking = mockBrake > 0.05;
     const steerPct = Math.min(50, Math.abs(steerNorm) * 50);
 
     const ftmsTokenRaw = formatHudSensorToken(snap?.ftms_status, mockFtms, 'FTMS Trainer');

@@ -247,6 +247,11 @@ export class GtbApp extends LitElement {
     this.addEventListener('gtb-autostart-status', this.#onAutostartStatusEvent);
     window.addEventListener('beforeunload', this.#onBeforeUnload);
     window.addEventListener('hashchange', this.#onHashChange);
+    if (!this.#desktopMode && 'serviceWorker' in navigator && window.isSecureContext) {
+      navigator.serviceWorker.register('/sw.js', { scope: '/' }).catch(() => {
+        // Ignore registration failures (e.g. insecure LAN HTTP or unsupported contexts).
+      });
+    }
   }
 
   disconnectedCallback() {

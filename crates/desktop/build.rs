@@ -53,6 +53,8 @@ fn mime_for_path(rel: &str) -> &'static str {
         "text/css; charset=utf-8"
     } else if lower.ends_with(".json") {
         "application/json"
+    } else if lower.ends_with(".webmanifest") {
+        "application/manifest+json; charset=utf-8"
     } else if lower.ends_with(".svg") {
         "image/svg+xml"
     } else if lower.ends_with(".png") {
@@ -136,6 +138,11 @@ fn embed_web_assets(manifest_dir: &Path) {
 
     println!("cargo:rerun-if-changed={}", index_html.display());
     println!("cargo:rerun-if-changed={}", web_root.join("styles.css").display());
+    println!(
+        "cargo:rerun-if-changed={}",
+        web_root.join("manifest.webmanifest").display()
+    );
+    println!("cargo:rerun-if-changed={}", web_root.join("sw.js").display());
     println!("cargo:rerun-if-changed={}", web_root.join("styles").display());
     println!("cargo:rerun-if-changed={}", web_root.join("assets").display());
     println!("cargo:rerun-if-changed={}", web_root.join("src").display());
@@ -145,7 +152,7 @@ fn embed_web_assets(manifest_dir: &Path) {
     }
 
     let mut assets: Vec<(String, PathBuf)> = Vec::new();
-    for top in ["index.html", "styles.css"] {
+    for top in ["index.html", "styles.css", "manifest.webmanifest", "sw.js"] {
         let p = web_root.join(top);
         if p.is_file() {
             let abs = strip_verbatim(fs::canonicalize(&p).unwrap_or(p));

@@ -4247,3 +4247,86 @@ test('#routes Ride shows Join Closest vs Route to Start when far from start and 
 
   expect(errors).toEqual([]);
 });
+
+test('PWA manifest/icons/sw headers and manual brake slider lives in Settings -> Advanced', async ({
+  page,
+  request,
+}) => {
+  /** @type {string[]} */
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      errors.push(msg.text());
+    }
+  });
+
+  // 1. Web App Manifest returns valid JSON with standalone display and valid PNG icons.
+  const manifestRes = await request.get('/manifest.webmanifest');
+  expect(manifestRes.status()).toBe(200);
+  const manifest = await manifestRes.json();
+  expect(manifest.display).toBe('standalone');
+  expect(Array.isArray(manifest.icons)).toBe(true);
+  expect(manifest.icons.length).toBeGreaterThanOrEqual(3);
+  for (const icon of manifest.icons) {
+    const iconRes = await request.get(icon.src);
+    expect(iconRes.status(), icon.src).toBe(200);
+    expect(iconRes.headers()['content-type'] ?? '').toContain('image/png');
+  }
+  const appleIconRes = await request.get('/assets/icons/apple-touch-icon.png');
+  expect(appleIconRes.status()).toBe(200);
+  expect(appleIconRes.headers()['content-type'] ?? '').toContain('image/png');
+
+  // 2. Network-only pass-through Service Worker is served with Cache-Control: no-cache.
+  const swRes = await request.get('/sw.js');
+  expect(swRes.status()).toBe(200);
+  expect(swRes.headers()['content-type'] ?? '').toMatch(/javascript/);
+  expect(swRes.headers()['cache-control'] ?? '').toContain('no-cache');
+  const swBody = await swRes.text();
+  expect(swBody).not.toContain('caches.open');
+
+  // 3. Verify FTMS Mock drawer has NO #mock-brake, while #settings -> Advanced DOES have #mock-brake and patches mock_brake.
+  /** @type {Array<{ type?: string; patch?: Record<string, unknown> }>} */
+  const sentPatches = [];
+  page.on('websocket', (ws) => {
+    ws.on('framesent', (frame) => {
+      try {
+        const parsed = JSON.parse(String(frame.payload));
+        if (parsed?.type === 'patch') {
+          sentPatches.push(parsed);
+        }
+      } catch {
+        // Ignore non-JSON frames.
+      }
+    });
+  });
+
+  await page.goto('/#settings');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await page.getByTestId('seg-mode-ftms').getByRole('button', { name: 'Mock' }).click();
+  await expect(page.getByTestId('drawer-mock-ftms')).toBeVisible();
+  await expect(page.getByTestId('drawer-mock-ftms').locator('#mock-brake')).toHaveCount(0);
+  await expect(page.getByTestId('drawer-mock-ftms')).not.toContainText('Brake');
+
+  const advanced = page.getByTestId('settings-advanced');
+  await expect(advanced).not.toHaveAttribute('open', '');
+  await advanced.locator('summary').click();
+  await expect(advanced).toHaveAttribute('open', '');
+
+  const brakeInput = advanced.locator('#mock-brake');
+  await expect(brakeInput).toBeVisible();
+  await brakeInput.fill('0.5');
+  await brakeInput.dispatchEvent('input');
+  await expect(advanced).toContainText('50%');
+  await expect.poll(() => sentPatches.some((p) => p.patch?.mock_brake === 0.5)).toBe(true);
+
+  // Reset brake back to 0 and confirm #mock-brake stays visible in Hardware mode too.
+  await brakeInput.fill('0');
+  await brakeInput.dispatchEvent('input');
+  await expect(advanced).toContainText('0%');
+  await page.getByTestId('seg-mode-ftms').getByRole('button', { name: 'Hardware' }).click();
+  await expect(page.getByTestId('drawer-mock-ftms')).toBeHidden();
+  await expect(brakeInput).toBeVisible();
+
+  expect(errors).toEqual([]);
+});

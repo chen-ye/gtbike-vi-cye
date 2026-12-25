@@ -680,7 +680,6 @@ export class GtbSettingsView extends LitElement {
 
     const mockWatts = this.#sliderVal('mock_watts', ctrl?.mock_watts ?? 0);
     const mockCadence = this.#sliderVal('mock_cadence', ctrl?.mock_cadence ?? 0);
-    const mockBrake = this.#sliderVal('mock_brake', ctrl?.mock_brake ?? 0);
     const mockHr = this.#sliderVal('mock_hr', ctrl?.mock_hr ?? 0);
     const mockSteer = this.#sliderVal('mock_steer_deg', ctrl?.mock_steer_deg ?? 0);
     const steerDeadband = this.#sliderVal('steer_deadband_deg', ctrl?.steer_deadband_deg ?? 1.5);
@@ -851,38 +850,20 @@ export class GtbSettingsView extends LitElement {
                       </div>
                     </div>
 
-                    <div class="fields-2col">
-                      <div class="control-row">
-                        <div class="control-head">
-                          <label for="mock-cadence">Cadence</label>
-                          <span class="control-readout">${mockCadence.toFixed(0)} RPM</span>
-                        </div>
-                        <input
-                          id="mock-cadence"
-                          type="range"
-                          min="0"
-                          max="130"
-                          step="1"
-                          .value=${String(mockCadence)}
-                          @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_cadence', e)}
-                        />
+                    <div class="control-row">
+                      <div class="control-head">
+                        <label for="mock-cadence">Cadence</label>
+                        <span class="control-readout">${mockCadence.toFixed(0)} RPM</span>
                       </div>
-
-                      <div class="control-row">
-                        <div class="control-head">
-                          <label for="mock-brake">Brake</label>
-                          <span class="control-readout">${(mockBrake * 100).toFixed(0)}%</span>
-                        </div>
-                        <input
-                          id="mock-brake"
-                          type="range"
-                          min="0"
-                          max="1"
-                          step="0.05"
-                          .value=${String(mockBrake)}
-                          @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_brake', e)}
-                        />
-                      </div>
+                      <input
+                        id="mock-cadence"
+                        type="range"
+                        min="0"
+                        max="130"
+                        step="1"
+                        .value=${String(mockCadence)}
+                        @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_cadence', e)}
+                      />
                     </div>
                   </div>
                 `
@@ -1726,6 +1707,7 @@ export class GtbSettingsView extends LitElement {
     const minDistanceM = ctrl?.min_distance_m ?? 0;
     const webAddr = ctrl?.web_addr ?? '';
     const webClients = snap?.web_clients ?? 0;
+    const mockBrake = this.#sliderVal('mock_brake', ctrl?.mock_brake ?? 0);
 
     return html`
       <div class="subpage-stack">
@@ -2034,6 +2016,30 @@ export class GtbSettingsView extends LitElement {
                     const nextKg = isImperial ? val / KG_TO_LB : val;
                     this.#patchControl({ bike_weight_override_kg: Number(nextKg.toFixed(2)) });
                   }}
+                />
+              </div>
+            </div>
+
+            <div class="settings-advanced-group">
+              <div class="settings-advanced-head">
+                <h3>Manual Brake Override</h3>
+                <p class="control-caption">
+                  Manual braking override for testing deceleration (independent of FTMS mode).
+                </p>
+              </div>
+              <div class="control-row">
+                <div class="control-head">
+                  <label for="mock-brake">Brake</label>
+                  <span class="control-readout">${(mockBrake * 100).toFixed(0)}%</span>
+                </div>
+                <input
+                  id="mock-brake"
+                  type="range"
+                  min="0"
+                  max="1"
+                  step="0.05"
+                  .value=${String(mockBrake)}
+                  @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_brake', e)}
                 />
               </div>
             </div>

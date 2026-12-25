@@ -504,13 +504,14 @@ pub fn resolve_sensors(
 
     // 1. FTMS precedence: Mock -> WebBT -> Native -> None.
     //    When mocked, never leak mock HR into live HRM fallback.
-    let (trainer_ok, power_w, cadence_rpm, brake, live_ftms_hr, ftms_device_name, ftms_status) =
+    //    Manual brake override (`ctrl.mock.mock_brake`) is independent of FTMS.
+    let brake = ctrl.mock.mock_brake.clamp(0.0, 1.0);
+    let (trainer_ok, power_w, cadence_rpm, live_ftms_hr, ftms_device_name, ftms_status) =
         if ctrl.mock.mock_ftms {
             (
                 true,
                 ctrl.mock.mock_watts,
                 ctrl.mock.mock_cadence,
-                ctrl.mock.mock_brake,
                 None,
                 None,
                 DeviceStatus {
@@ -529,7 +530,6 @@ pub fn resolve_sensors(
                 true,
                 wb.power_w.unwrap_or(0.0),
                 wb.cadence_rpm.unwrap_or(0.0),
-                0.0,
                 wb.heart_rate_bpm,
                 owned_name.clone(),
                 DeviceStatus {
@@ -548,7 +548,6 @@ pub fn resolve_sensors(
                 true,
                 native_ftms.power_w.unwrap_or(0.0),
                 native_ftms.cadence_rpm.unwrap_or(0.0),
-                0.0,
                 native_ftms.heart_rate_bpm,
                 owned_name.clone(),
                 DeviceStatus {
@@ -564,7 +563,6 @@ pub fn resolve_sensors(
         } else {
             (
                 false,
-                0.0,
                 0.0,
                 0.0,
                 None,
