@@ -8,6 +8,12 @@ license = "MIT"
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+default = []
+# Opt-in RWX call-site patching hooks for cadence/MoVE debugging.
+# Kept off by default so release builds contain no runtime code-patching imports.
+cadence-hooks = []
+
 [dependencies]
 gtbikevi-protocol = { path = "../protocol" }
 vicehook = { git = "https://github.com/0x000NULL/vicehook" }

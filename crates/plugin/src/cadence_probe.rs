@@ -13,16 +13,22 @@
 //! Modes cycled on `,`:
 //! - `Off` (default — zero code patching, zero per-frame work)
 //! - `Observe` (4 Hz read-only telemetry on overlay + `ViceHook.log`, zero patching)
-//! - `DumpMove` (1-shot 2 s capture of ped+bike 6-slot `fwMoveNetworkPlayer` buffers + `0x04E4DFB2` float signals)
-//! - `HookCoast` (edge-triggers `0x009F03F0(..., 0)` + `ActionDirtyComp +0x62 = 1` + intercepts `0x0127BFE3` to test coasting)
-//! - `HookLiveCadence` (maps live trainer `cadence_rpm` to stance `0`/`2` + pedal rate)
+//! - `DumpMove` (1-shot 2 s capture of ped+bike 6-slot `fwMoveNetworkPlayer` buffers; with `--features cadence-hooks`, also sniffs `0x04E4DFB2` float signals)
+//! - `HookCoast` (forces `0x009F03F0(..., 0)` + `ActionDirtyComp +0x62 = 1` every tick; with `--features cadence-hooks`, also intercepts `0x0127BFE3`)
+//! - `HookLiveCadence` (maps live trainer `cadence_rpm` to stance `0`/`2` + pedal rate directly; with `--features cadence-hooks`, also installs flush & state hooks)
+//!
+//! **Feature gate:** RWX trampoline/detour patching (`VirtualAlloc`, `VirtualProtect`,
+//! `VirtualFree`, `FlushInstructionCache`, `GetCurrentProcess`) is compiled only with
+//! `--features cadence-hooks` (off by default).
 //!
 //! **Hot-reload safety:** Call `restore_on_unload()` from `__gtbikevi_unload` before unloading.
 
 #[cfg(all(windows, not(test)))]
 use core::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
-#[cfg(all(windows, not(test)))]
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+#[cfg(any(all(windows, not(test)), feature = "cadence-hooks"))]
+use std::sync::atomic::AtomicU8;
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -40,12 +46,14 @@ pub const VK_OEM_COMMA: u32 = 0xBC; // ',' — cycle cadence MoVE probe mode
 // --- Verified GTA VI 1.0.2.1 blackboard keys, vtables, and struct offsets ---
 pub const BB_KEY_BIKE_PEDAL_RATE: u32 = 0xFD3C_3275; // f32, flags 0x000A
 pub const BB_KEY_BIKE_PEDAL_STATE: u32 = 0x42DA_9210; // i32, flags 0x8000
+#[cfg(any(test, feature = "cadence-hooks"))]
 pub const RVA_BIKE_PEDAL_RATE_VTABLE: usize = 0x065C_7310;
 
 pub const VEHICLE_TYPE_BICYCLE: u8 = 8; // at CVehicle + 0xFA
 pub const VEH_OFF_TYPE: usize = 0xFA;
 pub const ENTITY_OFF_ID: usize = 0x9C; // u32, both CPed and CVehicle
 pub const PED_BB_COMP_OFF_BB: usize = 0x40; // CBlackboard* = comp + 0x40
+#[cfg(any(all(windows, not(test)), feature = "cadence-hooks"))]
 pub const ACTION_DIRTY_OFF_FLAG: usize = 0x62; // u8 dirty flag on ActionDirtyComp
 pub const VEH_CTRL_OFF_PEDAL_STATE: usize = 0xE8; // i32
 pub const VEH_CTRL_OFF_PEDAL_EFFORT: usize = 0xEC; // f32
@@ -98,15 +106,15 @@ pub const LIVE_CADENCE_MIN_RATE: f32 = 0.15;
 pub const LIVE_CADENCE_MAX_RATE: f32 = 2.2;
 
 const OBSERVE_INTERVAL: Duration = Duration::from_millis(250); // 4 Hz
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 const UNLOAD_DRAIN_MS: u64 = 20;
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 const TRAMPOLINE_SIZE: usize = 4096;
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 const TRAMPOLINE_SCAN_LIMIT: usize = 0x4000_0000; // ±1 GiB (well within ±2 GiB rel32)
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 const TRAMPOLINE_SCAN_STEP: usize = 0x0001_0000; // 64 KiB allocation granularity
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 const TRAMPOLINE_SLOT_STRIDE: usize = 16;
 
 // --- Verified 1.0.2.1 RVAs & [UNIQUE] byte signatures ---
@@ -161,7 +169,9 @@ pub const SIG_SIGNAL_FLUSH: [u8; 28] = [
 ];
 
 pub const RVA_SIGNAL_RUNNER_FLUSH_SIG: usize = 0x051D_B228;
+#[cfg(any(test, feature = "cadence-hooks"))]
 pub const SIGNAL_RUNNER_FLUSH_CALL_OFF: usize = 0x12;
+#[cfg(feature = "cadence-hooks")]
 pub const RVA_SIGNAL_RUNNER_FLUSH_CALL: usize =
     RVA_SIGNAL_RUNNER_FLUSH_SIG + SIGNAL_RUNNER_FLUSH_CALL_OFF; // 0x051D_B23A (disp_mod8 = 3)
 pub const SIG_SIGNAL_RUNNER_FLUSH: [u8; 24] = [
@@ -183,7 +193,9 @@ pub const SIG_BIKE_STATE_SET: [u8; 28] = [
 ];
 
 pub const RVA_BIKE_STATE_CALLSITE_SIG: usize = 0x0127_BFD4;
+#[cfg(any(test, feature = "cadence-hooks"))]
 pub const BIKE_STATE_CALL_OFF: usize = 0x0F;
+#[cfg(feature = "cadence-hooks")]
 pub const RVA_BIKE_STATE_CALL: usize = RVA_BIKE_STATE_CALLSITE_SIG + BIKE_STATE_CALL_OFF; // 0x0127_BFE3 (disp_mod8 = 4)
 pub const SIG_BIKE_STATE_CALLSITE: [u8; 24] = [
     0x45, 0x89, 0xE0, 0x0F, 0x92, 0xC3, 0x8B, 0x91, 0x9C, 0x00, 0x00, 0x00, 0x48, 0x89, 0xE9, 0xE8,
@@ -208,9 +220,12 @@ pub const SIG_GET_MOVE_SLOT: [u8; 28] = [
     0x8D, 0x04, 0x42, 0x0F, 0xB6, 0x44, 0x01, 0x19, 0x48, 0x8B, 0x84, 0xC1,
 ];
 
+#[cfg(feature = "cadence-hooks")]
 pub const RVA_INSERT_FLOAT_INNER: usize = 0x04DA_2EE0;
 pub const RVA_INSERT_FLOAT_HASH_CALL_SIG: usize = 0x04E4_DFA4;
+#[cfg(any(test, feature = "cadence-hooks"))]
 pub const INSERT_FLOAT_CALL_OFF: usize = 0x0E;
+#[cfg(feature = "cadence-hooks")]
 pub const RVA_INSERT_FLOAT_CALL: usize =
     RVA_INSERT_FLOAT_HASH_CALL_SIG + INSERT_FLOAT_CALL_OFF; // 0x04E4_DFB2 (disp_mod8 = 3)
 pub const SIG_INSERT_FLOAT_HASH_CALL: [u8; 24] = [
@@ -226,43 +241,54 @@ type VehControlFn = unsafe extern "C" fn(u32) -> *mut u8;
 type SignalSetWrapperFn = unsafe extern "C" fn(u32, u32, f32);
 type BbTryGetFloatFn = unsafe extern "C" fn(*mut u8, u64, *mut f32) -> u8;
 type BbTryGetIntFn = unsafe extern "C" fn(*mut u8, u64, *mut i32) -> u8;
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 type SignalFlushFn = unsafe extern "C" fn(*mut u8, *mut u8);
+#[cfg(any(all(windows, not(test)), feature = "cadence-hooks"))]
 type BikeStateSetFn = unsafe extern "C" fn(*mut u8, u32, i32);
+#[cfg(any(all(windows, not(test)), feature = "cadence-hooks"))]
 type ActionDirtyCompFn = unsafe extern "C" fn(u32) -> *mut u8;
 #[cfg(all(windows, not(test)))]
 type MoveMgrFn = unsafe extern "C" fn(u32) -> *mut u8;
 #[cfg(all(windows, not(test)))]
 type GetMoveSlotFn = unsafe extern "C" fn(*mut u8, i8) -> *mut u8;
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 type InsertFloatInnerFn = unsafe extern "C" fn(*mut u8) -> u64;
 
 #[cfg(all(windows, not(test)))]
 mod win32 {
     use core::ffi::c_void;
 
+    #[cfg(feature = "cadence-hooks")]
     pub const MEM_COMMIT: u32 = 0x1000;
+    #[cfg(feature = "cadence-hooks")]
     pub const MEM_RESERVE: u32 = 0x2000;
+    #[cfg(feature = "cadence-hooks")]
     pub const MEM_RELEASE: u32 = 0x8000;
+    #[cfg(feature = "cadence-hooks")]
     pub const PAGE_EXECUTE_READWRITE: u32 = 0x40;
 
     #[link(name = "kernel32")]
     extern "system" {
         pub fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        #[cfg(feature = "cadence-hooks")]
         pub fn GetCurrentProcess() -> *mut c_void;
+        #[cfg(feature = "cadence-hooks")]
         pub fn VirtualAlloc(
             lp_address: *mut c_void,
             dw_size: usize,
             fl_allocation_type: u32,
             fl_protect: u32,
         ) -> *mut c_void;
+        #[cfg(feature = "cadence-hooks")]
         pub fn VirtualFree(lp_address: *mut c_void, dw_size: usize, dw_free_type: u32) -> i32;
+        #[cfg(feature = "cadence-hooks")]
         pub fn VirtualProtect(
             lp_address: *mut c_void,
             dw_size: usize,
             fl_new_protect: u32,
             lpfl_old_protect: *mut u32,
         ) -> i32;
+        #[cfg(feature = "cadence-hooks")]
         pub fn FlushInstructionCache(
             h_process: *mut c_void,
             lp_base_address: *const c_void,
@@ -272,7 +298,7 @@ mod win32 {
 }
 
 // --- Lock-free detour shared state ---
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 static HOOK_GAME_BASE: AtomicUsize = AtomicUsize::new(0);
 static PLAYER_PED_ID: AtomicU32 = AtomicU32::new(0);
 static PLAYER_VEH_ID: AtomicU32 = AtomicU32::new(0);
@@ -296,17 +322,17 @@ static MOVE_DUMP_ACTIVE: AtomicBool = AtomicBool::new(false);
 static MOVE_DUMP_BUSY: AtomicBool = AtomicBool::new(false);
 
 // Lock-free atomic range table read by `detour_insert_float` during `DumpMove`.
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 const ZERO_ATOMIC_USIZE: AtomicUsize = AtomicUsize::new(0);
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 const ZERO_ATOMIC_U8: AtomicU8 = AtomicU8::new(0);
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 static MOVE_RANGE_COUNT: AtomicUsize = AtomicUsize::new(0);
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 static MOVE_RANGE_BASE: [AtomicUsize; MAX_MOVE_RANGES] = [ZERO_ATOMIC_USIZE; MAX_MOVE_RANGES];
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 static MOVE_RANGE_END: [AtomicUsize; MAX_MOVE_RANGES] = [ZERO_ATOMIC_USIZE; MAX_MOVE_RANGES];
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 static MOVE_RANGE_META: [AtomicU8; MAX_MOVE_RANGES] = [ZERO_ATOMIC_U8; MAX_MOVE_RANGES];
 
 #[cfg(all(windows, not(test)))]
@@ -318,10 +344,10 @@ unsafe impl Sync for SyncMoveDump {}
 #[cfg(all(windows, not(test)))]
 static MOVE_DUMP_BUFFER: SyncMoveDump = SyncMoveDump(UnsafeCell::new(MoveDumpBuffer::new()));
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 static HOOK_STATE: Mutex<Option<InstalledHooks>> = Mutex::new(None);
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 #[derive(Clone, Copy, Debug)]
 struct PatchedCallsite {
     name: &'static str,
@@ -331,7 +357,7 @@ struct PatchedCallsite {
     patched_qword: u64,
 }
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 #[derive(Clone, Copy, Debug)]
 struct InstalledHooks {
     trampoline: usize,
@@ -367,6 +393,7 @@ pub struct MoveRange {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SignalSource {
     Buffer,
+    #[cfg(any(test, feature = "cadence-hooks"))]
     Hook,
 }
 
@@ -482,6 +509,7 @@ impl MoveDumpBuffer {
                 slot.hits = slot.hits.saturating_add(1);
                 match source {
                     SignalSource::Buffer => slot.buf_hits = slot.buf_hits.saturating_add(1),
+                    #[cfg(any(test, feature = "cadence-hooks"))]
                     SignalSource::Hook => slot.hook_hits = slot.hook_hits.saturating_add(1),
                 }
                 slot.buf_idx = buf_idx;
@@ -500,6 +528,7 @@ impl MoveDumpBuffer {
         if self.signal_count < MAX_MOVE_SIGNALS {
             let (buf_hits, hook_hits) = match source {
                 SignalSource::Buffer => (1, 0),
+                #[cfg(any(test, feature = "cadence-hooks"))]
                 SignalSource::Hook => (0, 1),
             };
             self.signals[self.signal_count] = MoveSignalEntry {
@@ -673,6 +702,7 @@ pub fn compute_live_cadence_override(rpm: f32) -> LiveCadenceOverride {
 }
 
 /// Computed 8-byte aligned atomic patch for an `E8 rel32` call instruction.
+#[cfg(feature = "cadence-hooks")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CallsitePatch {
     pub qword_addr: usize,
@@ -688,6 +718,7 @@ pub struct CallsitePatch {
 /// Fails if `(call_addr + 1) & 7 > 4` (displacement crosses an 8-byte boundary), if the
 /// instruction opcode inside the same qword is not `0xE8`, or if `stub_addr` is out of
 /// signed 32-bit relative jump range from `call_addr + 5`.
+#[cfg(feature = "cadence-hooks")]
 pub fn compute_callsite_patch(
     call_addr: usize,
     orig_qword: u64,
@@ -725,6 +756,7 @@ pub fn compute_callsite_patch(
 }
 
 /// Encode a 14-byte x64 absolute indirect jump stub: `FF 25 00 00 00 00 <u64 target_fn>`.
+#[cfg(feature = "cadence-hooks")]
 pub fn encode_abs_jmp_stub(target_fn: usize) -> [u8; 14] {
     let mut stub = [0u8; 14];
     stub[0..6].copy_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
@@ -733,6 +765,7 @@ pub fn encode_abs_jmp_stub(target_fn: usize) -> [u8; 14] {
 }
 
 /// Verify that `orig_rel32` at `call_addr` jumps to `expected_target`.
+#[cfg(feature = "cadence-hooks")]
 pub fn verify_call_target(call_addr: usize, orig_rel32: i32, expected_target: usize) -> bool {
     let Some(next_rip) = call_addr.checked_add(5) else {
         return false;
@@ -814,7 +847,7 @@ fn game_image_base() -> usize {
 
 fn clear_override_atomics() {
     MOVE_DUMP_ACTIVE.store(false, Ordering::Release);
-    #[cfg(all(windows, not(test)))]
+    #[cfg(all(windows, not(test), feature = "cadence-hooks"))]
     MOVE_RANGE_COUNT.store(0, Ordering::Release);
     ACTIVE_RATE_BITS.store(0, Ordering::Release);
     STATE_OVERRIDE.store(STATE_OVERRIDE_NONE, Ordering::Release);
@@ -824,6 +857,7 @@ fn clear_override_atomics() {
 
 /// Atomically set `*(u8*)(ActionDirtyComp(ped_id) + 0x62) = 1` (matching `xchg byte ptr [rax+0x62], 1`)
 /// so ActionTree immediately re-evaluates the coast/pedal transition.
+#[cfg(any(all(windows, not(test)), feature = "cadence-hooks"))]
 fn pulse_action_dirty(base: usize, ped_id: u32) -> bool {
     if base == 0 || ped_id == 0 {
         return false;
@@ -845,7 +879,7 @@ fn pulse_action_dirty(base: usize, ped_id: u32) -> bool {
     true
 }
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 unsafe extern "C" fn detour_signal_flush(runner: *mut u8, ctx: *mut u8) {
     let base = HOOK_GAME_BASE.load(Ordering::Acquire);
     if base == 0 {
@@ -883,7 +917,7 @@ unsafe extern "C" fn detour_signal_flush(runner: *mut u8, ctx: *mut u8) {
     setter(ped_id, BB_KEY_BIKE_PEDAL_RATE, rate);
 }
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 unsafe extern "C" fn detour_bike_state_set(ped: *mut u8, veh_id: u32, state: i32) {
     let base = HOOK_GAME_BASE.load(Ordering::Acquire);
     if base == 0 {
@@ -909,7 +943,7 @@ unsafe extern "C" fn detour_bike_state_set(ped: *mut u8, veh_id: u32, state: i32
     }
 }
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 fn match_atomic_move_range(addr: usize) -> Option<(u8, u8)> {
     if addr == 0 {
         return None;
@@ -927,7 +961,7 @@ fn match_atomic_move_range(addr: usize) -> Option<(u8, u8)> {
     None
 }
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 unsafe extern "C" fn detour_insert_float(entry: *mut u8) -> u64 {
     let base = HOOK_GAME_BASE.load(Ordering::Acquire);
     if base == 0 {
@@ -1082,7 +1116,7 @@ fn discover_owner_slots(
     mgr as usize
 }
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 fn publish_atomic_ranges(ranges: &[MoveRange], count: usize) {
     let n = count.min(MAX_MOVE_RANGES);
     MOVE_RANGE_COUNT.store(0, Ordering::Release);
@@ -1095,7 +1129,7 @@ fn publish_atomic_ranges(ranges: &[MoveRange], count: usize) {
     MOVE_RANGE_COUNT.store(n, Ordering::Release);
 }
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 fn alloc_trampoline_near(base: usize) -> Result<usize, &'static str> {
     let try_addr = |cand: usize| -> Option<usize> {
         if cand == 0 || cand == base {
@@ -1150,7 +1184,7 @@ fn alloc_trampoline_near(base: usize) -> Result<usize, &'static str> {
     Err("failed to allocate trampoline page within rel32 range of game base")
 }
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 fn patch_qword_atomic(
     qword_addr: usize,
     call_addr: usize,
@@ -1193,7 +1227,7 @@ fn patch_qword_atomic(
     Ok(())
 }
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 fn prepare_callsite(
     name: &'static str,
     call_addr: usize,
@@ -1224,6 +1258,7 @@ fn prepare_callsite(
     })
 }
 
+#[cfg(feature = "cadence-hooks")]
 fn ensure_hooks_installed(base: usize) -> Result<(), &'static str> {
     #[cfg(all(windows, not(test)))]
     {
@@ -1348,7 +1383,7 @@ fn ensure_hooks_installed(base: usize) -> Result<(), &'static str> {
 /// Safe to call even if hooks were never installed (becomes an immediate no-op with zero sleep).
 pub fn restore_on_unload() {
     clear_override_atomics();
-    #[cfg(all(windows, not(test)))]
+    #[cfg(all(windows, not(test), feature = "cadence-hooks"))]
     {
         let installed = match HOOK_STATE.lock() {
             Ok(mut guard) => guard.take(),
@@ -1736,6 +1771,7 @@ impl CadenceProbe {
             return;
         }
 
+        #[cfg(feature = "cadence-hooks")]
         let base = match self.ensure_sigs() {
             Ok(b) => b,
             Err(name) => {
@@ -1747,7 +1783,17 @@ impl CadenceProbe {
                 return;
             }
         };
+        #[cfg(not(feature = "cadence-hooks"))]
+        if let Err(name) = self.ensure_sigs() {
+            self.hook_error = Some(name);
+            let msg = format!("GTBikeVI: Cadence probe SIG MISMATCH ({name})");
+            vicehook::log(&msg);
+            vicehook::notify(&msg);
+            self.last_overlay_line = format!("CAD [{}] SIG MISMATCH: {name}", self.mode.label());
+            return;
+        }
 
+        #[cfg(feature = "cadence-hooks")]
         if self.mode.needs_hooks() {
             if let Err(err) = ensure_hooks_installed(base) {
                 self.hook_error = Some(err);
@@ -1792,6 +1838,7 @@ impl CadenceProbe {
                     &mut range_count,
                 );
 
+                #[cfg(feature = "cadence-hooks")]
                 let ranges_changed = buf.range_count != range_count
                     || buf.ranges[..range_count] != ranges[..range_count];
                 buf.ped_id = ped_id;
@@ -1802,6 +1849,7 @@ impl CadenceProbe {
                 buf.slots = slots;
                 buf.range_count = range_count;
                 buf.ranges = ranges;
+                #[cfg(feature = "cadence-hooks")]
                 if ranges_changed {
                     publish_atomic_ranges(&buf.ranges, buf.range_count);
                 }
@@ -1836,6 +1884,7 @@ impl CadenceProbe {
                         return;
                     }
                     MOVE_DUMP_ACTIVE.store(false, Ordering::Release);
+                    #[cfg(feature = "cadence-hooks")]
                     MOVE_RANGE_COUNT.store(0, Ordering::Release);
                     INSERT_FLOAT_TOTAL_HITS.store(0, Ordering::Relaxed);
                     INSERT_FLOAT_MATCH_HITS.store(0, Ordering::Relaxed);
@@ -1888,6 +1937,7 @@ impl CadenceProbe {
                         return;
                     }
                     MOVE_DUMP_ACTIVE.store(false, Ordering::Release);
+                    #[cfg(feature = "cadence-hooks")]
                     MOVE_RANGE_COUNT.store(0, Ordering::Release);
                     if MOVE_DUMP_BUSY
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1957,7 +2007,7 @@ impl CadenceProbe {
             }
             CadenceProbeMode::HookCoast | CadenceProbeMode::HookLiveCadence => {
                 MOVE_DUMP_ACTIVE.store(false, Ordering::Release);
-                #[cfg(all(windows, not(test)))]
+                #[cfg(all(windows, not(test), feature = "cadence-hooks"))]
                 MOVE_RANGE_COUNT.store(0, Ordering::Release);
                 if on_bike && refs.ped_id != 0 {
                     PLAYER_PED_ID.store(refs.ped_id, Ordering::Release);
@@ -1973,9 +2023,10 @@ impl CadenceProbe {
                     ACTIVE_RATE_BITS.store(rate_opt.map_or(0, f32::to_bits), Ordering::Release);
                     STATE_OVERRIDE.store(desired_state, Ordering::Release);
 
-                    // `0x0127BFE3` is edge-triggered on `new_state != ctrl_state`; kick
-                    // `0x009F03F0(ped_ptr, veh_id, desired_state)` and pulse
-                    // `ActionDirtyComp(ped_id) + 0x62 = 1` whenever they differ.
+                    // With `cadence-hooks` enabled, `0x0127BFE3` intercepts subsequent writes and
+                    // we only edge-trigger `0x009F03F0` + `ActionDirtyComp +0x62 = 1` on mismatch.
+                    // In default zero-patch builds, apply `0x009F03F0` + `ActionDirtyComp +0x62 = 1`
+                    // (and `0x00320C60` pedal rate when set) directly on every tick while mounted.
                     if refs.veh_type == Some(VEHICLE_TYPE_BICYCLE)
                         && refs.veh_id != 0
                         && !refs.ped_ptr.is_null()
@@ -1989,13 +2040,32 @@ impl CadenceProbe {
                                     ));
                                     self.last_forced_state = Some((cs, desired_state));
                                 }
-                                let set_state: BikeStateSetFn =
-                                    unsafe { core::mem::transmute(base + RVA_BIKE_STATE_SET) };
-                                unsafe { set_state(refs.ped_ptr, refs.veh_id, desired_state) };
-                                pulse_action_dirty(base, refs.ped_id);
+                                #[cfg(feature = "cadence-hooks")]
+                                {
+                                    let set_state: BikeStateSetFn =
+                                        unsafe { core::mem::transmute(base + RVA_BIKE_STATE_SET) };
+                                    unsafe { set_state(refs.ped_ptr, refs.veh_id, desired_state) };
+                                    pulse_action_dirty(base, refs.ped_id);
+                                }
                             } else {
                                 self.last_forced_state = None;
                             }
+                        }
+                        #[cfg(all(windows, not(test), not(feature = "cadence-hooks")))]
+                        {
+                            let set_state: BikeStateSetFn =
+                                unsafe { core::mem::transmute(base + RVA_BIKE_STATE_SET) };
+                            unsafe { set_state(refs.ped_ptr, refs.veh_id, desired_state) };
+                            pulse_action_dirty(base, refs.ped_id);
+                            if let Some(rate) = rate_opt {
+                                let setter: SignalSetWrapperFn =
+                                    unsafe { core::mem::transmute(base + RVA_SIGNAL_SET_WRAPPER) };
+                                unsafe { setter(refs.ped_id, BB_KEY_BIKE_PEDAL_RATE, rate) };
+                            }
+                        }
+                        #[cfg(all(not(feature = "cadence-hooks"), any(not(windows), test)))]
+                        {
+                            let _ = rate_opt;
                         }
                     }
                 } else {
@@ -2095,6 +2165,7 @@ mod tests {
         assert_eq!(max.rate, Some(2.2));
     }
 
+    #[cfg(feature = "cadence-hooks")]
     #[test]
     fn callsite_patch_flush_disp_mod8_3() {
         // Real 1.0.2.1 signal runner flush site: 0x051D_B23A (disp_mod8 = 3, rel32 = 0xA1 -> 0x051D_B2E0)
@@ -2135,6 +2206,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cadence-hooks")]
     #[test]
     fn callsite_patch_state_disp_mod8_4() {
         // Real 1.0.2.1 bike state call site: 0x0127_BFE3 (disp_mod8 = 4, rel32 = 0xFF774408 -> 0x009F_03F0)
@@ -2172,6 +2244,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "cadence-hooks")]
     #[test]
     fn callsite_patch_rejects_unaligned_and_non_call_and_out_of_range() {
         // disp_mod8 = 5 crosses 8-byte boundary
@@ -2184,6 +2257,7 @@ mod tests {
         assert!(compute_callsite_patch(0x1002, ok, 0x1_0000_0000).is_err());
     }
 
+    #[cfg(feature = "cadence-hooks")]
     #[test]
     fn callsite_patch_insert_float_disp_mod8_3() {
         // Real 1.0.2.1 InsertFloatInner call site: 0x04E4_DFB2 (disp_mod8 = 3, rel32 = 0xFFF54F29 -> 0x04DA_2EE0)
@@ -2473,13 +2547,17 @@ mod tests {
         assert!(lines[3].contains("hash=0xAAAA1111 owner=ped"));
     }
 
+    #[cfg(feature = "cadence-hooks")]
     #[test]
-    fn abs_jmp_stub_and_signature_lengths_and_constants() {
+    fn abs_jmp_stub_encoding() {
         let target: usize = 0x0123_4567_89AB_CDEF;
         let stub = encode_abs_jmp_stub(target);
         assert_eq!(&stub[0..6], &[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00]);
         assert_eq!(u64::from_le_bytes(stub[6..14].try_into().unwrap()), target as u64);
+    }
 
+    #[test]
+    fn signature_lengths_and_constants() {
         // Verify signature lengths and embedded target invariants
         assert_eq!(SIG_ENTITY_REF.len(), 24);
         assert_eq!(SIG_VEH_REF.len(), 20);
