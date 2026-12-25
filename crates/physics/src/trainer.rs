@@ -342,3 +342,145 @@ pub fn solve_cubic(a: f64, b: f64, c: f64, d: f64) -> Vec<f64> {
     }
     roots
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flat_and_climbing_equilibrium_speeds() {
+        let t = VirtualTrainer::new(TrainerConfig::default());
+        let flat = t.solve_equilibrium_speed(250.0, 0.0, 0.004, 0.0);
+        assert!(flat > 9.0 && flat < 11.5, "250W flat = {flat:.2} m/s");
+
+        let climb = t.solve_equilibrium_speed(250.0, 0.08, 0.004, 0.0);
+        assert!(climb > 2.8 && climb < 4.3, "250W @ 8% = {climb:.2} m/s");
+
+        let descent = t.solve_equilibrium_speed(0.0, -0.06, 0.004, 0.0);
+        assert!(descent > 10.0, "0W @ -6% coast = {descent:.2} m/s");
+    }
+
+    #[test]
+    fn inertia_and_auto_brake() {
+        let mut t = VirtualTrainer::new(TrainerConfig::default());
+        assert_eq!(t.cfg.auto_brake_timeout_s, 3.0);
+        for _ in 0..1200 {
+            t.step(0.05, 250.0, 90.0, 0.0, 0.0, 0.0);
+        }
+        let cruising = t.current_speed_mps();
+        assert!(cruising > 9.0, "cruising = {cruising:.2}");
+
+        // Coast briefly: speed decays smoothly, not instantaneously.
+        let after_1_tick = t.step(0.05, 0.0, 0.0, 0.0, 0.0, 0.0);
+        assert!(after_1_tick > 8.5 && after_1_tick < cruising);
+
+        // Remain in freewheel during the first < 3 s at 0 W / 0 RPM (2.5 s total).
+        for _ in 0..49 {
+            t.step(0.05, 0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        let after_2_5s = t.current_speed_mps();
+        assert!(
+            after_2_5s > 7.5 && after_2_5s < after_1_tick,
+            "after_2_5s = {after_2_5s:.2}"
+        );
+
+        // Spinning at 0 W / 80 RPM must NOT engage auto-brake even after 5 s.
+        for _ in 0..100 {
+            t.step(0.05, 0.0, 80.0, 0.0, 0.0, 0.0);
+        }
+        let after_spin_5s = t.current_speed_mps();
+        assert!(
+            after_spin_5s > 6.5 && after_spin_5s < after_2_5s,
+            "after_spin_5s = {after_spin_5s:.2}"
+        );
+
+        // After >= 3 s at 0 W / 0 RPM, auto-brake brings speed smoothly to 0.
+        for _ in 0..120 {
+            t.step(0.05, 0.0, 0.0, 0.0, 0.0, 0.0);
+        }
+        assert_eq!(t.current_speed_mps(), 0.0);
+    }
+
+    #[test]
+    fn external_decel_bleeds_down_only_when_active() {
+        let mut t = VirtualTrainer::new(TrainerConfig::default());
+        for _ in 0..1200 {
+            t.step(0.05, 250.0, 90.0, 0.0, 0.0, 0.0);
+        }
+        let initial = t.current_speed_mps();
+        assert!(initial > 9.0, "initial = {initial:.2}");
+
+        // Inactive: speed does not change.
+        assert_eq!(t.sync_external_decel(0.05, 4.0, false), initial);
+
+        // Active with higher actual speed: never pulls speed upward.
+        assert_eq!(t.sync_external_decel(0.05, 18.0, true), initial);
+
+        // Active with lower actual speed (4 m/s): blends smoothly toward 4.5 m/s.
+        let mut after = initial;
+        for _ in 0..20 {
+            after = t.sync_external_decel(0.05, 4.0, true);
+        }
+        assert!(
+            after < 5.5 && after >= 4.5,
+            "after 1s external decel = {after:.2}"
+        );
+
+        // Normal pedaling accelerates smoothly back up from the post-corner speed.
+        let after_resume = t.step(0.05, 250.0, 90.0, 0.0, 0.0, 0.0);
+        assert!(after_resume > after, "resume {after_resume:.2} <= {after:.2}");
+    }
+
+    #[test]
+    fn trainer_grade_scales_uphill_only() {
+        let cfg = TrainerConfig {
+            slope_scale: 0.5,
+            trainer_difficulty: 0.5,
+            ..Default::default()
+        };
+        assert!((cfg.trainer_grade_pct(10.0) - 2.5).abs() < 1e-4);
+        assert!((cfg.trainer_grade_pct(-10.0) - (-5.0)).abs() < 1e-4);
+        assert_eq!(cfg.trainer_grade_pct(100.0), 20.0);
+        assert_eq!(cfg.trainer_grade_pct(-100.0), -15.0);
+    }
+
+    #[test]
+    fn step_with_crr_and_signed_wind_affect_equilibrium_speed() {
+        let steady = |crr: f32, wind_mps: f32| {
+            let mut t = VirtualTrainer::new(TrainerConfig::default());
+            for _ in 0..1600 {
+                t.step_with_crr(0.05, 200.0, 88.0, 0.0, wind_mps, crr, 0.0);
+            }
+            t.current_speed_mps()
+        };
+
+        let concrete = steady(0.003, 0.0);
+        let tarmac = steady(0.004, 0.0);
+        let gravel = steady(0.012, 0.0);
+        let sand = steady(0.020, 0.0);
+        assert!(concrete > tarmac, "concrete {concrete:.2} <= tarmac {tarmac:.2}");
+        assert!(tarmac > gravel, "tarmac {tarmac:.2} <= gravel {gravel:.2}");
+        assert!(gravel > sand, "gravel {gravel:.2} <= sand {sand:.2}");
+        assert!(
+            tarmac - sand > 1.5,
+            "sand should be meaningfully slower than tarmac: {tarmac:.2} vs {sand:.2}"
+        );
+
+        let tailwind = steady(0.004, -5.0);
+        let headwind = steady(0.004, 5.0);
+        assert!(tailwind > tarmac, "tailwind {tailwind:.2} <= still {tarmac:.2}");
+        assert!(tarmac > headwind, "still {tarmac:.2} <= headwind {headwind:.2}");
+        assert!(
+            tailwind - headwind > 3.0,
+            "tailwind vs headwind delta too small: {tailwind:.2} vs {headwind:.2}"
+        );
+
+        // Non-finite Crr falls back to cfg.crr; out-of-range values clamp to 0.001..=0.050.
+        let nan_crr = steady(f32::NAN, 0.0);
+        assert!((nan_crr - tarmac).abs() < 1e-3);
+        let clamped_low = steady(-1.0, 0.0);
+        assert!((clamped_low - steady(0.001, 0.0)).abs() < 1e-3);
+        let clamped_high = steady(2.0, 0.0);
+        assert!((clamped_high - steady(0.050, 0.0)).abs() < 1e-3);
+    }
+}

@@ -58,3 +58,53 @@ impl SterzoCalibration {
         scaled.copysign(delta)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sterzo_challenge_matches_gtbikev_formula() {
+        // Explicit check including challenge % 11 == 0 edge case.
+        assert_eq!(sterzo_challenge_reply(0), 38_550);
+        assert_eq!(sterzo_challenge_reply(11), (11u16.wrapping_add(38_550) ^ 11) % 65_336);
+        let c: u16 = 0x1234;
+        let shift = (c % 11) as u32;
+        let expected = ((c.wrapping_add(38_550)) ^ ((c << shift) | (c >> (16 - shift)))) % 65_336;
+        assert_eq!(sterzo_challenge_reply(c), expected);
+    }
+
+    #[test]
+    fn sterzo_normalization_deadzone_and_damping() {
+        let cal = SterzoCalibration::default();
+        assert_eq!(cal.normalize(0.0, 10.0), 0.0);
+        assert_eq!(cal.normalize(1.4, 10.0), 0.0);
+        assert_eq!(cal.normalize(-1.4, 10.0), 0.0);
+        assert_eq!(cal.normalize(34.0, 0.0), 1.0);
+        assert_eq!(cal.normalize(-50.0, 0.0), -1.0);
+        let slow = cal.normalize(20.0, 2.0);
+        let fast = cal.normalize(20.0, 18.0);
+        assert!(fast > 0.0 && fast < slow);
+    }
+
+    #[test]
+    fn sterzo_configurable_deadband_and_scale() {
+        let mut cal = SterzoCalibration {
+            deadzone_deg: 5.0,
+            scale: 1.0,
+            ..Default::default()
+        };
+        assert_eq!(cal.normalize(4.9, 0.0), 0.0);
+        assert_eq!(cal.normalize(-4.9, 0.0), 0.0);
+        let base = cal.normalize(15.0, 0.0);
+        assert!(base > 0.0 && base < 1.0);
+
+        cal.scale = 0.5;
+        assert!((cal.normalize(15.0, 0.0) - base * 0.5).abs() < 1e-5);
+
+        cal.scale = 2.0;
+        assert!((cal.normalize(15.0, 0.0) - (base * 2.0).min(1.0)).abs() < 1e-5);
+        assert_eq!(cal.normalize(25.0, 0.0), 1.0);
+        assert_eq!(cal.normalize(-25.0, 0.0), -1.0);
+    }
+}

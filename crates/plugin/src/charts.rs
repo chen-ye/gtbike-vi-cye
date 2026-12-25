@@ -32,7 +32,7 @@ const ZONES: [ZoneInfo; 7] = [
     ZoneInfo {
         idx: 0,
         short: "Z1",
-        tag: "Z1 REC",
+        tag: "Z1 RCV",
         rgba: 0x94A3_B8FF,
         r: 0x94,
         g: 0xA3,
@@ -300,34 +300,14 @@ impl RideHistory {
         }
 
         // Single shared Y range covering both past history and all upcoming terrain samples.
-        let mut min_e = f32::INFINITY;
-        let mut max_e = f32::NEG_INFINITY;
-        for s in &past[..p_n] {
-            if s.elev_m.is_finite() {
-                min_e = min_e.min(s.elev_m);
-                max_e = max_e.max(s.elev_m);
-            }
-        }
-        for &dm in upcoming_elev_dm {
-            let e = f32::from(dm) * 0.1;
-            if e.is_finite() {
-                min_e = min_e.min(e);
-                max_e = max_e.max(e);
-            }
-        }
-        if !min_e.is_finite() || !max_e.is_finite() {
+        let Some((e_lo, e_span)) = compute_elev_range(
+            past[..p_n]
+                .iter()
+                .map(|s| s.elev_m)
+                .chain(upcoming_elev_dm.iter().map(|&dm| f32::from(dm) * 0.1)),
+        ) else {
             return;
-        }
-
-        let raw_span = max_e - min_e;
-        let (e_lo, e_hi) = if raw_span < 10.0 {
-            let mid = (min_e + max_e) * 0.5;
-            (mid - 5.0, mid + 5.0)
-        } else {
-            let pad = raw_span * 0.12;
-            (min_e - pad, max_e + pad)
         };
-        let e_span = (e_hi - e_lo).max(10.0);
 
         let pad_top = 4.0f32;
         let pad_bot = 2.0f32;
@@ -347,43 +327,59 @@ impl RideHistory {
                 ((u16::from(b) + 0xB8) / 2) as u8,
             )
         };
+        let past_style = AreaStyle {
+            y_base,
+            top_alpha: 51,
+            bot_alpha: 8,
+            ridge_width: 1.3,
+            ridge_alpha: 165,
+        };
 
         if p_n == 1 {
             let y = y_for_elev(past[0].elev_m);
             let (r, g, b) = grade_color_rgb(past[0].grade_pct);
-            let (mr, mg, mb) = mute_grade(r, g, b);
             let start_x = UPCOMING_NOW_X.saturating_sub(4);
-            for px in start_x..UPCOMING_NOW_X {
-                fill_vertical_gradient_column(buf, px, y, y_base, r, g, b, 51, 8);
-            }
-            draw_aa_line(buf, start_x as f32, y, now_x_f, y, 1.3, mr, mg, mb, 165);
+            draw_area_and_ridge(
+                buf,
+                start_x..UPCOMING_NOW_X,
+                past_style,
+                |_| Some((y, (r, g, b))),
+                core::iter::once((start_x as f32, y, now_x_f, y, mute_grade(r, g, b))),
+            );
         } else if p_n >= 2 {
-            let x_first = x_for_past(0);
-            let px_start = x_first.floor().clamp(0.0, (UPCOMING_NOW_X - 1) as f32) as usize;
-            for px in px_start..UPCOMING_NOW_X {
-                let u = ((p_n - 1) as f32 - (now_x_f - px as f32) / x_step_past)
-                    .clamp(0.0, (p_n - 1) as f32);
-                let lo = u.floor() as usize;
-                let hi = (lo + 1).min(p_n - 1);
-                let t = u - lo as f32;
-                let e = past[lo].elev_m + (past[hi].elev_m - past[lo].elev_m) * t;
-                let g = past[lo].grade_pct + (past[hi].grade_pct - past[lo].grade_pct) * t;
-                let (r, gg, b) = grade_color_rgb(g);
-                fill_vertical_gradient_column(buf, px, y_for_elev(e), y_base, r, gg, b, 51, 8);
-            }
-            for i in 0..(p_n - 1) {
+            let px_start = x_for_past(0).floor().clamp(0.0, (UPCOMING_NOW_X - 1) as f32) as usize;
+            let segs = (0..(p_n - 1)).filter_map(|i| {
                 let x0 = x_for_past(i).max(0.0);
                 let x1 = x_for_past(i + 1);
                 if x1 < 0.0 {
-                    continue;
+                    return None;
                 }
-                let y0 = y_for_elev(past[i].elev_m);
-                let y1 = y_for_elev(past[i + 1].elev_m);
                 let g_mid = (past[i].grade_pct + past[i + 1].grade_pct) * 0.5;
                 let (r, g, b) = grade_color_rgb(g_mid);
-                let (mr, mg, mb) = mute_grade(r, g, b);
-                draw_aa_line(buf, x0, y0, x1, y1, 1.3, mr, mg, mb, 165);
-            }
+                Some((
+                    x0,
+                    y_for_elev(past[i].elev_m),
+                    x1,
+                    y_for_elev(past[i + 1].elev_m),
+                    mute_grade(r, g, b),
+                ))
+            });
+            draw_area_and_ridge(
+                buf,
+                px_start..UPCOMING_NOW_X,
+                past_style,
+                |px| {
+                    let u = ((p_n - 1) as f32 - (now_x_f - px as f32) / x_step_past)
+                        .clamp(0.0, (p_n - 1) as f32);
+                    let lo = u.floor() as usize;
+                    let hi = (lo + 1).min(p_n - 1);
+                    let t = u - lo as f32;
+                    let e = past[lo].elev_m + (past[hi].elev_m - past[lo].elev_m) * t;
+                    let g = past[lo].grade_pct + (past[hi].grade_pct - past[lo].grade_pct) * t;
+                    Some((y_for_elev(e), grade_color_rgb(g)))
+                },
+                segs,
+            );
         }
 
         // Right side (NOW_X..CHART_W): single-pass column fill + crisp AA ridge for upcoming route.
@@ -391,29 +387,15 @@ impl RideHistory {
         let up_len = upcoming_elev_dm.len();
         let upcoming_total_m = (up_len - 1) as f32 * step_m;
         let right_span_px = (CHART_W - 1 - UPCOMING_NOW_X) as f32;
-
-        for px in UPCOMING_NOW_X..CHART_W {
-            let d = ((px - UPCOMING_NOW_X) as f32 / right_span_px) * window_m;
-            if d > upcoming_total_m {
-                break;
-            }
-            let u = (d / step_m).clamp(0.0, (up_len - 1) as f32);
-            let lo = (u.floor() as usize).min(up_len - 2);
-            let hi = lo + 1;
-            let t = u - lo as f32;
-            let e0 = f32::from(upcoming_elev_dm[lo]) * 0.1;
-            let e1 = f32::from(upcoming_elev_dm[hi]) * 0.1;
-            let e = e0 + (e1 - e0) * t;
-            let grade_pct = ((e1 - e0) / step_m) * 100.0;
-            let (r, g, b) = grade_color_rgb(grade_pct);
-            fill_vertical_gradient_column(buf, px, y_for_elev(e), y_base, r, g, b, 96, 16);
-        }
-
-        for i in 0..(up_len - 1) {
+        let up_style = AreaStyle {
+            y_base,
+            top_alpha: 96,
+            bot_alpha: 16,
+            ridge_width: 1.6,
+            ridge_alpha: 245,
+        };
+        let up_segs = (0..(up_len - 1)).take_while(|&i| (i as f32 * step_m) < window_m).map(|i| {
             let d0 = i as f32 * step_m;
-            if d0 >= window_m {
-                break;
-            }
             let mut d1 = (i + 1) as f32 * step_m;
             let e0 = f32::from(upcoming_elev_dm[i]) * 0.1;
             let mut e1 = f32::from(upcoming_elev_dm[i + 1]) * 0.1;
@@ -425,9 +407,29 @@ impl RideHistory {
             }
             let x0 = now_x_f + (d0 / window_m) * right_span_px;
             let x1 = now_x_f + (d1 / window_m) * right_span_px;
-            let (r, g, b) = grade_color_rgb(grade_pct);
-            draw_aa_line(buf, x0, y_for_elev(e0), x1, y_for_elev(e1), 1.6, r, g, b, 245);
-        }
+            (x0, y_for_elev(e0), x1, y_for_elev(e1), grade_color_rgb(grade_pct))
+        });
+        draw_area_and_ridge(
+            buf,
+            UPCOMING_NOW_X..CHART_W,
+            up_style,
+            |px| {
+                let d = ((px - UPCOMING_NOW_X) as f32 / right_span_px) * window_m;
+                if d > upcoming_total_m {
+                    return None;
+                }
+                let u = (d / step_m).clamp(0.0, (up_len - 1) as f32);
+                let lo = (u.floor() as usize).min(up_len - 2);
+                let hi = lo + 1;
+                let t = u - lo as f32;
+                let e0 = f32::from(upcoming_elev_dm[lo]) * 0.1;
+                let e1 = f32::from(upcoming_elev_dm[hi]) * 0.1;
+                let e = e0 + (e1 - e0) * t;
+                let grade_pct = ((e1 - e0) / step_m) * 100.0;
+                Some((y_for_elev(e), grade_color_rgb(grade_pct)))
+            },
+            up_segs,
+        );
 
         // Subtle finish tick when remaining route ends before the edge of the window.
         if upcoming_total_m < window_m - 1.0 {
@@ -652,6 +654,68 @@ fn fill_vertical_gradient_column(
     }
 }
 
+#[derive(Clone, Copy)]
+struct AreaStyle {
+    y_base: usize,
+    top_alpha: u8,
+    bot_alpha: u8,
+    ridge_width: f32,
+    ridge_alpha: u8,
+}
+
+type RidgeSeg = (f32, f32, f32, f32, (u8, u8, u8));
+
+fn compute_elev_range(values: impl Iterator<Item = f32>) -> Option<(f32, f32)> {
+    let mut min_e = f32::INFINITY;
+    let mut max_e = f32::NEG_INFINITY;
+    for e in values {
+        if e.is_finite() {
+            min_e = min_e.min(e);
+            max_e = max_e.max(e);
+        }
+    }
+    if !min_e.is_finite() || !max_e.is_finite() {
+        return None;
+    }
+    let raw_span = max_e - min_e;
+    let (e_lo, e_hi) = if raw_span < 10.0 {
+        let mid = (min_e + max_e) * 0.5;
+        (mid - 5.0, mid + 5.0)
+    } else {
+        let pad = raw_span * 0.12;
+        (min_e - pad, max_e + pad)
+    };
+    Some((e_lo, (e_hi - e_lo).max(10.0)))
+}
+
+/// Shared single-pass column fill + anti-aliased ridge renderer used by all chart variants.
+fn draw_area_and_ridge(
+    buf: &mut [u32],
+    px_range: core::ops::Range<usize>,
+    style: AreaStyle,
+    sample_px: impl Fn(usize) -> Option<(f32, (u8, u8, u8))>,
+    ridge_segs: impl Iterator<Item = RidgeSeg>,
+) {
+    for px in px_range {
+        if let Some((y_top, (r, g, b))) = sample_px(px) {
+            fill_vertical_gradient_column(
+                buf,
+                px,
+                y_top,
+                style.y_base,
+                r,
+                g,
+                b,
+                style.top_alpha,
+                style.bot_alpha,
+            );
+        }
+    }
+    for (x0, y0, x1, y1, (r, g, b)) in ridge_segs {
+        draw_aa_line(buf, x0, y0, x1, y1, style.ridge_width, r, g, b, style.ridge_alpha);
+    }
+}
+
 /// Renders the 5-minute Power + HR chart into `buf` (`CHART_W * CHART_H` premultiplied BGRA u32).
 pub fn render_power_hr_chart(history: &RideHistory, ftp_w: f32, buf: &mut [u32]) {
     assert!(buf.len() >= CHART_PIXELS, "chart buffer too small");
@@ -704,48 +768,57 @@ pub fn render_power_hr_chart(history: &RideHistory, ftp_w: f32, buf: &mut [u32])
         let p = samples[0].power_w;
         let z = classify_zone(p, ftp);
         let y = y_for_power(p);
-        let x0 = (CHART_W.saturating_sub(7)) as f32;
-        let x1 = (CHART_W - 1) as f32;
-        for px in (CHART_W.saturating_sub(7))..CHART_W {
-            fill_vertical_gradient_column(buf, px, y, y_base, z.r, z.g, z.b, 92, 16);
-        }
-        draw_aa_line(buf, x0, y, x1, y, 1.6, z.r, z.g, z.b, 245);
+        let start_x = CHART_W.saturating_sub(7);
+        draw_area_and_ridge(
+            buf,
+            start_x..CHART_W,
+            AreaStyle {
+                y_base,
+                top_alpha: 92,
+                bot_alpha: 16,
+                ridge_width: 1.6,
+                ridge_alpha: 245,
+            },
+            |_| Some((y, (z.r, z.g, z.b))),
+            core::iter::once((start_x as f32, y, (CHART_W - 1) as f32, y, (z.r, z.g, z.b))),
+        );
     } else {
         // Single pass over integer pixel columns to avoid translucent overdraw striping
         // when HISTORY_CAPACITY (300) > CHART_W (240).
-        let x_first = x_for_idx(0);
-        let px_start = x_first.round().clamp(0.0, (CHART_W - 1) as f32) as usize;
+        let px_start = x_for_idx(0).round().clamp(0.0, (CHART_W - 1) as f32) as usize;
         let right_edge = (CHART_W - 1) as f32;
-        for px in px_start..CHART_W {
-            let u =
-                ((n - 1) as f32 - (right_edge - px as f32) / x_step).clamp(0.0, (n - 1) as f32);
-            let lo = u.floor() as usize;
-            let hi = (lo + 1).min(n - 1);
-            let t = u - lo as f32;
-            let p = samples[lo].power_w + (samples[hi].power_w - samples[lo].power_w) * t;
-            let z = classify_zone(p, ftp);
-            fill_vertical_gradient_column(
-                buf,
-                px,
-                y_for_power(p),
-                y_base,
-                z.r,
-                z.g,
-                z.b,
-                92,
-                14,
-            );
-        }
-
-        // Crisp zone-colored top power trace
-        for i in 0..(n - 1) {
-            let x0 = x_for_idx(i);
-            let x1 = x_for_idx(i + 1);
-            let y0 = y_for_power(samples[i].power_w);
-            let y1 = y_for_power(samples[i + 1].power_w);
+        let segs = (0..(n - 1)).map(|i| {
             let z = classify_zone((samples[i].power_w + samples[i + 1].power_w) * 0.5, ftp);
-            draw_aa_line(buf, x0, y0, x1, y1, 1.6, z.r, z.g, z.b, 245);
-        }
+            (
+                x_for_idx(i),
+                y_for_power(samples[i].power_w),
+                x_for_idx(i + 1),
+                y_for_power(samples[i + 1].power_w),
+                (z.r, z.g, z.b),
+            )
+        });
+        draw_area_and_ridge(
+            buf,
+            px_start..CHART_W,
+            AreaStyle {
+                y_base,
+                top_alpha: 92,
+                bot_alpha: 14,
+                ridge_width: 1.6,
+                ridge_alpha: 245,
+            },
+            |px| {
+                let u = ((n - 1) as f32 - (right_edge - px as f32) / x_step)
+                    .clamp(0.0, (n - 1) as f32);
+                let lo = u.floor() as usize;
+                let hi = (lo + 1).min(n - 1);
+                let t = u - lo as f32;
+                let p = samples[lo].power_w + (samples[hi].power_w - samples[lo].power_w) * t;
+                let z = classify_zone(p, ftp);
+                Some((y_for_power(p), (z.r, z.g, z.b)))
+            },
+            segs,
+        );
     }
 
     // Coral HR trace overlay (#FB7185, ~90% alpha)
@@ -792,31 +865,16 @@ pub fn render_elevation_grade_chart(history: &RideHistory, buf: &mut [u32]) {
 
     let mut samples = [HistorySample::default(); HISTORY_CAPACITY];
     let mut n = 0usize;
-    let mut min_e = f32::INFINITY;
-    let mut max_e = f32::NEG_INFINITY;
     for s in history.iter_chronological() {
         samples[n] = *s;
         n += 1;
-        if s.elev_m < min_e {
-            min_e = s.elev_m;
-        }
-        if s.elev_m > max_e {
-            max_e = s.elev_m;
-        }
     }
-    if n == 0 || !min_e.is_finite() || !max_e.is_finite() {
+    if n == 0 {
         return;
     }
-
-    let raw_span = max_e - min_e;
-    let (e_lo, e_hi) = if raw_span < 10.0 {
-        let mid = (min_e + max_e) * 0.5;
-        (mid - 5.0, mid + 5.0)
-    } else {
-        let pad = raw_span * 0.12;
-        (min_e - pad, max_e + pad)
+    let Some((e_lo, e_span)) = compute_elev_range(samples[..n].iter().map(|s| s.elev_m)) else {
+        return;
     };
-    let e_span = (e_hi - e_lo).max(10.0);
 
     let pad_top = 4.0f32;
     let pad_bot = 2.0f32;
@@ -831,42 +889,59 @@ pub fn render_elevation_grade_chart(history: &RideHistory, buf: &mut [u32]) {
 
     if n == 1 {
         let y = y_for_elev(samples[0].elev_m);
-        let (r, g, b) = grade_color_rgb(samples[0].grade_pct);
-        let x0 = (CHART_W.saturating_sub(7)) as f32;
-        let x1 = (CHART_W - 1) as f32;
-        for px in (CHART_W.saturating_sub(7))..CHART_W {
-            fill_vertical_gradient_column(buf, px, y, y_base, r, g, b, 96, 18);
-        }
-        draw_aa_line(buf, x0, y, x1, y, 1.6, r, g, b, 245);
+        let rgb = grade_color_rgb(samples[0].grade_pct);
+        let start_x = CHART_W.saturating_sub(7);
+        draw_area_and_ridge(
+            buf,
+            start_x..CHART_W,
+            AreaStyle {
+                y_base,
+                top_alpha: 96,
+                bot_alpha: 18,
+                ridge_width: 1.6,
+                ridge_alpha: 245,
+            },
+            |_| Some((y, rgb)),
+            core::iter::once((start_x as f32, y, (CHART_W - 1) as f32, y, rgb)),
+        );
         return;
     }
 
     // Single pass over integer pixel columns to avoid translucent overdraw striping
     // when HISTORY_CAPACITY (300) > CHART_W (240).
-    let x_first = x_for_idx(0);
-    let px_start = x_first.round().clamp(0.0, (CHART_W - 1) as f32) as usize;
+    let px_start = x_for_idx(0).round().clamp(0.0, (CHART_W - 1) as f32) as usize;
     let right_edge = (CHART_W - 1) as f32;
-    for px in px_start..CHART_W {
-        let u = ((n - 1) as f32 - (right_edge - px as f32) / x_step).clamp(0.0, (n - 1) as f32);
-        let lo = u.floor() as usize;
-        let hi = (lo + 1).min(n - 1);
-        let t = u - lo as f32;
-        let e = samples[lo].elev_m + (samples[hi].elev_m - samples[lo].elev_m) * t;
-        let g = samples[lo].grade_pct + (samples[hi].grade_pct - samples[lo].grade_pct) * t;
-        let (r, gg, b) = grade_color_rgb(g);
-        fill_vertical_gradient_column(buf, px, y_for_elev(e), y_base, r, gg, b, 96, 16);
-    }
-
-    // Crisp slope-colored ridge line
-    for i in 0..(n - 1) {
-        let x0 = x_for_idx(i);
-        let x1 = x_for_idx(i + 1);
-        let y0 = y_for_elev(samples[i].elev_m);
-        let y1 = y_for_elev(samples[i + 1].elev_m);
+    let segs = (0..(n - 1)).map(|i| {
         let g_mid = (samples[i].grade_pct + samples[i + 1].grade_pct) * 0.5;
-        let (r, g, b) = grade_color_rgb(g_mid);
-        draw_aa_line(buf, x0, y0, x1, y1, 1.6, r, g, b, 245);
-    }
+        (
+            x_for_idx(i),
+            y_for_elev(samples[i].elev_m),
+            x_for_idx(i + 1),
+            y_for_elev(samples[i + 1].elev_m),
+            grade_color_rgb(g_mid),
+        )
+    });
+    draw_area_and_ridge(
+        buf,
+        px_start..CHART_W,
+        AreaStyle {
+            y_base,
+            top_alpha: 96,
+            bot_alpha: 16,
+            ridge_width: 1.6,
+            ridge_alpha: 245,
+        },
+        |px| {
+            let u = ((n - 1) as f32 - (right_edge - px as f32) / x_step).clamp(0.0, (n - 1) as f32);
+            let lo = u.floor() as usize;
+            let hi = (lo + 1).min(n - 1);
+            let t = u - lo as f32;
+            let e = samples[lo].elev_m + (samples[hi].elev_m - samples[lo].elev_m) * t;
+            let g = samples[lo].grade_pct + (samples[hi].grade_pct - samples[lo].grade_pct) * t;
+            Some((y_for_elev(e), grade_color_rgb(g)))
+        },
+        segs,
+    );
 }
 
 #[cfg(test)]
@@ -888,6 +963,7 @@ mod tests {
     fn ftp_zone_boundaries_and_fallback() {
         let palette = zone_palette();
         assert_eq!(palette.len(), 7);
+        assert_eq!(palette[0].tag, "Z1 RCV");
         assert_eq!(palette[0].rgba, 0x94A3_B8FF);
         assert_eq!(palette[1].rgba, 0x38BD_F8FF);
         assert_eq!(palette[2].rgba, 0x22C5_5EFF);

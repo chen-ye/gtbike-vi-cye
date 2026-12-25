@@ -10,6 +10,8 @@ use gtbikevi_protocol::surface;
 use vicehook::natives::{ENTITY, MISC, PATHFIND};
 use vicehook::{sys, Entity, Vector3};
 
+use crate::mem::{check_sig, mem_read_cstr_ascii, mem_read_f32, mem_read_f32x4, mem_read_u32, mem_read_usize};
+
 pub const NATIVE_GET_GROUND_Z_AND_MATERIAL: u64 = 0x004F_7197_441A_49C1;
 pub const GROUND_INCLUDE_WORLD_AND_WATER: u64 = 0x91; // bit 0 (world/map), bit 4 (props/bridges), bit 7 (water)
 pub const GROUND_EXCLUDE_NONE: u64 = 0;
@@ -316,87 +318,16 @@ pub fn query_ground_z_and_material(pos: Vector3) -> (bool, f32, u32, u32) {
     (ok, out_gz.0[0], out_mat.0[0], out_sflags.0[0])
 }
 
-fn mem_read_bytes<const N: usize>(addr: usize) -> Option<[u8; N]> {
-    if addr == 0 {
-        return None;
-    }
-    let mut buf = [0u8; N];
-    let ok = unsafe {
-        sys::memRead(
-            addr as *const core::ffi::c_void,
-            buf.as_mut_ptr().cast(),
-            N,
-        ) != 0
-    };
-    ok.then_some(buf)
-}
-
-fn mem_read_f32(addr: usize) -> Option<f32> {
-    mem_read_bytes::<4>(addr).map(f32::from_le_bytes)
-}
-
-fn mem_read_u32(addr: usize) -> Option<u32> {
-    mem_read_bytes::<4>(addr).map(u32::from_le_bytes)
-}
-
-fn mem_read_usize(addr: usize) -> Option<usize> {
-    mem_read_bytes::<8>(addr).map(|b| u64::from_le_bytes(b) as usize)
-}
-
-fn mem_read_f32x4(addr: usize) -> Option<[f32; 4]> {
-    let b = mem_read_bytes::<16>(addr)?;
-    Some([
-        f32::from_le_bytes([b[0], b[1], b[2], b[3]]),
-        f32::from_le_bytes([b[4], b[5], b[6], b[7]]),
-        f32::from_le_bytes([b[8], b[9], b[10], b[11]]),
-        f32::from_le_bytes([b[12], b[13], b[14], b[15]]),
-    ])
-}
-
-fn mem_read_cstr_ascii(addr: usize) -> Option<String> {
-    if addr == 0 {
-        return None;
-    }
-    let mut bytes = Vec::with_capacity(32);
-    if let Some(buf) = mem_read_bytes::<MAT_MAX_NAME_LEN>(addr) {
-        for b in buf {
-            if b == 0 {
-                break;
-            }
-            bytes.push(b);
-        }
-    } else {
-        // Fallback near page boundary: read 1 byte at a time up to MAT_MAX_NAME_LEN.
-        for i in 0..MAT_MAX_NAME_LEN {
-            let [b] = mem_read_bytes::<1>(addr.checked_add(i)?)?;
-            if b == 0 {
-                break;
-            }
-            bytes.push(b);
-        }
-    }
-    if bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_graphic() || *b == b' ') {
-        return None;
-    }
-    String::from_utf8(bytes).ok()
-}
-
 /// Verifies the exact 9-byte signature at `RVA 0x3E950E0` before reading any wind global RVAs.
 pub fn check_wind_sig() -> bool {
     let base = unsafe { sys::getGameBase() } as usize;
-    if base == 0 {
-        return false;
-    }
-    mem_read_bytes::<9>(base + WIND_SIG_RVA).is_some_and(|sig| sig == WIND_SIG_BYTES)
+    check_sig(base, WIND_SIG_RVA, &WIND_SIG_BYTES)
 }
 
 /// Verifies the exact 10-byte signature at `RVA 0x3EB1CAB` before reading `phMaterialMgr`.
 pub fn check_mat_mgr_sig() -> bool {
     let base = unsafe { sys::getGameBase() } as usize;
-    if base == 0 {
-        return false;
-    }
-    mem_read_bytes::<10>(base + MAT_MGR_SIG_RVA).is_some_and(|sig| sig == MAT_MGR_SIG_BYTES)
+    check_sig(base, MAT_MGR_SIG_RVA, &MAT_MGR_SIG_BYTES)
 }
 
 /// Reads the live world wind vector `(wx, wy)` in m/s and override direction (radians).
@@ -457,7 +388,7 @@ fn load_material_map() -> Option<HashMap<u32, (u8, String)>> {
         let Some(name_ptr) = mem_read_usize(entry + MAT_ENTRY_OFF_NAME_PTR) else {
             continue;
         };
-        let Some(name) = mem_read_cstr_ascii(name_ptr) else {
+        let Some(name) = mem_read_cstr_ascii(name_ptr, MAT_MAX_NAME_LEN) else {
             continue;
         };
         let hash = joaat(&name);

@@ -16,6 +16,57 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_ORIGIN_LAT: f64 = 25.7825;
 pub const DEFAULT_ORIGIN_LON: f64 = -80.1304;
 const EARTH_RADIUS_M: f64 = 6_371_000.0;
+const TELEPORT_THRESHOLD_M: f32 = 100.0;
+
+/// GTA VI world-space position in meters (`+X` East, `+Y` North, `+Z` Up).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct WorldPos {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+impl WorldPos {
+    pub const fn new(x: f32, y: f32, z: f32) -> Self {
+        Self { x, y, z }
+    }
+}
+
+impl From<[f32; 3]> for WorldPos {
+    fn from([x, y, z]: [f32; 3]) -> Self {
+        Self { x, y, z }
+    }
+}
+
+impl From<WorldPos> for [f32; 3] {
+    fn from(p: WorldPos) -> Self {
+        [p.x, p.y, p.z]
+    }
+}
+
+/// WGS84 geographic coordinate in decimal degrees.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Wgs84 {
+    pub lat: f64,
+    pub lon: f64,
+}
+
+impl Wgs84 {
+    pub const fn new(lat: f64, lon: f64) -> Self {
+        Self { lat, lon }
+    }
+}
+
+/// Outcome of attempting to record a telemetry sample into [`GpxRecorder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SampleOutcome {
+    /// Sample was throttled (`< 1000 ms` since the previous accepted sample).
+    Ignored,
+    /// Sample jumped `>= 100 m` from the previous position; re-anchored without recording time, distance, or a trackpoint.
+    Teleported,
+    /// Sample was appended as a new [`TrackPoint`].
+    Recorded,
+}
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct TrackPoint {
@@ -31,12 +82,24 @@ pub struct TrackPoint {
     pub grade_pct: f32,
 }
 
+fn default_origin_lat() -> f64 {
+    DEFAULT_ORIGIN_LAT
+}
+
+fn default_origin_lon() -> f64 {
+    DEFAULT_ORIGIN_LON
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecorderSnapshot {
     pub points: Vec<TrackPoint>,
     pub last_pos: Option<(f32, f32, f32)>,
     pub total_distance_m: f32,
     pub moving_time_s: f64,
+    #[serde(default = "default_origin_lat")]
+    pub origin_lat: f64,
+    #[serde(default = "default_origin_lon")]
+    pub origin_lon: f64,
 }
 
 /// Project local game `(x, y)` meters to WGS84 `(lat, lon)` degrees from the origin anchor.
@@ -366,13 +429,15 @@ impl GpxRecorder {
             last_pos: self.last_pos.map(|[x, y, z]| (x, y, z)),
             total_distance_m: self.total_distance_m,
             moving_time_s: self.moving_time_s,
+            origin_lat: self.origin_lat,
+            origin_lon: self.origin_lon,
         }
     }
 
     pub fn from_snapshot(snap: RecorderSnapshot) -> Self {
         Self {
-            origin_lat: DEFAULT_ORIGIN_LAT,
-            origin_lon: DEFAULT_ORIGIN_LON,
+            origin_lat: snap.origin_lat,
+            origin_lon: snap.origin_lon,
             points: snap.points,
             // Reset last_sample_time so the next sample cleanly resumes without a giant dt_s jump.
             last_sample_time: None,
@@ -409,26 +474,64 @@ impl GpxRecorder {
         heart_rate_bpm: f32,
         grade_pct: f32,
     ) -> bool {
+        matches!(
+            self.record_sample_with_grade_outcome(
+                time_utc,
+                pos,
+                speed_mps,
+                power_w,
+                cadence_rpm,
+                heart_rate_bpm,
+                grade_pct,
+            ),
+            SampleOutcome::Recorded
+        )
+    }
+
+    /// Record a sample with road grade (%) metadata, returning an explicit [`SampleOutcome`].
+    ///
+    /// Teleports (`step >= 100.0 m`) do not accumulate `moving_time_s`, do not add distance, and
+    /// do not append a trackpoint; `last_pos` and `last_sample_time` re-anchor so subsequent
+    /// riding resumes cleanly.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_sample_with_grade_outcome(
+        &mut self,
+        time_utc: DateTime<Utc>,
+        pos: [f32; 3],
+        speed_mps: f32,
+        power_w: f32,
+        cadence_rpm: f32,
+        heart_rate_bpm: f32,
+        grade_pct: f32,
+    ) -> SampleOutcome {
+        let mut dt_s = 0.0f64;
         if let Some(prev_time) = self.last_sample_time {
             let dt_ms = (time_utc - prev_time).num_milliseconds();
             if dt_ms < 1000 {
-                return false;
+                return SampleOutcome::Ignored;
             }
-            let dt_s = (dt_ms as f64 / 1000.0).min(10.0);
-            if speed_mps > 0.1 {
-                self.moving_time_s += dt_s;
-            }
+            dt_s = (dt_ms as f64 / 1000.0).min(10.0);
         }
 
+        let mut step_dist = 0.0f32;
         if let Some(prev) = self.last_pos {
             let dx = pos[0] - prev[0];
             let dy = pos[1] - prev[1];
             let dz = pos[2] - prev[2];
             let step = (dx * dx + dy * dy + dz * dz).sqrt();
-            // Reject teleports (> 100 m in a single ~1 s sample) from cumulative distance.
-            if step < 100.0 && speed_mps > 0.1 {
-                self.total_distance_m += step;
+            if step >= TELEPORT_THRESHOLD_M {
+                self.last_sample_time = Some(time_utc);
+                self.last_pos = Some(pos);
+                return SampleOutcome::Teleported;
             }
+            step_dist = step;
+        }
+
+        if self.last_sample_time.is_some() && speed_mps > 0.1 {
+            self.moving_time_s += dt_s;
+        }
+        if self.last_pos.is_some() && speed_mps > 0.1 {
+            self.total_distance_m += step_dist;
         }
 
         let (lat, lon) = project_to_wgs84(self.origin_lat, self.origin_lon, pos[0], pos[1]);
@@ -444,7 +547,7 @@ impl GpxRecorder {
         });
         self.last_sample_time = Some(time_utc);
         self.last_pos = Some(pos);
-        true
+        SampleOutcome::Recorded
     }
 
     pub fn render_xml(&self, name: &str) -> String {
@@ -532,4 +635,261 @@ fn escape_xml(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, TimeZone};
+
+    #[test]
+    fn gpx_recorder_emits_valid_extensions() {
+        let mut rec = GpxRecorder::default();
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 21, 18, 0, 0).unwrap();
+        assert!(rec.record_sample(t0, [0.0, 0.0, 5.0], 8.0, 210.0, 86.0, 145.0));
+        // Throttled under 1 s:
+        assert!(!rec.record_sample(
+            t0 + Duration::milliseconds(500),
+            [4.0, 0.0, 5.0],
+            8.0,
+            215.0,
+            87.0,
+            146.0
+        ));
+        assert!(rec.record_sample(
+            t0 + Duration::seconds(1),
+            [8.0, 0.0, 5.5],
+            8.0,
+            220.0,
+            88.0,
+            0.0
+        ));
+        assert_eq!(rec.point_count(), 2);
+        assert!((rec.total_distance_m - 8.0156).abs() < 0.05);
+
+        let xml = rec.render_xml("Vice City Cruise & Climb");
+        assert!(xml.contains("<name>Vice City Cruise &amp; Climb</name>"));
+        assert!(xml.contains("<power>210</power>"));
+        assert!(xml.contains("<gpxtpx:hr>145</gpxtpx:hr>"));
+        assert!(xml.contains("<gpxtpx:cad>86</gpxtpx:cad>"));
+        assert!(xml.contains("<power>220</power>"));
+        assert!(!xml.contains("<gpxtpx:hr>0</gpxtpx:hr>"));
+    }
+
+    #[test]
+    fn gpx_recorder_teleport_guard_skips_time_distance_and_point() {
+        let mut rec = GpxRecorder::default();
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 24, 15, 0, 0).unwrap();
+        assert_eq!(
+            rec.record_sample_with_grade_outcome(t0, [0.0, 0.0, 5.0], 8.0, 200.0, 85.0, 140.0, 0.0),
+            SampleOutcome::Recorded
+        );
+        // Under 1 s -> Ignored.
+        assert_eq!(
+            rec.record_sample_with_grade_outcome(
+                t0 + Duration::milliseconds(400),
+                [500.0, 0.0, 5.0],
+                8.0,
+                200.0,
+                85.0,
+                140.0,
+                0.0
+            ),
+            SampleOutcome::Ignored
+        );
+        // Teleport jump (>= 100 m): no moving_time_s, no distance, no appended point.
+        assert_eq!(
+            rec.record_sample_with_grade_outcome(
+                t0 + Duration::seconds(2),
+                [150.0, 0.0, 5.0],
+                8.0,
+                200.0,
+                85.0,
+                140.0,
+                0.0
+            ),
+            SampleOutcome::Teleported
+        );
+        assert_eq!(rec.point_count(), 1);
+        assert_eq!(rec.total_distance_m, 0.0);
+        assert_eq!(rec.moving_time_s, 0.0);
+        assert_eq!(rec.last_pos(), Some((150.0, 0.0, 5.0)));
+
+        // Normal riding immediately after teleport resumes cleanly.
+        assert_eq!(
+            rec.record_sample_with_grade_outcome(
+                t0 + Duration::seconds(3),
+                [158.0, 0.0, 5.0],
+                8.0,
+                210.0,
+                86.0,
+                142.0,
+                0.0
+            ),
+            SampleOutcome::Recorded
+        );
+        assert_eq!(rec.point_count(), 2);
+        assert!((rec.total_distance_m - 8.0).abs() < 1e-3);
+        assert!((rec.moving_time_s - 1.0).abs() < 1e-6);
+
+        // WorldPos conversions.
+        let wp = WorldPos::from([1.0, 2.0, 3.0]);
+        let arr: [f32; 3] = wp.into();
+        assert_eq!(arr, [1.0, 2.0, 3.0]);
+        assert_eq!(Wgs84::new(DEFAULT_ORIGIN_LAT, DEFAULT_ORIGIN_LON).lat, DEFAULT_ORIGIN_LAT);
+    }
+
+    #[test]
+    fn gpx_recorder_snapshot_roundtrip_resumes_cleanly() {
+        let mut rec = GpxRecorder::default();
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 24, 12, 0, 0).unwrap();
+        assert!(rec.record_sample_with_grade(t0, [0.0, 0.0, 10.0], 8.0, 200.0, 85.0, 140.0, 3.5));
+        assert!(rec.record_sample_with_grade(
+            t0 + Duration::seconds(2),
+            [16.0, 0.0, 10.5],
+            8.0,
+            230.0,
+            88.0,
+            150.0,
+            4.2
+        ));
+        let orig_dist = rec.total_distance_m;
+        let orig_time = rec.moving_time_s;
+
+        let snap = rec.snapshot();
+        assert_eq!(snap.points.len(), 2);
+        assert_eq!(snap.last_pos, Some((16.0, 0.0, 10.5)));
+        assert!((snap.points[1].grade_pct - 4.2).abs() < 1e-4);
+
+        // Resume hours later: moving_time_s must NOT jump because last_sample_time resets to None.
+        let mut resumed = GpxRecorder::from_snapshot(snap);
+        assert_eq!(resumed.point_count(), 2);
+        assert_eq!(resumed.total_distance_m, orig_dist);
+        assert_eq!(resumed.moving_time_s, orig_time);
+
+        let t_later = t0 + Duration::hours(3);
+        assert!(resumed.record_sample_with_grade(
+            t_later,
+            [24.0, 0.0, 11.0],
+            8.0,
+            240.0,
+            90.0,
+            155.0,
+            5.0
+        ));
+        assert_eq!(resumed.point_count(), 3);
+        assert_eq!(resumed.moving_time_s, orig_time);
+        assert!(resumed.total_distance_m > orig_dist);
+        assert!((resumed.points()[2].grade_pct - 5.0).abs() < 1e-4);
+
+        // Subsequent sample after resume increments moving_time_s normally.
+        assert!(resumed.record_sample_with_grade(
+            t_later + Duration::seconds(1),
+            [32.0, 0.0, 11.2],
+            8.0,
+            245.0,
+            91.0,
+            156.0,
+            2.0
+        ));
+        assert!((resumed.moving_time_s - (orig_time + 1.0)).abs() < 1e-4);
+
+        // grade_pct does not leak into GPX XML output.
+        let xml = resumed.render_xml("Resume Test");
+        assert!(!xml.contains("grade_pct"));
+
+        // Custom origin round-trips through snapshot/from_snapshot.
+        let mut custom = GpxRecorder::new(37.7749, -122.4194);
+        assert!(custom.record_sample(t0, [0.0, 0.0, 10.0], 8.0, 200.0, 85.0, 140.0));
+        let custom_snap = custom.snapshot();
+        assert!((custom_snap.origin_lat - 37.7749).abs() < 1e-6);
+        assert!((custom_snap.origin_lon - (-122.4194)).abs() < 1e-6);
+        let custom_resumed = GpxRecorder::from_snapshot(custom_snap);
+        assert!((custom_resumed.origin_lat - 37.7749).abs() < 1e-6);
+        assert!((custom_resumed.origin_lon - (-122.4194)).abs() < 1e-6);
+
+        // Legacy snapshot JSON without origin_lat/origin_lon defaults cleanly.
+        let legacy_json = r#"{"points":[],"last_pos":null,"total_distance_m":0.0,"moving_time_s":0.0}"#;
+        let legacy_snap: RecorderSnapshot = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy_snap.origin_lat, DEFAULT_ORIGIN_LAT);
+        assert_eq!(legacy_snap.origin_lon, DEFAULT_ORIGIN_LON);
+    }
+
+    #[test]
+    fn wgs84_world_roundtrip_across_leonida() {
+        let cases = [
+            ("Origin", 0.0f32, 0.0f32),
+            ("Vice City", 1500.0, -500.0),
+            ("Leonida Keys", -4500.0, -7000.0),
+            ("Port Gellhorn", -8000.0, 1200.0),
+            ("Mt Kalaga", -2500.0, 8000.0),
+        ];
+
+        for (label, x, y) in cases {
+            let (lat, lon) = project_to_wgs84(DEFAULT_ORIGIN_LAT, DEFAULT_ORIGIN_LON, x, y);
+            let (rx, ry) = wgs84_to_world(DEFAULT_ORIGIN_LAT, DEFAULT_ORIGIN_LON, lat, lon);
+            let err = ((rx - x).powi(2) + (ry - y).powi(2)).sqrt();
+            assert!(
+                err < 0.05,
+                "{label}: round-trip error {err:.5} m (got ({rx}, {ry}), want ({x}, {y}))"
+            );
+        }
+    }
+
+    #[test]
+    fn gpx_route_export_and_parse_roundtrip() {
+        let pts = vec![
+            (0.0f32, 0.0f32, 2.5f32),
+            (350.0, 120.0, 4.2),
+            (-1200.0, 840.0, 18.75),
+            (1800.0, -600.0, 1.1),
+        ];
+        let xml = export_route_gpx("Ocean & Beach Loop", &pts);
+        assert!(xml.contains("<name>Ocean &amp; Beach Loop</name>"));
+        assert!(xml.contains("<rte>"));
+        assert!(xml.contains("<trk>"));
+
+        let parsed = parse_gpx_points(&xml).expect("exported GPX must parse");
+        assert_eq!(parsed.len(), pts.len());
+        for (idx, (&(wx, wy, wz), &(px, py, pz))) in pts.iter().zip(parsed.iter()).enumerate() {
+            let err = ((px - wx).powi(2) + (py - wy).powi(2)).sqrt();
+            assert!(err < 0.05, "pt {idx}: xy error {err:.4} m");
+            assert!((pz.unwrap() - wz).abs() < 0.02, "pt {idx}: z mismatch {pz:?} vs {wz}");
+        }
+
+        // Route points (<rtept>) when no <trkpt> exists.
+        let (lat1, lon1) = project_to_wgs84(DEFAULT_ORIGIN_LAT, DEFAULT_ORIGIN_LON, 500.0, -250.0);
+        let rte_xml = format!(
+            r#"<?xml version="1.0"?><gpx version="1.1"><rte><rtept lat="{lat1:.7}" lon="{lon1:.7}"><ele>9.5</ele></rtept><rtept lat="{lat1:.7}" lon="{lon1:.7}"/></rte></gpx>"#
+        );
+        let rte_pts = parse_gpx_points(&rte_xml).expect("rtept GPX must parse");
+        assert_eq!(rte_pts.len(), 2);
+        assert!((rte_pts[0].0 - 500.0).abs() < 0.05);
+        assert!((rte_pts[0].1 + 250.0).abs() < 0.05);
+        assert_eq!(rte_pts[0].2, Some(9.5));
+        assert_eq!(rte_pts[1].2, None);
+
+        // Waypoints (<wpt>) when neither <trkpt> nor <rtept> exists.
+        let wpt_xml = format!(
+            r#"<?xml version="1.0"?><gpx version="1.1"><wpt lat="{lat1:.7}" lon="{lon1:.7}"><ele>3.0</ele></wpt></gpx>"#
+        );
+        let wpt_pts = parse_gpx_points(&wpt_xml).expect("wpt GPX must parse");
+        assert_eq!(wpt_pts.len(), 1);
+        assert_eq!(wpt_pts[0].2, Some(3.0));
+
+        // Preference order: <trkpt> over <wpt>.
+        let mixed_xml = format!(
+            r#"<?xml version="1.0"?><gpx version="1.1"><wpt lat="25.0" lon="-80.0"/><trk><trkseg><trkpt lat="{lat1:.7}" lon="{lon1:.7}"><ele>7.0</ele></trkpt></trkseg></trk></gpx>"#
+        );
+        let mixed_pts = parse_gpx_points(&mixed_xml).expect("mixed GPX must parse");
+        assert_eq!(mixed_pts.len(), 1);
+        assert_eq!(mixed_pts[0].2, Some(7.0));
+
+        // Namespace-prefixed tag support and empty rejection.
+        let ns_xml = format!(
+            r#"<?xml version="1.0"?><gpx:gpx xmlns:gpx="http://www.topografix.com/GPX/1/1"><gpx:trk><gpx:trkseg><gpx:trkpt lat="{lat1:.7}" lon="{lon1:.7}"/></gpx:trkseg></gpx:trk></gpx:gpx>"#
+        );
+        assert_eq!(parse_gpx_points(&ns_xml).unwrap().len(), 1);
+        assert!(parse_gpx_points("<gpx version=\"1.1\"></gpx>").is_err());
+    }
 }

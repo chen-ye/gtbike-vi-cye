@@ -7,13 +7,15 @@
 //! - `,` (`VK_OEM_COMMA`, `0xBC`): cycle cadence animation rate test (OFF -> MOVE_RATE 1.15x -> TRANSFORM_RATE 1.5x)
 //! - `.` (`VK_OEM_PERIOD`, `0xBE`): one-shot Leonida `CPathFind` road-graph dump to `leonida-roads.bin`
 
-use std::ffi::CString;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gtbikevi_protocol::surface;
 use vicehook::natives::{ENTITY, MISC, PATHFIND, PED, VEHICLE};
 use vicehook::{sys, Entity, Vector3};
 
+use crate::hud_gfx::{draw_rounded, draw_text_font, measure_text_raw, ALIGN_LEFT, FONT_COND_BOLD};
+use crate::kit::read_worn_keys;
 use crate::road_dump;
 use crate::world_env::{self, joaat, WorldEnv};
 
@@ -28,20 +30,13 @@ const PROBE_INTERVAL: Duration = Duration::from_millis(500);
 const CADENCE_MOVE_RATE: f32 = 1.15;
 const CADENCE_TRANSFORM_RATE: f32 = 1.5;
 
-const FONT_COND_BOLD: i32 = 2;
-const ALIGN_LEFT: i32 = 0;
+static SAVED_PROBE_OUTFIT: Mutex<Option<(u32, Entity)>> = Mutex::new(None);
 
-/// Matches `VhWornKey` in ViceHook `sdk/inc/main.h` (24 bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
-struct VhWornKey {
-    item: u32,
-    category: u32,
-    key: [u8; 12],
-    has_key: u32,
+fn set_global_probe_outfit(entry: Option<(u32, Entity)>) {
+    if let Ok(mut guard) = SAVED_PROBE_OUTFIT.lock() {
+        *guard = entry;
+    }
 }
-
-const _: () = assert!(core::mem::size_of::<VhWornKey>() == 24);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CadenceProbeMode {
@@ -230,8 +225,27 @@ impl Probes {
         }
     }
 
+    /// Release any outfit snapshot held by diagnostic probes during `__gtbikevi_unload`.
+    pub fn release_resources() {
+        let entry = SAVED_PROBE_OUTFIT.lock().ok().and_then(|mut g| g.take());
+        if let Some((saved, ped)) = entry {
+            if saved != 0 {
+                let ok = if ped.valid() {
+                    unsafe { sys::outfitApply(ped, saved) != 0 }
+                } else {
+                    false
+                };
+                unsafe { sys::outfitRelease(saved) };
+                vicehook::log(&format!(
+                    "GTBikeVI [PROBE]: released saved outfit=0x{saved:08X} ok={ok}"
+                ));
+            }
+        }
+    }
+
     fn toggle_cycling_kit(&mut self, me: Entity) {
         if let Some(saved) = self.saved_outfit.take() {
+            set_global_probe_outfit(None);
             let ok = unsafe { sys::outfitApply(me, saved) != 0 };
             unsafe { sys::outfitRelease(saved) };
             vicehook::log(&format!("GTBikeVI [KIT]: restore saved=0x{saved:08X} ok={ok}"));
@@ -354,6 +368,7 @@ impl Probes {
 
         if saved != 0 {
             self.saved_outfit = Some(saved);
+            set_global_probe_outfit(Some((saved, me)));
         }
         vicehook::notify(&format!(
             "GTBikeVI: Kit {equipped}/{tried} equipped ({} keys) — ' restores",
@@ -383,28 +398,6 @@ impl Probes {
         };
         vicehook::log(msg);
         vicehook::notify(msg);
-    }
-}
-
-fn read_worn_keys(ped: Entity) -> Vec<VhWornKey> {
-    let mut cap = 64usize;
-    loop {
-        let mut buf = vec![VhWornKey::default(); cap];
-        let n = unsafe { sys::pedWornKeys(ped, buf.as_mut_ptr().cast(), cap as i32) };
-        if n <= 0 {
-            return Vec::new();
-        }
-        let n = n as usize;
-        if n <= cap {
-            buf.truncate(n);
-            return buf;
-        }
-        cap = n.min(256);
-        if cap < n {
-            buf.resize(cap, VhWornKey::default());
-            let _ = unsafe { sys::pedWornKeys(ped, buf.as_mut_ptr().cast(), cap as i32) };
-            return buf;
-        }
     }
 }
 
@@ -516,28 +509,16 @@ fn draw_probe_overlay(line: &str) {
     let x = 0.012;
     let y = 0.014;
     let size = 0.0125;
-    let c = CString::new(line.replace('\0', " ")).unwrap_or_default();
-    let tw = unsafe { sys::getTextWidthFont(c.as_ptr(), size, FONT_COND_BOLD) };
     let pad_x = 0.005;
-    let bg_w = if tw.is_finite() && tw > 0.0 {
-        tw + pad_x * 2.0
-    } else {
-        0.36
-    };
-    unsafe {
-        sys::drawGradient(x - pad_x, y - 0.002, bg_w, 0.019, 0x0A0E_14D8, 0x0A0E_14D8, 0, 0.003, 0.0);
-        sys::drawTextFont(c.as_ptr(), x, y, size, 0xE2E8_F0FF, ALIGN_LEFT, FONT_COND_BOLD);
-    }
+    let bg_w = measure_text_raw(line, size, FONT_COND_BOLD)
+        .map_or(0.36, |tw| tw + pad_x * 2.0);
+    draw_rounded(x - pad_x, y - 0.002, bg_w, 0.019, 0x0A0E_14D8, 0x0A0E_14D8, 0.003, 0.0);
+    draw_text_font(line, x, y, size, 0xE2E8_F0FF, ALIGN_LEFT, FONT_COND_BOLD);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn worn_key_matches_main_h_layout() {
-        assert_eq!(core::mem::size_of::<VhWornKey>(), 24);
-    }
 
     #[test]
     fn cadence_mode_cycles_cleanly() {

@@ -9,18 +9,20 @@
 //! - Double-buffered chart textures to satisfy ViceHook's dirty-tracking repaint behavior
 //! - Background 1 Hz `RideHistory` recording even while HUD is Off
 
-use std::ffi::CString;
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::time::{Duration, Instant};
 
-use gtbikevi_protocol::{cmd_flags, hud_mode, CommandPacket, RouteTarget, BIKE_MODELS};
+use gtbikevi_protocol::{bike_model_name, cmd_flags, hud_mode, CommandPacket, RouteTarget};
 use vicehook::natives::GRAPHICS;
 use vicehook::sys;
 
 use crate::charts::{
     classify_zone, effective_ftp, grade_color_rgba, render_elevation_grade_chart,
-    render_power_hr_chart, zone_palette, HistorySample, RideHistory, CHART_H, CHART_PIXELS,
-    CHART_W, UPCOMING_WINDOW_M,
+    render_power_hr_chart, zone_palette, HistorySample, RideHistory, ZoneInfo, CHART_H,
+    CHART_PIXELS, CHART_W, UPCOMING_WINDOW_M,
+};
+use crate::hud_gfx::{
+    draw_rect, draw_rounded, draw_text_font, measure_text, register_layer, register_texture,
+    ALIGN_CENTER, ALIGN_LEFT, ALIGN_RIGHT, FONT_COND_BOLD, FONT_COND_SEMI,
 };
 
 const REF_ASPECT: f32 = 16.0 / 9.0;
@@ -98,39 +100,6 @@ const COMPACT_FOOT_Y: f32 = 0.236;
 
 const MINIMAL_W_HU: f32 = 0.440;
 const MINIMAL_H: f32 = 0.046;
-
-const FONT_COND_BOLD: i32 = 2; // Bahnschrift Bold Condensed
-const FONT_COND_SEMI: i32 = 3; // Bahnschrift SemiBold SemiCondensed
-
-const ALIGN_LEFT: i32 = 0;
-const ALIGN_CENTER: i32 = 1;
-const ALIGN_RIGHT: i32 = 2;
-
-// Global atomic handle registry for safe teardown in `__gtbikevi_unload`.
-static BEZEL_LAYER: AtomicI32 = AtomicI32::new(0);
-static PWR_TEX: [AtomicI32; 2] = [AtomicI32::new(-1), AtomicI32::new(-1)];
-static ELEV_TEX: [AtomicI32; 2] = [AtomicI32::new(-1), AtomicI32::new(-1)];
-
-/// Releases any cached ViceHook layer and chart textures allocated by the HUD.
-/// Safe to call multiple times during unload/hot-reload.
-pub fn release_registered_resources() {
-    let layer = BEZEL_LAYER.swap(0, Ordering::SeqCst);
-    if layer > 0 {
-        unsafe { sys::layerFree(layer) };
-    }
-    for slot in &PWR_TEX {
-        let tex = slot.swap(-1, Ordering::SeqCst);
-        if tex >= 0 {
-            unsafe { sys::releaseTexture(tex) };
-        }
-    }
-    for slot in &ELEV_TEX {
-        let tex = slot.swap(-1, Ordering::SeqCst);
-        if tex >= 0 {
-            unsafe { sys::releaseTexture(tex) };
-        }
-    }
-}
 
 pub fn sanitize_aspect(raw: f32) -> f32 {
     if raw.is_finite() && (MIN_ASPECT..=MAX_ASPECT).contains(&raw) {
@@ -369,7 +338,7 @@ impl HudRenderer {
             return;
         }
         self.bezel_layer = layer;
-        BEZEL_LAYER.store(layer, Ordering::SeqCst);
+        register_layer(layer);
         self.bezel_key = Some(key);
 
         if layout.mode == hud_mode::MINIMAL {
@@ -380,7 +349,28 @@ impl HudRenderer {
         unsafe { sys::layerEnd() };
     }
 
-    fn ensure_chart_textures(&mut self, now: Instant) -> bool {
+    fn render_charts(&mut self, ftp_w: f32, route: Option<&RouteTarget>) {
+        render_power_hr_chart(&self.history, ftp_w, &mut self.pwr_buf);
+        if let Some(rt) =
+            route.filter(|r| r.active && r.upcoming_step_m > 0 && r.upcoming_elev_dm.len() >= 2)
+        {
+            self.history.render_elevation_with_upcoming(
+                &mut self.elev_buf,
+                &rt.upcoming_elev_dm,
+                rt.upcoming_step_m,
+                UPCOMING_WINDOW_M,
+            );
+        } else {
+            render_elevation_grade_chart(&self.history, &mut self.elev_buf);
+        }
+    }
+
+    fn ensure_chart_textures(
+        &mut self,
+        now: Instant,
+        ftp_w: f32,
+        route: Option<&RouteTarget>,
+    ) -> bool {
         let all_ready = self.pwr_tex[0] >= 0
             && self.pwr_tex[1] >= 0
             && self.elev_tex[0] >= 0
@@ -395,6 +385,11 @@ impl HudRenderer {
         }
         self.last_tex_attempt = Some(now);
 
+        // Render real chart pixels once before initial allocation to avoid uploading zeroed buffers.
+        self.render_charts(ftp_w, route);
+        let pwr_active_was_missing = self.pwr_tex[self.pwr_active] < 0;
+        let elev_active_was_missing = self.elev_tex[self.elev_active] < 0;
+
         let w = CHART_W as i32;
         let h = CHART_H as i32;
         for i in 0..2 {
@@ -402,64 +397,59 @@ impl HudRenderer {
                 let id = unsafe { sys::createTextureFromPixels(self.pwr_buf.as_ptr(), w, h) };
                 if id >= 0 {
                     self.pwr_tex[i] = id;
-                    PWR_TEX[i].store(id, Ordering::SeqCst);
+                    register_texture(id);
                 }
             }
             if self.elev_tex[i] < 0 {
                 let id = unsafe { sys::createTextureFromPixels(self.elev_buf.as_ptr(), w, h) };
                 if id >= 0 {
                     self.elev_tex[i] = id;
-                    ELEV_TEX[i].store(id, Ordering::SeqCst);
+                    register_texture(id);
                 }
             }
         }
-        self.charts_dirty = true;
-        self.pwr_tex[0] >= 0
+        let now_ready = self.pwr_tex[0] >= 0
             && self.pwr_tex[1] >= 0
             && self.elev_tex[0] >= 0
-            && self.elev_tex[1] >= 0
+            && self.elev_tex[1] >= 0;
+        self.charts_dirty = !(now_ready && pwr_active_was_missing && elev_active_was_missing);
+        now_ready
     }
 
     fn upload_charts_if_dirty(&mut self, ftp_w: f32, route: Option<&RouteTarget>) {
         if !self.charts_dirty {
             return;
         }
-        render_power_hr_chart(&self.history, ftp_w, &mut self.pwr_buf);
-        if let Some(rt) =
-            route.filter(|r| r.active && r.upcoming_step_m > 0 && r.upcoming_elev_dm.len() >= 2)
-        {
-            self.history.render_elevation_with_upcoming(
-                &mut self.elev_buf,
-                &rt.upcoming_elev_dm,
-                rt.upcoming_step_m,
-                UPCOMING_WINDOW_M,
-            );
-        } else {
-            render_elevation_grade_chart(&self.history, &mut self.elev_buf);
-        }
+        self.render_charts(ftp_w, route);
 
         let w = CHART_W as i32;
         let h = CHART_H as i32;
 
         let pwr_next = self.pwr_active ^ 1;
         let pwr_id = self.pwr_tex[pwr_next];
+        let mut pwr_ok = false;
         if pwr_id >= 0 {
             let ok = unsafe { sys::setTexturePixels(pwr_id, self.pwr_buf.as_ptr(), w, h) };
             if ok != 0 {
                 self.pwr_active = pwr_next;
+                pwr_ok = true;
             }
         }
 
         let elev_next = self.elev_active ^ 1;
         let elev_id = self.elev_tex[elev_next];
+        let mut elev_ok = false;
         if elev_id >= 0 {
             let ok = unsafe { sys::setTexturePixels(elev_id, self.elev_buf.as_ptr(), w, h) };
             if ok != 0 {
                 self.elev_active = elev_next;
+                elev_ok = true;
             }
         }
 
-        self.charts_dirty = false;
+        if pwr_ok && elev_ok {
+            self.charts_dirty = false;
+        }
     }
 
     fn draw_head_unit(&mut self, layout: &HudLayout, frame: &HudFrame<'_>, full: bool) {
@@ -519,26 +509,22 @@ impl HudRenderer {
             0x6474_8BFF
         };
         let has_hr = cmd.heart_rate_bpm.is_finite() && cmd.heart_rate_bpm >= 1.0;
+        let mock_mode = (cmd.flags & cmd_flags::MOCK_MODE) != 0;
+        let trainer_ok = (cmd.flags & cmd_flags::TRAINER_OK) != 0;
+        let y_hero = layout.lcd_y + FULL_HERO_HDR_Y;
+        let right_hero_label = if full { "HEART" } else { "W/KG" };
+        draw_hero_header(
+            layout,
+            y_hero,
+            right_hero_label,
+            has_power,
+            zone,
+            trainer_ok,
+            mock_mode,
+        );
+        let hr_dot_col = hr_status_dot_color(has_hr, mock_mode);
 
         if full {
-            let mock_mode = (cmd.flags & cmd_flags::MOCK_MODE) != 0;
-            let trainer_ok = (cmd.flags & cmd_flags::TRAINER_OK) != 0;
-            // Band 1: Effort (POWER + zone left / HEART right, colocated W/kg | % FTP caption)
-            let y_hero = layout.lcd_y + FULL_HERO_HDR_Y;
-            draw_text_font("POWER", layout.content_x, y_hero, 0.0095, 0x6474_8BFF, ALIGN_LEFT, FONT_COND_SEMI);
-            let label_tag_x = layout.content_x + hu_to_x(0.036, layout.aspect);
-            let zone_tag = if has_power { zone.tag } else { "IDLE" };
-            let zone_col = if has_power { zone.rgba } else { 0x6474_8BFF };
-            draw_text_font(zone_tag, label_tag_x, y_hero, 0.0095, zone_col, ALIGN_LEFT, FONT_COND_BOLD);
-            draw_power_status_badge(
-                label_tag_x + measure_text(zone_tag, 0.0095, FONT_COND_BOLD, layout.aspect) + hu_to_x(0.007, layout.aspect),
-                y_hero,
-                layout.aspect,
-                trainer_ok,
-                mock_mode,
-            );
-            draw_text_font("HEART", layout.right_x, y_hero, 0.0095, 0x6474_8BFF, ALIGN_RIGHT, FONT_COND_SEMI);
-
             let watts_str = format!("{safe_power:.0}");
             let watts_size = FULL_HERO_WATTS_SIZE;
             let watts_y = layout.lcd_y + FULL_HERO_VAL_Y;
@@ -586,26 +572,16 @@ impl HudRenderer {
                 ALIGN_RIGHT,
                 FONT_COND_BOLD,
             );
-            let hr_dot_col = if mock_mode {
-                Some(0x38BD_F8FF)
-            } else if !has_hr {
-                Some(0x4755_69FF)
-            } else {
-                None
-            };
             if let Some(dot_col) = hr_dot_col {
                 let hr_val_w = measure_text(&hr_val_str, hr_val_size, FONT_COND_BOLD, layout.aspect);
                 let hr_dot_h = 0.0052;
                 let hr_dot_w = hu_to_x(hr_dot_h, layout.aspect);
-                draw_rounded(
+                draw_status_dot(
                     hr_val_right - hr_val_w - hr_gap - hr_dot_w,
-                    hr_y + hr_val_size * 0.62 - hr_dot_h * 0.5,
-                    hr_dot_w,
+                    hr_y + hr_val_size * 0.62,
                     hr_dot_h,
+                    layout.aspect,
                     dot_col,
-                    dot_col,
-                    hr_dot_h * 0.5,
-                    0.0,
                 );
             }
 
@@ -742,7 +718,7 @@ impl HudRenderer {
                 FONT_COND_SEMI,
             );
 
-            if self.ensure_chart_textures(frame.now) {
+            if self.ensure_chart_textures(frame.now, ftp, frame.route) {
                 self.upload_charts_if_dirty(ftp, frame.route);
                 let pwr_id = self.pwr_tex[self.pwr_active];
                 let elev_id = self.elev_tex[self.elev_active];
@@ -802,24 +778,7 @@ impl HudRenderer {
                 frame.override_enabled,
             );
         } else {
-            let mock_mode = (cmd.flags & cmd_flags::MOCK_MODE) != 0;
-            let trainer_ok = (cmd.flags & cmd_flags::TRAINER_OK) != 0;
             // Compact mode: no-plot portrait head unit (each metric appears exactly once)
-            let y_hero = layout.lcd_y + 0.008;
-            draw_text_font("POWER", layout.content_x, y_hero, 0.0095, 0x6474_8BFF, ALIGN_LEFT, FONT_COND_SEMI);
-            let label_tag_x = layout.content_x + hu_to_x(0.036, layout.aspect);
-            let zone_tag = if has_power { zone.tag } else { "IDLE" };
-            let zone_col = if has_power { zone.rgba } else { 0x6474_8BFF };
-            draw_text_font(zone_tag, label_tag_x, y_hero, 0.0095, zone_col, ALIGN_LEFT, FONT_COND_BOLD);
-            draw_power_status_badge(
-                label_tag_x + measure_text(zone_tag, 0.0095, FONT_COND_BOLD, layout.aspect) + hu_to_x(0.007, layout.aspect),
-                y_hero,
-                layout.aspect,
-                trainer_ok,
-                mock_mode,
-            );
-            draw_text_font("W/KG", layout.right_x, y_hero, 0.0095, 0x6474_8BFF, ALIGN_RIGHT, FONT_COND_SEMI);
-
             let watts_str = format!("{safe_power:.0}");
             let watts_size = 0.044;
             let watts_y = y_hero + 0.013;
@@ -894,26 +853,14 @@ impl HudRenderer {
             } else {
                 draw_metric_cell(col2_x, y_r2, layout.aspect, "HEART", "--", "bpm", 0x6474_8BFF);
             }
-            let compact_hr_dot = if mock_mode {
-                Some(0x38BD_F8FF)
-            } else if !has_hr {
-                Some(0x4755_69FF)
-            } else {
-                None
-            };
-            if let Some(dot_col) = compact_hr_dot {
-                let dot_h = 0.0046;
-                let dot_w = hu_to_x(dot_h, layout.aspect);
+            if let Some(dot_col) = hr_dot_col {
                 let heart_w = measure_text("HEART", 0.009, FONT_COND_SEMI, layout.aspect);
-                draw_rounded(
+                draw_status_dot(
                     col2_x + heart_w + hu_to_x(0.003, layout.aspect),
-                    y_r2 + 0.002 + 0.009 * 0.62 - dot_h * 0.5,
-                    dot_w,
-                    dot_h,
+                    y_r2 + 0.002 + 0.009 * 0.62,
+                    0.0046,
+                    layout.aspect,
                     dot_col,
-                    dot_col,
-                    dot_h * 0.5,
-                    0.0,
                 );
             }
 
@@ -970,7 +917,7 @@ impl HudRenderer {
 
         let Some(cmd) = frame.cmd else {
             draw_rounded(dot_x, dot_y, dot_sz_w, dot_sz_h, 0x6474_8BFF, 0x6474_8BFF, dot_sz_h * 0.5, 0.0);
-            let model = BIKE_MODELS[frame.bike_idx.min(BIKE_MODELS.len() - 1)];
+            let model = bike_model_name(frame.bike_idx.min(u8::MAX as usize) as u8);
             draw_text_font(
                 &format!("OFFLINE  |  F11 {model}"),
                 dot_x + dot_sz_w + hu_to_x(0.010, layout.aspect),
@@ -1158,104 +1105,24 @@ fn record_head_unit_bezel(layout: &HudLayout, online: bool) {
         let line_w = hu_to_x(0.0011, layout.aspect);
         if layout.mode == hud_mode::FULL {
             // Band 1 (Effort + Power/HR chart) -> Band 2 (2x2 riding stats)
-            unsafe {
-                sys::drawRect(
-                    layout.content_x,
-                    layout.lcd_y + FULL_DIV_B1_B2,
-                    layout.content_w,
-                    line_h,
-                    div_col,
-                );
-            }
+            draw_rect(layout.content_x, layout.lcd_y + FULL_DIV_B1_B2, layout.content_w, line_h, div_col);
             // Band 2 2x2 grid crosshair (SPEED | CADENCE / DIST | TIME)
-            unsafe {
-                sys::drawRect(
-                    layout.content_x,
-                    layout.lcd_y + FULL_DIV_B2_MID_H,
-                    layout.content_w,
-                    line_h,
-                    div_col,
-                );
-            }
-            unsafe {
-                sys::drawRect(
-                    layout.col_mid_x - line_w * 0.5,
-                    layout.lcd_y + FULL_R1_Y,
-                    line_w,
-                    FULL_DIV_B2_CROSS_H,
-                    div_col,
-                );
-            }
+            draw_rect(layout.content_x, layout.lcd_y + FULL_DIV_B2_MID_H, layout.content_w, line_h, div_col);
+            draw_rect(layout.col_mid_x - line_w * 0.5, layout.lcd_y + FULL_R1_Y, line_w, FULL_DIV_B2_CROSS_H, div_col);
             // Band 2 -> Band 3 (Terrain + Elevation/Grade chart)
-            unsafe {
-                sys::drawRect(
-                    layout.content_x,
-                    layout.lcd_y + FULL_DIV_B2_B3,
-                    layout.content_w,
-                    line_h,
-                    div_col,
-                );
-            }
+            draw_rect(layout.content_x, layout.lcd_y + FULL_DIV_B2_B3, layout.content_w, line_h, div_col);
             // Band 3 -> Band 4 (Steer/Brake + status footer)
-            unsafe {
-                sys::drawRect(
-                    layout.content_x,
-                    layout.lcd_y + FULL_DIV_B3_B4,
-                    layout.content_w,
-                    line_h,
-                    div_col,
-                );
-            }
+            draw_rect(layout.content_x, layout.lcd_y + FULL_DIV_B3_B4, layout.content_w, line_h, div_col);
         } else {
             // Compact hero power divider
-            unsafe {
-                sys::drawRect(
-                    layout.content_x,
-                    layout.lcd_y + COMPACT_DIV_HERO,
-                    layout.content_w,
-                    line_h,
-                    div_col,
-                );
-            }
+            draw_rect(layout.content_x, layout.lcd_y + COMPACT_DIV_HERO, layout.content_w, line_h, div_col);
             // Compact 2x2 grid crosshair (SPEED | GRADE / CADENCE | HEART)
-            unsafe {
-                sys::drawRect(
-                    layout.content_x,
-                    layout.lcd_y + COMPACT_DIV_MID_H,
-                    layout.content_w,
-                    line_h,
-                    div_col,
-                );
-            }
-            unsafe {
-                sys::drawRect(
-                    layout.col_mid_x - line_w * 0.5,
-                    layout.lcd_y + COMPACT_R1_Y,
-                    line_w,
-                    COMPACT_DIV_CROSS_H,
-                    div_col,
-                );
-            }
+            draw_rect(layout.content_x, layout.lcd_y + COMPACT_DIV_MID_H, layout.content_w, line_h, div_col);
+            draw_rect(layout.col_mid_x - line_w * 0.5, layout.lcd_y + COMPACT_R1_Y, line_w, COMPACT_DIV_CROSS_H, div_col);
             // Compact secondary dist/time divider
-            unsafe {
-                sys::drawRect(
-                    layout.content_x,
-                    layout.lcd_y + COMPACT_DIV_SEC,
-                    layout.content_w,
-                    line_h,
-                    div_col,
-                );
-            }
+            draw_rect(layout.content_x, layout.lcd_y + COMPACT_DIV_SEC, layout.content_w, line_h, div_col);
             // Compact footer divider
-            unsafe {
-                sys::drawRect(
-                    layout.content_x,
-                    layout.lcd_y + COMPACT_DIV_FOOT,
-                    layout.content_w,
-                    line_h,
-                    div_col,
-                );
-            }
+            draw_rect(layout.content_x, layout.lcd_y + COMPACT_DIV_FOOT, layout.content_w, line_h, div_col);
         }
     }
 
@@ -1342,7 +1209,7 @@ fn draw_top_leds(layout: &HudLayout, active_zone_idx: Option<usize>) {
 fn draw_offline_lcd(layout: &HudLayout, bike_idx: usize) {
     let cx = layout.lcd_x + layout.lcd_w * 0.5;
     let mid_y = layout.lcd_y + layout.lcd_h * 0.36;
-    let model = BIKE_MODELS[bike_idx.min(BIKE_MODELS.len() - 1)];
+    let model = bike_model_name(bike_idx.min(u8::MAX as usize) as u8);
 
     draw_text_font(
         "BRIDGE OFFLINE",
@@ -1503,30 +1370,18 @@ fn draw_route_dist_sparkline(
             } else {
                 (0x94A3_B81C, 0x94A3_B83A)
             };
-            unsafe {
-                sys::drawRect(bar_x, bar_y, bar_w, bar_h, fill_col);
-                sys::drawRect(bar_x, bar_y, bar_w, cap_h.min(bar_h), cap_col);
-            }
+            draw_rect(bar_x, bar_y, bar_w, bar_h, fill_col);
+            draw_rect(bar_x, bar_y, bar_w, cap_h.min(bar_h), cap_col);
         }
     } else {
         let fill_w = cell_w * progress;
         let line_h = 0.0016;
         if fill_w > 0.0 {
-            unsafe {
-                sys::drawRect(
-                    cell_x,
-                    inner_bot - max_bar_h,
-                    fill_w,
-                    max_bar_h,
-                    0x38BD_F828,
-                );
-            }
+            draw_rect(cell_x, inner_bot - max_bar_h, fill_w, max_bar_h, 0x38BD_F828);
         }
-        unsafe {
-            sys::drawRect(cell_x, inner_bot - line_h, cell_w, line_h, 0x94A3_B824);
-            if fill_w > 0.0 {
-                sys::drawRect(cell_x, inner_bot - line_h, fill_w, line_h, 0x38BD_F8B0);
-            }
+        draw_rect(cell_x, inner_bot - line_h, cell_w, line_h, 0x94A3_B824);
+        if fill_w > 0.0 {
+            draw_rect(cell_x, inner_bot - line_h, fill_w, line_h, 0x38BD_F8B0);
         }
     }
 }
@@ -1612,6 +1467,48 @@ fn draw_route_dist_cell(
     );
 }
 
+#[inline]
+fn hr_status_dot_color(has_hr: bool, mock_mode: bool) -> Option<u32> {
+    if mock_mode {
+        Some(0x38BD_F8FF)
+    } else if !has_hr {
+        Some(0x4755_69FF)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn draw_status_dot(x: f32, cy: f32, dot_h: f32, aspect: f32, col: u32) {
+    let dot_w = hu_to_x(dot_h, aspect);
+    draw_rounded(x, cy - dot_h * 0.5, dot_w, dot_h, col, col, dot_h * 0.5, 0.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hero_header(
+    layout: &HudLayout,
+    y_hero: f32,
+    right_label: &str,
+    has_power: bool,
+    zone: ZoneInfo,
+    trainer_ok: bool,
+    mock_mode: bool,
+) {
+    draw_text_font("POWER", layout.content_x, y_hero, 0.0095, 0x6474_8BFF, ALIGN_LEFT, FONT_COND_SEMI);
+    let label_tag_x = layout.content_x + hu_to_x(0.036, layout.aspect);
+    let zone_tag = if has_power { zone.tag } else { "IDLE" };
+    let zone_col = if has_power { zone.rgba } else { 0x6474_8BFF };
+    draw_text_font(zone_tag, label_tag_x, y_hero, 0.0095, zone_col, ALIGN_LEFT, FONT_COND_BOLD);
+    draw_power_status_badge(
+        label_tag_x + measure_text(zone_tag, 0.0095, FONT_COND_BOLD, layout.aspect) + hu_to_x(0.007, layout.aspect),
+        y_hero,
+        layout.aspect,
+        trainer_ok,
+        mock_mode,
+    );
+    draw_text_font(right_label, layout.right_x, y_hero, 0.0095, 0x6474_8BFF, ALIGN_RIGHT, FONT_COND_SEMI);
+}
+
 fn draw_power_status_badge(x: f32, y: f32, aspect: f32, trainer_ok: bool, mock_mode: bool) {
     let (label, col) = if mock_mode {
         ("MOCK", 0x38BD_F8FF)
@@ -1624,16 +1521,7 @@ fn draw_power_status_badge(x: f32, y: f32, aspect: f32, trainer_ok: bool, mock_m
     let dot_w = hu_to_x(dot_h, aspect);
     let font_size = 0.0082;
     let text_y = y + (0.0095 - font_size) * 0.65;
-    draw_rounded(
-        x,
-        y + 0.0095 * 0.62 - dot_h * 0.5,
-        dot_w,
-        dot_h,
-        col,
-        col,
-        dot_h * 0.5,
-        0.0,
-    );
+    draw_status_dot(x, y + 0.0095 * 0.62, dot_h, aspect, col);
     draw_text_font(
         label,
         x + dot_w + hu_to_x(0.0022, aspect),
@@ -1707,7 +1595,7 @@ fn draw_steer_bar(layout: &HudLayout, y_steer: f32, cmd: CommandPacket, autopilo
     }
     // Center tick mark
     let tick_w = hu_to_x(0.0014, layout.aspect);
-    unsafe { sys::drawRect(center_x - tick_w * 0.5, track_y - 0.0015, tick_w, track_h + 0.003, 0xFFFF_FF66) };
+    draw_rect(center_x - tick_w * 0.5, track_y - 0.0015, tick_w, track_h + 0.003, 0xFFFF_FF66);
 
     // Right-aligned unified steering mode indicator (quiet-dark: no dot when live connected or manual).
     let (mode_label, mode_dot, mode_col) = if autopilot {
@@ -1752,11 +1640,11 @@ fn draw_status_footer(layout: &HudLayout, y: f32, cmd: CommandPacket, override_e
     let dot_y = y + FOOTER_FONT_SIZE * 0.62 - dot_h * 0.5;
     let gap = hu_to_x(FOOTER_GAP_HU, layout.aspect);
 
-    // Quiet-dark footer: DRIVE override state on left, recording state on right.
+    // Quiet-dark footer: bike control state on left, recording state on right.
     let (drive_label, drive_dot, drive_txt) = if override_enabled {
-        ("DRIVE", None, 0x4755_69FF)
+        ("BIKE CTRL", None, 0x4755_69FF)
     } else {
-        ("DRIVE OFF", Some(0xF59E_0BFF), 0xF59E_0BFF)
+        ("GAME CTRL", Some(0xF59E_0BFF), 0xF59E_0BFF)
     };
     let rec_on = (cmd.flags & cmd_flags::RECORDING) != 0;
 
@@ -1786,20 +1674,6 @@ fn draw_status_footer(layout: &HudLayout, y: f32, cmd: CommandPacket, override_e
     }
 }
 
-fn estimate_text_width_hu(text: &str, size: f32) -> f32 {
-    let units: f32 = text
-        .chars()
-        .map(|ch| match ch {
-            '.' | ',' | ':' | ';' | '!' | '|' => 0.22,
-            'i' | 'l' | 'I' | '1' | ' ' => 0.28,
-            '-' | '/' => 0.34,
-            'm' | 'w' | 'M' | 'W' | '%' => 0.60,
-            _ => 0.45,
-        })
-        .sum();
-    units * size
-}
-
 pub fn format_duration(elapsed_s: u32) -> String {
     let h = elapsed_s / 3600;
     let m = (elapsed_s % 3600) / 60;
@@ -1811,33 +1685,10 @@ pub fn format_duration(elapsed_s: u32) -> String {
     }
 }
 
-#[inline]
-#[allow(clippy::too_many_arguments)]
-fn draw_rounded(x: f32, y: f32, w: f32, h: f32, from: u32, to: u32, radius: f32, line: f32) {
-    if w <= 0.0 || h <= 0.0 {
-        return;
-    }
-    unsafe { sys::drawGradient(x, y, w, h, from, to, 0, radius, line) };
-}
-
-fn draw_text_font(text: &str, x: f32, y: f32, size: f32, rgba: u32, align: i32, font: i32) {
-    let c = CString::new(text.replace('\0', " ")).unwrap_or_default();
-    unsafe { sys::drawTextFont(c.as_ptr(), x, y, size, rgba, align, font) };
-}
-
-fn measure_text(text: &str, size: f32, font: i32, aspect: f32) -> f32 {
-    let c = CString::new(text.replace('\0', " ")).unwrap_or_default();
-    let w = unsafe { sys::getTextWidthFont(c.as_ptr(), size, font) };
-    if w.is_finite() && w > 0.0 {
-        w
-    } else {
-        estimate_text_width_hu(text, size) / aspect
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hud_gfx::estimate_text_width_hu;
 
     #[test]
     fn sanitize_aspect_clamps_and_falls_back() {
@@ -1933,6 +1784,7 @@ mod tests {
 
     #[test]
     fn footer_chips_fit_within_content_width() {
+        let left_candidates = [("BIKE CTRL", false), ("GAME CTRL", true)];
         let right_candidates = [("REC", true), ("IDLE", false)];
         for aspect in [16.0 / 9.0, 5120.0 / 2160.0] {
             for mode in [hud_mode::FULL, hud_mode::COMPACT] {
@@ -1940,20 +1792,26 @@ mod tests {
                 let dot_w = hu_to_x(FOOTER_DOT_H, layout.aspect);
                 let gap = hu_to_x(FOOTER_GAP_HU, layout.aspect);
 
-                let left_w = dot_w + gap + estimate_text_width_hu("DRIVE OFF", FOOTER_FONT_SIZE) / layout.aspect;
-
-                for (r_label, has_dot) in right_candidates {
-                    let right_w = if has_dot {
-                        dot_w + gap + estimate_text_width_hu(r_label, FOOTER_FONT_SIZE) / layout.aspect
+                for (l_label, l_has_dot) in left_candidates {
+                    let left_w = if l_has_dot {
+                        dot_w + gap + estimate_text_width_hu(l_label, FOOTER_FONT_SIZE) / layout.aspect
                     } else {
-                        estimate_text_width_hu(r_label, FOOTER_FONT_SIZE) / layout.aspect
+                        estimate_text_width_hu(l_label, FOOTER_FONT_SIZE) / layout.aspect
                     };
-                    let min_clear = hu_to_x(0.016, layout.aspect);
-                    assert!(
-                        left_w + min_clear + right_w <= layout.content_w,
-                        "footer overflow for mode={mode} aspect={aspect:.3} right={r_label}: left={left_w:.4} right={right_w:.4} content_w={:.4}",
-                        layout.content_w
-                    );
+
+                    for (r_label, r_has_dot) in right_candidates {
+                        let right_w = if r_has_dot {
+                            dot_w + gap + estimate_text_width_hu(r_label, FOOTER_FONT_SIZE) / layout.aspect
+                        } else {
+                            estimate_text_width_hu(r_label, FOOTER_FONT_SIZE) / layout.aspect
+                        };
+                        let min_clear = hu_to_x(0.016, layout.aspect);
+                        assert!(
+                            left_w + min_clear + right_w <= layout.content_w,
+                            "footer overflow for mode={mode} aspect={aspect:.3} left={l_label} right={r_label}: left={left_w:.4} right={right_w:.4} content_w={:.4}",
+                            layout.content_w
+                        );
+                    }
                 }
 
                 // Steer bar row: left label + crisp track + right unified AUTOSTEER indicator.

@@ -16,6 +16,8 @@ use std::path::{Path, PathBuf};
 
 use vicehook::sys;
 
+use crate::mem::{check_sig, mem_read_bytes, mem_read_slice, mem_read_usize};
+
 pub const VK_OEM_PERIOD: u32 = 0xBE; // '.' — dump Leonida road graph to leonida-roads.bin
 
 // Verified unique 32-byte signature for CPathFind::GetNode @ RVA 0x1490FE0 (1.0.2.1).
@@ -338,22 +340,6 @@ fn read_f32(b: &[u8], off: usize) -> f32 {
     f32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
 }
 
-fn mem_read_slice(addr: usize, buf: &mut [u8]) -> bool {
-    if addr == 0 || buf.is_empty() {
-        return false;
-    }
-    unsafe { sys::memRead(addr as *const core::ffi::c_void, buf.as_mut_ptr().cast(), buf.len()) != 0 }
-}
-
-fn mem_read_bytes<const N: usize>(addr: usize) -> Option<[u8; N]> {
-    let mut buf = [0u8; N];
-    mem_read_slice(addr, &mut buf).then_some(buf)
-}
-
-fn mem_read_usize(addr: usize) -> Option<usize> {
-    mem_read_bytes::<8>(addr).map(|b| u64::from_le_bytes(b) as usize)
-}
-
 fn format_hex_dump(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 3);
     for (i, b) in bytes.iter().enumerate() {
@@ -367,14 +353,10 @@ fn format_hex_dump(bytes: &[u8]) -> String {
 }
 
 fn check_signatures(base: usize) -> Result<(), &'static str> {
-    let get_node_ok = mem_read_bytes::<32>(base + GET_NODE_SIG_RVA)
-        .is_some_and(|sig| sig == GET_NODE_SIG_BYTES);
-    if !get_node_ok {
+    if !check_sig(base, GET_NODE_SIG_RVA, &GET_NODE_SIG_BYTES) {
         return Err("CPathFind::GetNode signature mismatch @ 0x1490FE0");
     }
-    let get_link_ok = mem_read_bytes::<32>(base + GET_LINK_SIG_RVA)
-        .is_some_and(|sig| sig == GET_LINK_SIG_BYTES);
-    if !get_link_ok {
+    if !check_sig(base, GET_LINK_SIG_RVA, &GET_LINK_SIG_BYTES) {
         return Err("CPathFind::GetLinkBetweenNodes signature mismatch @ 0x4EB5520");
     }
     Ok(())

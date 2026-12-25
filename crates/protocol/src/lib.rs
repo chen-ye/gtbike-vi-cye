@@ -88,21 +88,168 @@ pub const BIKE_PROFILES: [BikeProfile; 5] = [
     },
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum BikeModel {
+    Aerobike = 0,
+    Scorcher = 1,
+    Erode = 2,
+    Cruiser = 3,
+    Bmx = 4,
+}
+
+impl BikeModel {
+    pub const ALL: [Self; 5] = [
+        Self::Aerobike,
+        Self::Scorcher,
+        Self::Erode,
+        Self::Cruiser,
+        Self::Bmx,
+    ];
+
+    /// Decode a wire bike index, falling back consistently to [`Self::Aerobike`] when out of range.
+    pub const fn from_wire(idx: u8) -> Self {
+        match idx {
+            1 => Self::Scorcher,
+            2 => Self::Erode,
+            3 => Self::Cruiser,
+            4 => Self::Bmx,
+            _ => Self::Aerobike,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn profile(self) -> &'static BikeProfile {
+        &BIKE_PROFILES[self as usize]
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        self.profile().id
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum HudMode {
+    Full = 0,
+    Compact = 1,
+    Minimal = 2,
+    Off = 3,
+}
+
+impl HudMode {
+    /// Decode a wire HUD mode, falling back consistently to [`Self::Full`] when out of range.
+    pub const fn from_wire(mode: u8) -> Self {
+        match mode {
+            1 => Self::Compact,
+            2 => Self::Minimal,
+            3 => Self::Off,
+            _ => Self::Full,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Compact => "compact",
+            Self::Minimal => "minimal",
+            Self::Off => "off",
+        }
+    }
+
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Full => Self::Compact,
+            Self::Compact => Self::Minimal,
+            Self::Minimal => Self::Off,
+            Self::Off => Self::Full,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum SurfaceTier {
+    SmoothPaved = 0,
+    Tarmac = 1,
+    RoughPaved = 2,
+    Hardpack = 3,
+    Grass = 4,
+    Gravel = 5,
+    Mud = 6,
+    Sand = 7,
+}
+
+impl SurfaceTier {
+    /// Decode a wire surface tier, falling back to [`Self::Tarmac`] when out of range.
+    pub const fn from_wire(tier: u8) -> Self {
+        match tier {
+            0 => Self::SmoothPaved,
+            2 => Self::RoughPaved,
+            3 => Self::Hardpack,
+            4 => Self::Grass,
+            5 => Self::Gravel,
+            6 => Self::Mud,
+            7 => Self::Sand,
+            _ => Self::Tarmac,
+        }
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+
+    pub const fn crr(self) -> f32 {
+        match self {
+            Self::SmoothPaved => 0.0030,
+            Self::Tarmac => 0.0040,
+            Self::RoughPaved => 0.0060,
+            Self::Hardpack => 0.0090,
+            Self::Grass => 0.0100,
+            Self::Gravel => 0.0120,
+            Self::Mud => 0.0160,
+            Self::Sand => 0.0200,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SmoothPaved => "concrete",
+            Self::Tarmac => "tarmac",
+            Self::RoughPaved => "rough_paved",
+            Self::Hardpack => "hardpack",
+            Self::Grass => "grass",
+            Self::Gravel => "gravel",
+            Self::Mud => "mud",
+            Self::Sand => "sand",
+        }
+    }
+
+    pub fn classify_material_name(name: &str) -> Self {
+        Self::from_wire(surface::classify_material_name(name))
+    }
+}
+
 pub const BIKE_MODELS: [&str; 5] = ["tribike", "scorcher", "erode", "cruiser", "bmx"];
 pub const BIKE_WEIGHTS_KG: [f32; 5] = [7.5, 13.5, 11.5, 16.0, 11.0];
 
 pub fn bike_profile(bike_idx: u8) -> &'static BikeProfile {
-    BIKE_PROFILES
-        .get(bike_idx as usize)
-        .unwrap_or(&BIKE_PROFILES[0])
+    BikeModel::from_wire(bike_idx).profile()
 }
 
 pub fn bike_model_name(bike_idx: u8) -> &'static str {
-    bike_profile(bike_idx).id
+    BikeModel::from_wire(bike_idx).as_str()
 }
 
 pub fn bike_model_weight_kg(bike_idx: u8) -> f32 {
-    bike_profile(bike_idx).weight_kg
+    BikeModel::from_wire(bike_idx).profile().weight_kg
 }
 
 pub mod cmd_flags {
@@ -115,6 +262,7 @@ pub mod cmd_flags {
     pub const NATIVE_STEER: u16 = 1 << 6;
     pub const AUTO_NATIVE_AI: u16 = 1 << 7;
     pub const IMPERIAL_UNITS: u16 = 1 << 8;
+    pub const EQUIP_CYCLING_KIT: u16 = 1 << 9;
 }
 
 pub mod plugin_action {
@@ -129,66 +277,40 @@ pub mod plugin_action {
 }
 
 pub mod hud_mode {
-    pub const FULL: u8 = 0;
-    pub const COMPACT: u8 = 1;
-    pub const MINIMAL: u8 = 2;
-    pub const OFF: u8 = 3;
+    use super::HudMode;
+
+    pub const FULL: u8 = HudMode::Full as u8;
+    pub const COMPACT: u8 = HudMode::Compact as u8;
+    pub const MINIMAL: u8 = HudMode::Minimal as u8;
+    pub const OFF: u8 = HudMode::Off as u8;
 
     pub fn next(mode: u8) -> u8 {
-        match mode {
-            FULL => COMPACT,
-            COMPACT => MINIMAL,
-            MINIMAL => OFF,
-            _ => FULL,
-        }
+        HudMode::from_wire(mode).next().as_u8()
     }
 
     pub fn as_str(mode: u8) -> &'static str {
-        match mode {
-            COMPACT => "compact",
-            MINIMAL => "minimal",
-            OFF => "off",
-            _ => "full",
-        }
+        HudMode::from_wire(mode).as_str()
     }
 }
 
 pub mod surface {
-    pub const SMOOTH_PAVED: u8 = 0;
-    pub const TARMAC: u8 = 1;
-    pub const ROUGH_PAVED: u8 = 2;
-    pub const HARDPACK: u8 = 3;
-    pub const GRASS: u8 = 4;
-    pub const GRAVEL: u8 = 5;
-    pub const MUD: u8 = 6;
-    pub const SAND: u8 = 7;
+    use super::SurfaceTier;
+
+    pub const SMOOTH_PAVED: u8 = SurfaceTier::SmoothPaved as u8;
+    pub const TARMAC: u8 = SurfaceTier::Tarmac as u8;
+    pub const ROUGH_PAVED: u8 = SurfaceTier::RoughPaved as u8;
+    pub const HARDPACK: u8 = SurfaceTier::Hardpack as u8;
+    pub const GRASS: u8 = SurfaceTier::Grass as u8;
+    pub const GRAVEL: u8 = SurfaceTier::Gravel as u8;
+    pub const MUD: u8 = SurfaceTier::Mud as u8;
+    pub const SAND: u8 = SurfaceTier::Sand as u8;
 
     pub fn crr(tier: u8) -> f32 {
-        match tier {
-            SMOOTH_PAVED => 0.0030,
-            TARMAC => 0.0040,
-            ROUGH_PAVED => 0.0060,
-            HARDPACK => 0.0090,
-            GRASS => 0.0100,
-            GRAVEL => 0.0120,
-            MUD => 0.0160,
-            SAND => 0.0200,
-            _ => 0.0040,
-        }
+        SurfaceTier::from_wire(tier).crr()
     }
 
     pub fn as_str(tier: u8) -> &'static str {
-        match tier {
-            SMOOTH_PAVED => "concrete",
-            TARMAC => "tarmac",
-            ROUGH_PAVED => "rough_paved",
-            HARDPACK => "hardpack",
-            GRASS => "grass",
-            GRAVEL => "gravel",
-            MUD => "mud",
-            SAND => "sand",
-            _ => "tarmac",
-        }
+        SurfaceTier::from_wire(tier).as_str()
     }
 
     /// Classify a GTA VI / RAGE material name (e.g. `ROAD_TARMAC_NEW`) into a surface tier.
@@ -270,21 +392,22 @@ pub mod tel_flags {
     pub const SURFACE_TIER_MASK: u16 = SURFACE_TIER_BIT0 | SURFACE_TIER_HI_MASK;
 
     pub fn encode_bike_idx(idx: usize) -> u16 {
-        ((idx.min(super::BIKE_MODELS.len().saturating_sub(1)) as u16) << BIKE_IDX_SHIFT)
-            & BIKE_IDX_MASK
+        let model = super::BikeModel::from_wire(u8::try_from(idx).unwrap_or(u8::MAX));
+        ((model.as_u8() as u16) << BIKE_IDX_SHIFT) & BIKE_IDX_MASK
     }
 
     pub fn decode_bike_idx(flags: u16) -> usize {
-        let raw = ((flags & BIKE_IDX_MASK) >> BIKE_IDX_SHIFT) as usize;
-        raw.min(super::BIKE_MODELS.len().saturating_sub(1))
+        let raw = ((flags & BIKE_IDX_MASK) >> BIKE_IDX_SHIFT) as u8;
+        super::BikeModel::from_wire(raw).as_u8() as usize
     }
 
     pub fn encode_hud_mode(mode: u8) -> u16 {
-        ((mode.min(super::hud_mode::OFF) as u16) << HUD_MODE_SHIFT) & HUD_MODE_MASK
+        ((super::HudMode::from_wire(mode).as_u8() as u16) << HUD_MODE_SHIFT) & HUD_MODE_MASK
     }
 
     pub fn decode_hud_mode(flags: u16) -> u8 {
-        ((flags & HUD_MODE_MASK) >> HUD_MODE_SHIFT) as u8
+        let raw = ((flags & HUD_MODE_MASK) >> HUD_MODE_SHIFT) as u8;
+        super::HudMode::from_wire(raw).as_u8()
     }
 
     /// Encode a 3-bit surface tier (`0..=7`) into bit `7` (LSB) and bits `14..=15` (MSBs).
@@ -556,19 +679,23 @@ mod tests {
     }
 
     #[test]
-    fn bike_idx_encoding_clamps() {
+    fn bike_idx_encoding_falls_back_consistently() {
         for idx in 0..BIKE_MODELS.len() {
+            let model = BikeModel::from_wire(idx as u8);
+            assert_eq!(model.as_u8() as usize, idx);
             let encoded = tel_flags::encode_bike_idx(idx);
             assert_eq!(tel_flags::decode_bike_idx(encoded), idx);
+            assert_eq!(bike_profile(idx as u8), model.profile());
+            assert_eq!(bike_model_name(idx as u8), model.as_str());
         }
-        assert_eq!(
-            tel_flags::decode_bike_idx(tel_flags::encode_bike_idx(99)),
-            BIKE_MODELS.len() - 1
-        );
-        assert_eq!(
-            tel_flags::decode_bike_idx(0x0F00),
-            BIKE_MODELS.len() - 1
-        );
+        // Out-of-range values fall back consistently to BikeModel::Aerobike (index 0) across all helpers.
+        assert_eq!(BikeModel::from_wire(99), BikeModel::Aerobike);
+        assert_eq!(tel_flags::decode_bike_idx(tel_flags::encode_bike_idx(99)), 0);
+        assert_eq!(tel_flags::decode_bike_idx(0x0F00), 0);
+        assert_eq!(tel_flags::decode_bike_idx(tel_flags::encode_bike_idx(usize::MAX)), 0);
+        assert_eq!(bike_profile(99), BikeModel::Aerobike.profile());
+        assert_eq!(bike_model_name(99), BikeModel::Aerobike.as_str());
+        assert_eq!(bike_model_weight_kg(99), BikeModel::Aerobike.profile().weight_kg);
     }
 
     #[test]
@@ -641,13 +768,15 @@ mod tests {
             assert!((mixed & tel_flags::HUD_ON) != 0);
         }
 
+        assert_eq!(HudMode::from_wire(99), HudMode::Full);
         assert_eq!(
             tel_flags::decode_hud_mode(tel_flags::encode_hud_mode(99)),
-            hud_mode::OFF
+            hud_mode::FULL
         );
         assert_eq!(tel_flags::decode_hud_mode(0xFFFF), hud_mode::OFF);
-        assert_eq!(hud_mode::next(99), hud_mode::FULL);
+        assert_eq!(hud_mode::next(99), hud_mode::COMPACT);
         assert_eq!(hud_mode::as_str(99), "full");
+        assert_eq!(cmd_flags::EQUIP_CYCLING_KIT, 1 << 9);
     }
 
     #[test]
@@ -699,11 +828,17 @@ mod tests {
             (surface::SAND, "sand", 0.0200),
         ];
         for (tier, label, crr) in expected {
+            let st = SurfaceTier::from_wire(tier);
+            assert_eq!(st.as_u8(), tier);
+            assert_eq!(st.as_str(), label);
+            assert!((st.crr() - crr).abs() < 1e-6);
             assert_eq!(surface::as_str(tier), label);
             assert!((surface::crr(tier) - crr).abs() < 1e-6);
         }
+        assert_eq!(SurfaceTier::from_wire(99), SurfaceTier::Tarmac);
         assert_eq!(surface::as_str(99), "tarmac");
         assert!((surface::crr(99) - 0.0040).abs() < 1e-6);
+        assert_eq!(SurfaceTier::classify_material_name("TERRAIN_GRAVEL_DEEP"), SurfaceTier::Gravel);
 
         let cases = [
             ("ROAD_CONCRETE", surface::SMOOTH_PAVED),
