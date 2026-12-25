@@ -126,7 +126,7 @@ From `0x000NULL/vicehook` (`sdk/inc/types.h`, `docs/SPAWNING.md`, `docs/DRIVING.
 | Wind speed / live vector | `GET_WIND_SPEED` / `GET_WIND_DIRECTION` | `world_env.rs` signature-guarded live 3D wind vector + `MISC::GET_WIND_SPEED()` (`0xFBEEAF5B004818B1`) fallback | Verified (`GET_WIND_DIRECTION` missing; see §3.6) |
 | Ground Z & material | `World.GetGroundHeight` | Raw 7-slot `MISC::_GET_GROUND_Z_AND_MATERIAL_FOR_3D_COORD` (`0x004F7197441A49C1`, RVA `0x3E858B0`) + `phMaterialMgr` (`RVA 0xA9B33C0`) | Implemented in `world_env.rs` (see §3.6; opt-in `;` probe in `probes.rs`) |
 | Bicycle model check | `Model.IsBicycle` | `IS_THIS_MODEL_A_BICYCLE` | Missing in `1.0.2.1` (use `IS_PED_ON_ANY_BIKE` / `kM1` keys) |
-| Pedaling anim speed | `SET_ENTITY_ANIM_SPEED` | `PED::SET_PED_MOVE_RATE_OVERRIDE` (caps `1.15×`), `VEHICLE::SET_TRANSFORM_RATE_FOR_ANIMATION`, `ENTITY::GET_ENTITY_ANIM_CURRENT_TIME` (`0x3C09840`) | `SET_ENTITY_ANIM_SPEED` / `TASK_PLAY_ANIM` missing in `1.0.2.1`; opt-in `,` probe in `probes.rs` |
+| Pedaling anim speed | `SET_ENTITY_ANIM_SPEED` | ECS Blackboard -> MoVE pipeline (`0xFD3C3275` float pedal rate, `0x42DA9210` int pedal state; see §3.7) | `SET_ENTITY_ANIM_SPEED` / `TASK_PLAY_ANIM` missing; `MOVE_RATE` & `TRANSFORM_RATE` ruled out on bicycles; opt-in `,` probe in `cadence_probe.rs` |
 | Disabled control read | `GET_DISABLED_CONTROL_NORMAL` | — | Missing in `1.0.2.1` |
 | Pause/Map HUD hide | `IS_PAUSE_MENU_ACTIVE` | `CAM::IS_GAMEPLAY_CAM_RENDERING`, `CAM::IS_SCREEN_FADED_IN`, `CAM::IS_CINEMATIC_CAM_RENDERING` | `IS_PAUSE_MENU_ACTIVE` missing; pause/map halts script ticks so ViceHook retains last published frame while paused |
 | Outfit / cycling kit | `SET_PED_COMPONENT_VARIATION` | `outfitSave`, `outfitApply`, `outfitRelease`, `pedWornKeys`, `pedWornEquip`, `catalogGet("clothing")` | Built into ViceHook `0.29.2`; opt-in `crates/plugin/src/kit.rs` uses MIT-licensed `ACDevkit/Kerosene` 12-byte MetaPed keys (`[item_le32, pack_le32, (gender<<4)\|1, 0x00, 0x0F, 0xFF]`) with `outfitSave` + `pedWornEquip` |
@@ -175,6 +175,24 @@ All direct game memory reads use SEH-safe `sys::memRead` gated behind exact `1.0
   - Calls `MISC::_GET_GROUND_Z_AND_MATERIAL_FOR_3D_COORD` (`0x004F7197441A49C1`) via raw 7-slot `nativeInit`/`nativePush64`/`nativeCall` with `include_flags = 0x91` (world + props/bridges + water) and 16-byte aligned out-buffers (`ViceHook`'s generated Rust wrapper has mismatched arg types).
   - Verifies the 10-byte code signature at `RVA 0x3EB1CAB` before lazily loading `phMaterialMgr` at `RVA 0xA9B33C0` (`count` at `+0x18`, `stride` at `+0x1C`, `array` at `+0x20`, ASCII name pointer at entry `+0x18`), hashes each name with case-insensitive `joaat`, and maps it via `surface::classify_material_name` into the 8 protocol surface tiers.
   - Samples at **4 Hz** with **2-reading hysteresis** (`~0.5 s`) so curb lines or painted markings do not chatter resistance; falls back to `PATHFIND::IS_POINT_ON_ROAD` (`TARMAC` vs `GRASS`) if ground lookup or material load is unavailable.
+
+### 3.7 Bicycle Pedaling Pipeline: ECS Blackboard → MoVE (`crates/plugin/src/cadence_probe.rs`)
+
+Live testing ruled out both native rate overrides on bicycles in GTA VI `1.0.2.1`:
+- `PED::SET_PED_MOVE_RATE_OVERRIDE` (capped at `1.15×`) affects locomotion tasks, not mounted bicycle MoVE clip playback.
+- `VEHICLE::SET_TRANSFORM_RATE_FOR_ANIMATION` targets vehicle transform animations (e.g. convertible roofs/doors), not rider pedaling.
+
+Disassembly of `game_scarlett_master.exe` (`1.0.2.1`) established the real 3-stage ECS Blackboard → MoVE bicycle pedaling pipeline:
+
+1. **Stance writer (`0x0127B980` → `0x009F03F0`):** Computes bicycle pedaling state (`1` = coasting, `2` = pedaling) and writes integer key **`0x42DA9210`** (flags `0x8000`) plus `veh_control` (`RVA 0x04EC2D10`) fields `+0xE8` (`i32` state), `+0xEC` (`f32` effort), `+0xF0` (`u8` coast flag), and `+0xF1` (`u8` pedal active). Called at `0x0127BFE3` (`E8 rel32`, `disp_mod8 = 4`, fits in one aligned qword).
+2. **Rate runner (`0x01221FE0`, vtable `0x065C7310` → `0x051DB2E0`):** Evaluates and flushes float key **`0xFD3C3275`** (flags `0x000A`, bicycle pedal rate multiplier) into the rider's `CBlackboard` (`ped_bb_comp + 0x40`). Called at `0x051DB23A` (`E8 rel32`, `disp_mod8 = 3`, fits in one aligned qword).
+3. **MoVE graph reader (`0x05268890` → `0x0042FA70`):** Reads both keys from the rider's blackboard (`RVA 0x0027F120` float / `0x00140130` int) to drive leg pedaling clip selection and playback rate.
+
+**How to run the `,` (`VK_OEM_COMMA`) Cadence MoVE Probe:**
+All modes default to `OFF` (zero code patching, zero per-frame overhead). Pressing `,` cycles:
+`OFF` → `OBSERVE` (4 Hz read-only telemetry of `bb_rate`, `bb_state`, `ctrl_state`, `effort`, `f0/f1`, `veh_type` [`8` = bicycle], `rpm`) → `SCRIPT 0.25x` → `SCRIPT 1.80x` (zero-patch direct calls to `0x00320C60`) → `HOOK 0.25x` → `HOOK 1.80x` (tests whether MoVE passes `>1.0` through or clamps at `1.0`) → `HOOK COAST` (`state = 1`) → `HOOK LIVE RPM` (`rpm <= 1.0` → `state = 1`; `rpm > 1.0` → `state = 2`, `rate = clamp(rpm / 75.0, 0.15, 2.2)`).
+
+Hook modes lazily allocate a single 4 KB trampoline page within ±1 GiB of the game image base, verify all 12 `[UNIQUE]` `1.0.2.1` signatures, and patch both `E8 rel32` call sites atomically via `VirtualProtect` + `AtomicU64::compare_exchange` + `FlushInstructionCache`. `__gtbikevi_unload` restores both original call sites, waits `20 ms` for in-flight frames to drain, and frees the trampoline page.
 
 ---
 

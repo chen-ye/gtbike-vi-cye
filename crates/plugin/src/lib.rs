@@ -7,6 +7,7 @@
 //! - Drives forward speed, pedaling gas input, no-knockoff, invincibility, autopilot, cycling kit, and 2D HUD.
 
 mod autopilot;
+mod cadence_probe;
 mod charts;
 mod hud;
 mod hud_gfx;
@@ -56,9 +57,9 @@ unsafe extern "C" fn __gtbikevi_script() {
 }
 
 unsafe extern "C" fn __gtbikevi_unload() {
+    cadence_probe::restore_on_unload();
     remove_route_marker();
     autopilot::reset_active_speed_cap();
-    probes::Probes::release_resources();
     kit::restore_and_release();
     hud_gfx::release_registered_resources();
     drop_plugin_socket();
@@ -174,7 +175,7 @@ fn toggle_autopilot_state(autopilot: &mut bool, latest_flags: Option<u16>) {
 
 fn main() {
     vicehook::log(
-        "GTBikeVI: plugin started (F11 bike, F12 on/off, [ model, ] auto, \\ HUD; probes: ; surf/wind, ' kit, , cadence, . roads)",
+        "GTBikeVI: plugin started (F11 bike, F12 on/off, [ model, ] auto, \\ HUD; probes: ; surf/wind, , cadence, . roads)",
     );
 
     let bound = match UdpSocket::bind(PLUGIN_UDP_ADDR) {
@@ -405,7 +406,8 @@ fn main() {
         } else {
             0.0
         };
-        probes.tick(now, me, veh, on_bike, &mut world_env);
+        let cadence_rpm = cmd_fresh.map_or(0.0, |c| c.cadence_rpm);
+        probes.tick(now, me, veh, on_bike, cadence_rpm, &mut world_env);
         world_env.tick_surface(now, veh, on_bike);
 
         if on_bike {
