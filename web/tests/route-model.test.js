@@ -665,7 +665,7 @@ test('RouteViewMode transitions default to view for empty drafts and edit when d
   assert.equal(exitEditMode(), 'view');
 });
 
-test('downsampleTrail uniformly resamples and always preserves start and end points', () => {
+test('downsampleTrail uses phase-locked dyadic stride and always preserves start and end points', () => {
   assert.deepEqual(downsampleTrail([]), []);
   assert.deepEqual(downsampleTrail([1, 2, 3], 0), []);
   assert.deepEqual(downsampleTrail([1, 2, 3], 5), [1, 2, 3]);
@@ -674,16 +674,31 @@ test('downsampleTrail uniformly resamples and always preserves start and end poi
 
   const pts = Array.from({ length: 1200 }, (_, i) => ({ x: i, y: i * 2, z: 0 }));
   const res = downsampleTrail(pts, 600);
-  assert.equal(res.length, 600);
+  assert.ok(res.length <= 600);
+  assert.equal(res.length, 301);
   assert.deepEqual(res[0], pts[0]);
   assert.deepEqual(res[res.length - 1], pts[pts.length - 1]);
-  // Verify roughly uniform spacing across the full trail.
-  for (let i = 1; i < res.length; i += 1) {
-    const gap = res[i].x - res[i - 1].x;
-    assert.ok(gap >= 1 && gap <= 3, `expected uniform gap, got ${gap} at ${i}`);
+  // Verify exact power-of-2 stride across interior vertices.
+  for (let i = 1; i < res.length - 1; i += 1) {
+    assert.equal(res[i].x - res[i - 1].x, 4);
   }
+  assert.ok(res[res.length - 1].x - res[res.length - 2].x <= 4);
   // Does not mutate input array.
   assert.equal(pts.length, 1200);
+
+  // Phase stability: appending points within a dyadic band keeps ALL prior interior vertices identical.
+  const base = Array.from({ length: 1201 }, (_, i) => ({ x: i, y: i, z: 0 }));
+  const d0 = downsampleTrail(base, 1200);
+  const d1 = downsampleTrail([...base, { x: 1201, y: 1201, z: 0 }], 1200);
+  const d2 = downsampleTrail(
+    [...base, { x: 1201, y: 1201, z: 0 }, { x: 1202, y: 1202, z: 0 }],
+    1200,
+  );
+  const interiorLen = d0.length - 1;
+  for (let i = 0; i < interiorLen; i += 1) {
+    assert.equal(d1[i].x, d0[i].x, `phase shifted at index ${i} on N+1`);
+    assert.equal(d2[i].x, d0[i].x, `phase shifted at index ${i} on N+2`);
+  }
 });
 
 test('normalizeRoutingOptions, summarizeRoutingOptions, setDraftRouting, and snap key reactivity', () => {

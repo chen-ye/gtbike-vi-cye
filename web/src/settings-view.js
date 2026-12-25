@@ -587,8 +587,6 @@ export class GtbSettingsView extends LitElement {
           </div>
         </div>
 
-        ${scan.error ? html`<p class="sensor-error" role="alert">${scan.error}</p>` : null}
-
         ${
           scan.devices.length > 0
             ? html`
@@ -719,7 +717,7 @@ export class GtbSettingsView extends LitElement {
             <div class="header-actions">
               <button
                 type="button"
-                class="keycap compact ${scan?.scanning ? 'is-selected' : ''}"
+                class="keycap compact settings-scan-btn ${scan?.scanning ? 'is-selected' : ''}"
                 data-testid="btn-scan-ble"
                 ?disabled=${!nativeAvailable}
                 @click=${() => this.client?.sendBleScan(scan?.scanning ? 'stop' : 'start', null)}
@@ -814,12 +812,6 @@ export class GtbSettingsView extends LitElement {
               </div>
             </div>
           </div>
-          ${!this.desktopMode && ftmsBt.error ? html`<p class="sensor-error" role="alert">${ftmsBt.error}</p>` : null}
-          ${
-            !this.desktopMode && ftmsBt.notice
-              ? html`<p class="sensor-notice" data-testid="notice-ftms">${ftmsBt.notice}</p>`
-              : null
-          }
           ${
             mockFtms
               ? html`
@@ -947,12 +939,6 @@ export class GtbSettingsView extends LitElement {
               </div>
             </div>
           </div>
-          ${!this.desktopMode && hrmBt.error ? html`<p class="sensor-error" role="alert">${hrmBt.error}</p>` : null}
-          ${
-            !this.desktopMode && hrmBt.notice
-              ? html`<p class="sensor-notice" data-testid="notice-hrm">${hrmBt.notice}</p>`
-              : null
-          }
           ${
             mockHrm
               ? html`
@@ -1042,16 +1028,6 @@ export class GtbSettingsView extends LitElement {
               </div>
             </div>
           </div>
-          ${
-            !this.desktopMode && sterzoBt.error
-              ? html`<p class="sensor-error" role="alert">${sterzoBt.error}</p>`
-              : null
-          }
-          ${
-            !this.desktopMode && sterzoBt.notice
-              ? html`<p class="sensor-notice" data-testid="notice-sterzo">${sterzoBt.notice}</p>`
-              : null
-          }
           ${
             mockSterzo
               ? html`
@@ -1436,7 +1412,7 @@ export class GtbSettingsView extends LitElement {
         <div class="plugin-deploy-actions">
           <button
             type="button"
-            class="keycap primary"
+            class="keycap primary settings-plugin-btn"
             data-testid="btn-install-plugin"
             ?disabled=${this.pluginBusy}
             @click=${() => void this.#installPlugin()}
@@ -1444,17 +1420,6 @@ export class GtbSettingsView extends LitElement {
             ${btnLabel}
           </button>
         </div>
-
-        ${
-          this.pluginError
-            ? html`<p class="sensor-error" role="alert" data-testid="plugin-deploy-error">${this.pluginError}</p>`
-            : null
-        }
-        ${
-          this.pluginNotice
-            ? html`<p class="sensor-notice" role="status" data-testid="plugin-deploy-notice">${this.pluginNotice}</p>`
-            : null
-        }
       </section>
     `;
   }
@@ -1467,8 +1432,6 @@ export class GtbSettingsView extends LitElement {
     const publicUrl = tunnel?.public_url?.trim() || '';
     const isRunning = state === 'running' && Boolean(connectUrl);
     const isBusy = this.tunnelBusy || state === 'installing' || state === 'starting';
-    const errText =
-      this.tunnelError ?? (state === 'error' ? (tunnel?.error ?? 'Quick tunnel error.') : null);
 
     let btnLabel = 'Start Quick Tunnel';
     if (state === 'installing') btnLabel = 'Installing cloudflared…';
@@ -1523,7 +1486,7 @@ export class GtbSettingsView extends LitElement {
               ? html`
                   <button
                     type="button"
-                    class="keycap primary"
+                    class="keycap primary remote-copy-btn"
                     data-testid="btn-copy-tunnel-url"
                     @click=${() => this.#copyTunnelUrl(connectUrl)}
                   >
@@ -1531,7 +1494,7 @@ export class GtbSettingsView extends LitElement {
                   </button>
                   <button
                     type="button"
-                    class="keycap danger"
+                    class="keycap danger remote-toggle-btn"
                     data-testid="btn-tunnel-toggle"
                     ?disabled=${isBusy}
                     @click=${() => this.#toggleTunnel()}
@@ -1542,7 +1505,7 @@ export class GtbSettingsView extends LitElement {
               : html`
                   <button
                     type="button"
-                    class="keycap primary"
+                    class="keycap primary remote-toggle-btn"
                     data-testid="btn-tunnel-toggle"
                     ?disabled=${isBusy}
                     @click=${() => this.#toggleTunnel()}
@@ -1552,12 +1515,6 @@ export class GtbSettingsView extends LitElement {
                 `
           }
         </div>
-
-        ${
-          errText
-            ? html`<p class="sensor-error" role="alert" data-testid="remote-tunnel-error">${errText}</p>`
-            : null
-        }
 
         ${
           isRunning && qrPath
@@ -1591,6 +1548,129 @@ export class GtbSettingsView extends LitElement {
             : null
         }
       </section>
+    `;
+  }
+
+  /** @param {UiSnapshot | null} snap */
+  #renderSettingsToastStack(snap) {
+    /** @type {Array<{ id: string; tone: 'ok' | 'err' | 'info'; text: string; testId?: string; onDismiss?: () => void }>} */
+    const toasts = [];
+    const scanError = snap?.ble_scan?.error;
+    if (scanError) {
+      toasts.push({ id: 'ble-scan-err', tone: 'err', text: scanError });
+    }
+    if (!this.desktopMode) {
+      /** @type {ReadonlyArray<{ key: SensorKind; label: string }>} */
+      const sensors = [
+        { key: 'ftms', label: 'FTMS' },
+        { key: 'hrm', label: 'HRM' },
+        { key: 'sterzo', label: 'Sterzo' },
+      ];
+      for (const s of sensors) {
+        const bt = this.webbtStates[s.key];
+        if (bt.error) {
+          toasts.push({
+            id: `${s.key}-err`,
+            tone: 'err',
+            text: `${s.label}: ${bt.error}`,
+          });
+        }
+        if (bt.notice) {
+          toasts.push({
+            id: `${s.key}-notice`,
+            tone: 'info',
+            text: bt.notice,
+            testId: `notice-${s.key}`,
+          });
+        }
+      }
+    }
+    const tunnelErr =
+      this.tunnelError ??
+      (snap?.remote_tunnel?.state === 'error'
+        ? (snap.remote_tunnel.error ?? 'Quick tunnel error.')
+        : null);
+    if (tunnelErr) {
+      toasts.push({
+        id: 'tunnel-err',
+        tone: 'err',
+        text: tunnelErr,
+        testId: 'remote-tunnel-error',
+        ...(this.tunnelError
+          ? {
+              onDismiss: () => {
+                this.tunnelError = null;
+              },
+            }
+          : {}),
+      });
+    }
+    const ps = snap?.plugin_status;
+    const pluginNeedsAction = Boolean(
+      ps?.embedded_available === true && (ps.status === 'missing' || ps.status === 'outdated'),
+    );
+    if (pluginNeedsAction && this.pluginError) {
+      toasts.push({
+        id: 'plugin-err',
+        tone: 'err',
+        text: this.pluginError,
+        testId: 'plugin-deploy-error',
+        onDismiss: () => {
+          this.pluginError = null;
+        },
+      });
+    }
+    if (pluginNeedsAction && this.pluginNotice) {
+      toasts.push({
+        id: 'plugin-notice',
+        tone: 'ok',
+        text: this.pluginNotice,
+        testId: 'plugin-deploy-notice',
+        onDismiss: () => {
+          this.pluginNotice = null;
+        },
+      });
+    }
+    if (this.autostartError) {
+      toasts.push({
+        id: 'autostart-err',
+        tone: 'err',
+        text: this.autostartError,
+        testId: 'autostart-error',
+        onDismiss: () => {
+          this.autostartError = null;
+        },
+      });
+    }
+    if (toasts.length === 0) return null;
+    return html`
+      <div class="settings-toast-stack" aria-live="polite">
+        ${toasts.map(
+          (t) => html`
+            <div
+              class="settings-toast is-${t.tone}"
+              role=${t.tone === 'err' ? 'alert' : 'status'}
+              data-testid=${t.testId ?? nothing}
+            >
+              <span class="settings-toast-text">${t.text}</span>
+              ${
+                t.onDismiss
+                  ? html`
+                      <button
+                        type="button"
+                        class="toast-close-btn"
+                        aria-label="Dismiss message"
+                        @click=${t.onDismiss}
+                      >
+                        ×
+                      </button>
+                    `
+                  : null
+              }
+            </div>
+          `,
+        )}
+      </div>
     `;
   }
 
@@ -1698,11 +1778,6 @@ export class GtbSettingsView extends LitElement {
                         <p class="control-caption">
                           Launch GTBikeVI minimized in the system tray at login.
                         </p>
-                        ${
-                          this.autostartError
-                            ? html`<p class="sensor-error" role="alert" data-testid="autostart-error">${this.autostartError}</p>`
-                            : null
-                        }
                       </div>
                     </section>
                   `
@@ -2121,6 +2196,7 @@ export class GtbSettingsView extends LitElement {
               `
             : null
         }
+        ${this.#renderSettingsToastStack(snap)}
       </div>
     `;
   }

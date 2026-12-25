@@ -23,7 +23,7 @@ import { HISTORY_CAPACITY, isRideReset } from './telemetry-format.js';
  * }} RideStoreChange
  */
 
-export const TRAIL_MAX_POINTS = 600;
+export const TRAIL_MAX_POINTS = 1200;
 const TRAIL_MIN_STEP_M = 4;
 
 /**
@@ -34,6 +34,81 @@ const TRAIL_MIN_STEP_M = 4;
 export function hasLiveRiderPos(snap) {
   if (!snap || snap.game_state === 'WAIT') return false;
   return Number.isFinite(snap.pos_x) && Number.isFinite(snap.pos_y);
+}
+
+/**
+ * Resolve the rider marker position: live game coordinates when connected,
+ * otherwise the last known position from `trail` or `snapshot.last_ride_pos`.
+ * @param {UiSnapshot | null} snap
+ * @param {RoutePoint[] | null | undefined} trail
+ * @returns {{ x: number; y: number; headingRad: number; isLive: boolean } | null}
+ */
+export function resolveRiderMarkerPos(snap, trail) {
+  if (hasLiveRiderPos(snap)) {
+    return {
+      x: /** @type {number} */ (snap?.pos_x),
+      y: /** @type {number} */ (snap?.pos_y),
+      headingRad: snap?.heading_rad ?? 0,
+      isLive: true,
+    };
+  }
+  const lastTrail = Array.isArray(trail) && trail.length > 0 ? trail.at(-1) : null;
+  if (lastTrail && Number.isFinite(lastTrail.x) && Number.isFinite(lastTrail.y)) {
+    return {
+      x: lastTrail.x,
+      y: lastTrail.y,
+      headingRad: 0,
+      isLive: false,
+    };
+  }
+  const lastPos = snap?.last_ride_pos;
+  if (
+    Array.isArray(lastPos) &&
+    lastPos.length === 3 &&
+    Number.isFinite(lastPos[0]) &&
+    Number.isFinite(lastPos[1])
+  ) {
+    return {
+      x: lastPos[0],
+      y: lastPos[1],
+      headingRad: 0,
+      isLive: false,
+    };
+  }
+  return null;
+}
+
+/**
+ * Normalize trail points from `/api/ride/trail` (Rust returns `[x, y]` tuples)
+ * or `{ x, y, z? }` objects into clean `RoutePoint[]`, dropping non-finite entries.
+ * @param {unknown} rawPoints
+ * @returns {RoutePoint[]}
+ */
+export function normalizeTrailPoints(rawPoints) {
+  if (!Array.isArray(rawPoints)) return [];
+  /** @type {RoutePoint[]} */
+  const out = [];
+  for (const item of rawPoints) {
+    if (Array.isArray(item)) {
+      const x = Number(item[0]);
+      const y = Number(item[1]);
+      const z = item.length >= 3 && Number.isFinite(Number(item[2])) ? Number(item[2]) : 0;
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        out.push({ x, y, z });
+      }
+      continue;
+    }
+    if (item && typeof item === 'object') {
+      const obj = /** @type {{ x?: unknown; y?: unknown; z?: unknown }} */ (item);
+      const x = Number(obj.x);
+      const y = Number(obj.y);
+      const z = obj.z !== undefined && Number.isFinite(Number(obj.z)) ? Number(obj.z) : 0;
+      if (Number.isFinite(x) && Number.isFinite(y)) {
+        out.push({ x, y, z });
+      }
+    }
+  }
+  return out;
 }
 
 export class RideSessionStore extends EventTarget {
@@ -129,7 +204,7 @@ export class RideSessionStore extends EventTarget {
     try {
       const res = await this.#client.getRideTrail();
       if (Array.isArray(res?.points)) {
-        this.#rawTrail = res.points.slice();
+        this.#rawTrail = normalizeTrailPoints(res.points);
         this.#trail = downsampleTrail(this.#rawTrail, TRAIL_MAX_POINTS);
         this.#trailHydrated = true;
         this.#emit({ routeChanged: false, trailChanged: true, snapshotChanged: false });
@@ -147,7 +222,7 @@ export class RideSessionStore extends EventTarget {
    */
   retainActiveRouteDef() {
     this.#routeConsumers += 1;
-    if (this.#routeConsumers === 1) {
+    if (this.#routeConsumers === 1 || !this.#activeRouteDef) {
       this.syncActiveRouteFetch();
     }
     let released = false;

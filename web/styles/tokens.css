@@ -72,7 +72,15 @@
   --day-card-ink: #1e293b;
   --day-card-muted: #475569;
   --day-divider: rgba(15, 23, 42, 0.14);
+  --day-ok: #15803d;
+  --day-ok-bg: rgba(220, 252, 231, 0.94);
+  --day-ok-border: rgba(21, 128, 61, 0.36);
   --day-danger: #b91c1c;
+  --day-danger-bg: rgba(254, 226, 226, 0.94);
+  --day-danger-border: rgba(185, 28, 28, 0.36);
+  --day-btn-selected-bg: rgba(2, 132, 199, 0.14);
+  --day-btn-selected-ink: #0369a1;
+  --day-btn-selected-border: rgba(2, 132, 199, 0.42);
   --day-shadow: 0 8px 20px rgba(15, 23, 42, 0.18);
   --day-close-hover: rgba(15, 23, 42, 0.08);
   --focus-ring: #7dd3fc;

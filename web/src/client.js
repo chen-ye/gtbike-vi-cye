@@ -828,7 +828,7 @@ export class BridgeClient extends EventTarget {
     });
   }
 
-  /** @returns {Promise<{ points: RoutePoint[] }>} */
+  /** @returns {Promise<{ points: Array<RoutePoint | [number, number] | [number, number, number]> }>} */
   getRideTrail() {
     return this.#requestJson('/api/ride/trail');
   }

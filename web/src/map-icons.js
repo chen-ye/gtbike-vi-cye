@@ -277,6 +277,67 @@ export function registerMapPoiIcons(map) {
   }
 }
 
+const ARROW_LOGICAL_SIZE = 16;
+const ARROW_CANVAS_SIZE = ARROW_LOGICAL_SIZE * ICON_PIXEL_RATIO;
+
+/**
+ * Synchronously rasterize a crisp open chevron (`>` pointing along `+x` for line placement).
+ * @param {'dark' | 'day'} variant
+ * @returns {ImageData | null}
+ */
+function rasterizeRouteArrowIcon(variant) {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = ARROW_CANVAS_SIZE;
+  canvas.height = ARROW_CANVAS_SIZE;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.clearRect(0, 0, ARROW_CANVAS_SIZE, ARROW_CANVAS_SIZE);
+  ctx.scale(ICON_PIXEL_RATIO, ICON_PIXEL_RATIO);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  const drawChevron = () => {
+    ctx.beginPath();
+    ctx.moveTo(5.5, 3.5);
+    ctx.lineTo(11, 8);
+    ctx.lineTo(5.5, 12.5);
+  };
+
+  // Subtle contrasting casing keeps the open chevron legible over cyan/amber strokes.
+  drawChevron();
+  ctx.strokeStyle = variant === 'day' ? 'rgba(248, 250, 252, 0.72)' : 'rgba(11, 15, 22, 0.55)';
+  ctx.lineWidth = 3.6;
+  ctx.stroke();
+
+  drawChevron();
+  ctx.strokeStyle = variant === 'day' ? 'rgba(15, 23, 42, 0.68)' : 'rgba(248, 250, 252, 0.78)';
+  ctx.lineWidth = 1.9;
+  ctx.stroke();
+
+  return ctx.getImageData(0, 0, ARROW_CANVAS_SIZE, ARROW_CANVAS_SIZE);
+}
+
+/**
+ * Register crisp dark/day route direction chevron icons on a MapLibre `Map` instance.
+ * Safe to invoke on every `style.load` event; skips IDs already present on the style.
+ * @param {import('maplibre-gl').Map} map
+ */
+export function registerRouteArrowIcons(map) {
+  /** @type {Array<{ id: string; variant: 'dark' | 'day' }>} */
+  const specs = [
+    { id: 'route-dir-arrow-dark', variant: 'dark' },
+    { id: 'route-dir-arrow-day', variant: 'day' },
+  ];
+  for (const spec of specs) {
+    if (map.hasImage(spec.id)) continue;
+    const img = rasterizeRouteArrowIcon(spec.variant);
+    if (!img) continue;
+    map.addImage(spec.id, img, { pixelRatio: ICON_PIXEL_RATIO });
+  }
+}
+
 /**
  * Render the raw badge + glyph SVG primitives for a POI icon inside a `0 0 24 24` box.
  * Shared by standalone legend/popover icons and the interactive SVG fallback map.

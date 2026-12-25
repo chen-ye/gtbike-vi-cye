@@ -477,12 +477,6 @@ export class GtbApp extends LitElement {
 
           <p class="control-caption rider-setup-hint">${rangeHint}</p>
 
-          ${
-            flow.error
-              ? html`<p class="sensor-error" role="alert" data-testid="rider-setup-error">${flow.error}</p>`
-              : null
-          }
-
           <button
             type="submit"
             class="keycap primary rider-setup-cta"
@@ -492,6 +486,11 @@ export class GtbApp extends LitElement {
             ${flow.saving ? 'Saving…' : 'Save & Start Riding'}
           </button>
         </form>
+        ${
+          flow.error
+            ? html`<p class="sensor-error rider-setup-toast" role="alert" data-testid="rider-setup-error">${flow.error}</p>`
+            : null
+        }
       </div>
     `;
   }

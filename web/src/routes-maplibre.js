@@ -22,6 +22,7 @@ import {
   buildLandmarksGeoJson,
   buildRegionSymbolLayers,
   buildRegionsGeoJson,
+  buildRouteArrowLayer,
   buildShieldSymbolLayer,
   buildShieldsGeoJson,
   ensurePmtilesProtocol,
@@ -31,7 +32,7 @@ import {
   pointsToLineFc,
   prefersReducedMotion,
 } from './map-common.js';
-import { registerMapPoiIcons } from './map-icons.js';
+import { registerMapPoiIcons, registerRouteArrowIcons } from './map-icons.js';
 import {
   SHAPE_DRAG_THRESHOLD_PX,
   canAppendOnClick,
@@ -115,6 +116,7 @@ import { buildRoadsGeoJson, surfaceClassByKey } from './route-model.js';
  *   onDismissLandmark: () => void;
  *   onClearMarkersDirty: () => void;
  *   onAutoFrameLock: () => void;
+ *   onUserPan?: () => void;
  *   getInitialCamera?: () => { x: number; y: number; z: number } | null;
  *   onCameraSettled?: (cam: { x: number; y: number; z: number }) => void;
  *   onRouteHoverPoint?: (gx: number | null, gy: number | null) => void;
@@ -406,17 +408,6 @@ export function buildMapStyle(theme, tileVersions) {
         },
       },
       {
-        id: 'ride-trail-stroke',
-        type: 'line',
-        source: 'ride-trail',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: {
-          'line-color': '#e879f9',
-          'line-width': 2.6,
-          'line-opacity': 0.85,
-        },
-      },
-      {
         id: 'active-route-casing',
         type: 'line',
         source: 'active-route-line',
@@ -433,18 +424,41 @@ export function buildMapStyle(theme, tileVersions) {
         source: 'active-route-line',
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
-          'line-color': '#f59e0b',
+          'line-color': isDay ? '#0284c7' : '#38bdf8',
           'line-width': 3.5,
+          'line-opacity': 0.94,
+        },
+      },
+      {
+        id: 'ride-trail-casing',
+        type: 'line',
+        source: 'ride-trail',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': '#0b0f16',
+          'line-width': 5,
+          'line-opacity': 0.65,
+        },
+      },
+      {
+        id: 'ride-trail-stroke',
+        type: 'line',
+        source: 'ride-trail',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': isDay ? '#c026d3' : '#e879f9',
+          'line-width': 3,
           'line-opacity': 0.92,
         },
       },
+      buildRouteArrowLayer('active-route-dir-arrows', 'active-route-line', theme),
       {
         id: 'active-route-hit',
         type: 'line',
         source: 'active-route-line',
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
-          'line-color': '#f59e0b',
+          'line-color': isDay ? '#0284c7' : '#38bdf8',
           'line-width': 18,
           'line-opacity': 0.01,
         },
@@ -455,7 +469,7 @@ export function buildMapStyle(theme, tileVersions) {
         source: 'route-line',
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
-          'line-color': '#0a0e14',
+          'line-color': '#0b0f16',
           'line-width': 7,
           'line-opacity': 0.86,
         },
@@ -466,18 +480,19 @@ export function buildMapStyle(theme, tileVersions) {
         source: 'route-line',
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
-          'line-color': '#38bdf8',
+          'line-color': isDay ? '#d97706' : '#f59e0b',
           'line-width': 3.5,
           'line-opacity': 0.96,
         },
       },
+      buildRouteArrowLayer('route-dir-arrows', 'route-line', theme),
       {
         id: 'route-hit',
         type: 'line',
         source: 'route-line',
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
-          'line-color': '#38bdf8',
+          'line-color': isDay ? '#d97706' : '#f59e0b',
           'line-width': 18,
           'line-opacity': 0.01,
         },
@@ -512,10 +527,10 @@ export function buildMapStyle(theme, tileVersions) {
             14.5,
             5.5,
           ],
-          'circle-color': '#38bdf8',
+          'circle-color': isDay ? '#d97706' : '#f59e0b',
           'circle-opacity': ['interpolate', ['linear'], ['zoom'], 8.5, 0.35, 11, 0.85],
           'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 9, 0.5, 13, 1.5],
-          'circle-stroke-color': '#0a0e14',
+          'circle-stroke-color': '#0b0f16',
           'circle-stroke-opacity': ['interpolate', ['linear'], ['zoom'], 8.5, 0.35, 11, 0.85],
         },
       },
@@ -526,7 +541,7 @@ export function buildMapStyle(theme, tileVersions) {
         filter: ['==', ['get', 'index'], -1],
         paint: {
           'circle-radius': ['interpolate', ['linear'], ['zoom'], 8.5, 4.5, 11.5, 6.5, 14.5, 8],
-          'circle-color': '#7dd3fc',
+          'circle-color': '#fcd34d',
           'circle-opacity': 0.95,
           'circle-stroke-width': 2,
           'circle-stroke-color': '#f8fafc',
@@ -538,7 +553,7 @@ export function buildMapStyle(theme, tileVersions) {
         source: 'route-hover-cursor',
         paint: {
           'circle-radius': 10,
-          'circle-color': isDay ? 'rgba(15, 23, 42, 0.24)' : 'rgba(56, 189, 248, 0.26)',
+          'circle-color': isDay ? 'rgba(2, 132, 199, 0.24)' : 'rgba(56, 189, 248, 0.26)',
         },
       },
       {
@@ -567,6 +582,8 @@ export class RoutesMapLibreController {
   #markerMap = new Map();
   /** @type {import('maplibre-gl').Marker | null} */
   #riderMarker = null;
+  /** @type {'live' | 'last-known' | null} */
+  #riderMarkerMode = null;
   /** @type {HTMLElement | null} */
   #riderChevronEl = null;
   /** @type {import('maplibre-gl').Marker | null} */
@@ -602,6 +619,7 @@ export class RoutesMapLibreController {
   #styleReady = false;
   #tileLoaded = false;
   #landmarksAllowOverlap = false;
+  #programmaticMove = false;
 
   /** @param {RoutesMapLibreCallbacks} callbacks */
   constructor(callbacks) {
@@ -642,6 +660,7 @@ export class RoutesMapLibreController {
         this.#styleReady = true;
         this.#landmarksAllowOverlap = false;
         registerMapPoiIcons(map);
+        registerRouteArrowIcons(map);
         this.#syncLandmarksOverlap(map);
         this.#cb.onStyleLoaded();
       });
@@ -650,9 +669,12 @@ export class RoutesMapLibreController {
         this.#syncLandmarksOverlap(map);
       });
 
-      map.on('dragstart', () => {
+      map.on('dragstart', (ev) => {
         this.#cb.onAutoFrameLock();
         this.#cb.onDismissLandmark();
+        if (ev?.originalEvent && !this.#programmaticMove) {
+          this.#cb.onUserPan?.();
+        }
       });
 
       map.on('zoomstart', (ev) => {
@@ -1080,11 +1102,30 @@ export class RoutesMapLibreController {
   /** @param {number} posX @param {number} posY */
   centerOnPoint(posX, posY) {
     if (!this.#map) return;
-    this.#map.easeTo({
-      center: gameToLngLat(posX, posY),
-      zoom: Math.max(this.#map.getZoom(), 13),
-      duration: prefersReducedMotion() ? 0 : 450,
-    });
+    this.#programmaticMove = true;
+    try {
+      this.#map.easeTo({
+        center: gameToLngLat(posX, posY),
+        zoom: Math.max(this.#map.getZoom(), 13),
+        duration: prefersReducedMotion() ? 0 : 450,
+      });
+    } finally {
+      this.#programmaticMove = false;
+    }
+  }
+
+  /** Pan map center to `(posX, posY)` without altering the user's zoom level. @param {number} posX @param {number} posY */
+  panToPoint(posX, posY) {
+    if (!this.#map) return;
+    this.#programmaticMove = true;
+    try {
+      this.#map.easeTo({
+        center: gameToLngLat(posX, posY),
+        duration: prefersReducedMotion() ? 0 : 220,
+      });
+    } finally {
+      this.#programmaticMove = false;
+    }
   }
 
   /** @param {number} x @param {number} y @param {number} z */
@@ -1502,28 +1543,37 @@ export class RoutesMapLibreController {
     this.syncHoveredAnchorDot();
   }
 
-  /** @param {UiSnapshot | null} snapshot @param {boolean} hasRider */
-  syncRiderMarker(snapshot, hasRider) {
+  /** @param {{ x: number; y: number; headingRad: number; isLive: boolean } | null} riderPos */
+  syncRiderMarker(riderPos) {
     if (!this.#map) return;
-    if (!hasRider || !snapshot) {
+    if (!riderPos) {
       this.#riderMarker?.remove();
       this.#riderMarker = null;
+      this.#riderMarkerMode = null;
       this.#riderChevronEl = null;
       return;
     }
-    const posX = /** @type {number} */ (snapshot.pos_x);
-    const posY = /** @type {number} */ (snapshot.pos_y);
-    const bearing = gtaHeadingToBearing(snapshot.heading_rad ?? 0);
-    const lngLat = gameToLngLat(posX, posY);
+    const mode = riderPos.isLive ? 'live' : 'last-known';
+    const lngLat = gameToLngLat(riderPos.x, riderPos.y);
 
-    if (!this.#riderMarker) {
+    if (!this.#riderMarker || this.#riderMarkerMode !== mode) {
+      this.#riderMarker?.remove();
       const el = document.createElement('div');
-      el.className = 'map-rider-pin';
-      el.title = 'Live Rider Position';
-      el.innerHTML =
-        '<svg viewBox="0 0 24 24" width="22" height="22"><polygon points="12,2 20,20 12,15.5 4,20" fill="#22c55e" stroke="#0a0e14" stroke-width="2.2" stroke-linejoin="round"/></svg>';
-      const chevron = /** @type {HTMLElement | null} */ (el.firstElementChild);
-      this.#riderChevronEl = chevron;
+      el.className = `map-rider-pin ${riderPos.isLive ? 'is-live' : 'is-last-known'}`;
+      el.dataset.riderState = mode;
+      el.title = riderPos.isLive
+        ? 'Live Rider Position'
+        : 'Last Known Ride Position (game offline)';
+      if (riderPos.isLive) {
+        el.innerHTML =
+          '<svg viewBox="0 0 24 24" width="22" height="22"><polygon points="12,2 20,20 12,15.5 4,20" fill="#f8fafc" stroke="#0b0f16" stroke-width="2.2" stroke-linejoin="round"/></svg>';
+        this.#riderChevronEl = /** @type {HTMLElement | null} */ (el.firstElementChild);
+      } else {
+        el.innerHTML =
+          '<svg viewBox="0 0 24 24" width="22" height="22"><circle cx="12" cy="12" r="8" fill="rgba(248,250,252,0.18)" stroke="rgba(248,250,252,0.72)" stroke-width="2.2"/><circle cx="12" cy="12" r="3.4" fill="#f8fafc" stroke="#0b0f16" stroke-width="1.4"/></svg>';
+        this.#riderChevronEl = null;
+      }
+      this.#riderMarkerMode = mode;
       this.#riderMarker = new maplibregl.Marker({ element: el, anchor: 'center' })
         .setLngLat(lngLat)
         .addTo(this.#map);
@@ -1531,7 +1581,8 @@ export class RoutesMapLibreController {
       this.#riderMarker.setLngLat(lngLat);
     }
 
-    if (this.#riderChevronEl) {
+    if (riderPos.isLive && this.#riderChevronEl) {
+      const bearing = gtaHeadingToBearing(riderPos.headingRad);
       this.#riderChevronEl.style.transform = `rotate(${bearing.toFixed(1)}deg)`;
     }
   }
@@ -1545,6 +1596,7 @@ export class RoutesMapLibreController {
     this.#lineHoverMarker = null;
     this.#riderMarker?.remove();
     this.#riderMarker = null;
+    this.#riderMarkerMode = null;
     this.#riderChevronEl = null;
     this.#styleReady = false;
     this.#tileLoaded = false;

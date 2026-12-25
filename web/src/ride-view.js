@@ -366,9 +366,6 @@ export class GtbRideView extends LitElement {
       : 0;
     const routeDoneVal = isImperial ? routeDoneM * M_TO_MI : routeDoneM / 1000;
     const routeRemVal = isImperial ? routeRemM * M_TO_MI : routeRemM / 1000;
-    const routeTotalWps = activeRoute?.total_wps ?? 0;
-    const routeCurWp =
-      routeTotalWps > 0 ? Math.min(routeTotalWps, (activeRoute?.current_wp ?? 0) + 1) : 0;
     const routeNextStr = activeRoute
       ? formatNextWpDist(activeRoute.distance_to_next_m, isImperial)
       : '';
@@ -414,15 +411,6 @@ export class GtbRideView extends LitElement {
                       <div class="band-label-row">
                         <span class="lcd-label">POWER</span>
                         ${
-                          hasPower
-                            ? html`<span
-                                class="zone-tag"
-                                data-testid="zone-tag"
-                                style="--zone-color: ${zone.color}"
-                              >${zone.tag}</span>`
-                            : null
-                        }
-                        ${
                           ftmsToken
                             ? html`
                                 <a
@@ -464,7 +452,10 @@ export class GtbRideView extends LitElement {
                       <div class="lcd-hero lcd-hr ${hasHr ? '' : 'is-empty'}" data-testid="val-hr">
                         ${hasHr ? hrBpm.toFixed(0) : '--'}<span class="lcd-unit">BPM</span>
                       </div>
-                      ${hrSub ? html`<span class="lcd-sub">${hrSub}</span>` : null}
+                      <span
+                        class="lcd-sub ${hrSub ? '' : 'is-spacer'}"
+                        aria-hidden=${hrSub ? 'false' : 'true'}
+                      >${hrSub || '\u00a0'}</span>
                     </div>
                   </div>
 
@@ -566,11 +557,13 @@ export class GtbRideView extends LitElement {
                           <div class="route-sub-row route-fg">
                             <span class="lcd-sub route-wp" data-testid="val-route-wp">
                               ${
-                                routeTotalWps > 0
-                                  ? `WP ${routeCurWp}/${routeTotalWps} · ${routeNextStr}${activeRoute.loop_route ? ' · LOOP' : ''}`
-                                  : activeRoute.loop_route
-                                    ? 'LOOP'
-                                    : 'ROUTE'
+                                activeRoute.finished
+                                  ? 'DONE'
+                                  : routeNextStr
+                                    ? `${routeNextStr}${activeRoute.loop_route ? ' · LOOP' : ''}`
+                                    : activeRoute.loop_route
+                                      ? 'LOOP'
+                                      : 'ROUTE'
                               }
                             </span>
                             <span class="lcd-sub route-time" data-testid="val-duration">
@@ -646,7 +639,10 @@ export class GtbRideView extends LitElement {
                         .snapshot=${snap}
                         .embedded=${true}
                       ></gtb-ride-minimap>
-                      <div class="lcd-map-hud-strip" data-testid="lcd-map-hud-strip">
+                      <div
+                        class="lcd-map-hud-strip ${activeRoute ? 'is-4col' : 'is-3col'}"
+                        data-testid="lcd-map-hud-strip"
+                      >
                         <div class="map-hud-cell">
                           <span class="map-hud-lbl">PWR</span>
                           <span class="map-hud-val">${powerW.toFixed(0)}<span class="map-hud-unit">W</span></span>
@@ -665,8 +661,8 @@ export class GtbRideView extends LitElement {
                                 <div class="map-hud-cell is-route">
                                   <span class="map-hud-lbl">ROUTE</span>
                                   <span class="map-hud-val">
-                                    ${activeRoute.finished ? 'DONE' : `${routeRemVal.toFixed(1)} ${distUnit}`}
-                                    ${routeTotalWps > 0 ? html`<span class="map-hud-unit">· WP ${routeCurWp}/${routeTotalWps}</span>` : null}
+                                    ${activeRoute.finished ? 'DONE' : `${routeRemVal.toFixed(1)}`}
+                                    ${activeRoute.finished ? null : html`<span class="map-hud-unit">${distUnit}</span>`}
                                   </span>
                                 </div>
                               `
@@ -887,22 +883,22 @@ export class GtbRideView extends LitElement {
                                 </div>
                               `
                         }
-
-                        ${
-                          savedGpx
-                            ? html`
-                                <p
-                                  class="console-status-note is-saved menu-feedback"
-                                  data-testid="saved-gpx-note"
-                                  title=${savedGpx}
-                                  aria-live="polite"
-                                >
-                                  Saved ${basename(savedGpx)}
-                                </p>
-                              `
-                            : null
-                        }
                       </div>
+
+                      ${
+                        savedGpx
+                          ? html`
+                              <p
+                                class="console-status-note is-saved menu-feedback"
+                                data-testid="saved-gpx-note"
+                                title=${savedGpx}
+                                aria-live="polite"
+                              >
+                                Saved ${basename(savedGpx)}
+                              </p>
+                            `
+                          : null
+                      }
                     </div>
                   `
                 : null

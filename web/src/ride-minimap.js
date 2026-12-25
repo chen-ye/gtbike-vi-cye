@@ -9,6 +9,7 @@ import {
   MAP_MAX_BOUNDS,
   buildRegionSymbolLayers,
   buildRegionsGeoJson,
+  buildRouteArrowLayer,
   buildShieldSymbolLayer,
   buildShieldsGeoJson,
   canUseWebGL,
@@ -18,7 +19,9 @@ import {
   pointsToLineFc,
   prefersReducedMotion,
   ringsToSvgPath,
+  sampleRouteArrows,
 } from './map-common.js';
+import { registerRouteArrowIcons } from './map-icons.js';
 import { hasLiveRiderPos } from './ride-store.js';
 
 /**
@@ -82,17 +85,6 @@ function buildMinimapStyle() {
       ...buildRegionSymbolLayers('night', { subtle: true }),
       buildShieldSymbolLayer('night', { subtle: true }),
       {
-        id: 'ride-trail-stroke',
-        type: 'line',
-        source: 'ride-trail',
-        layout: { 'line-cap': 'round', 'line-join': 'round' },
-        paint: {
-          'line-color': '#e879f9',
-          'line-width': 2.5,
-          'line-opacity': 0.82,
-        },
-      },
-      {
         id: 'active-route-casing',
         type: 'line',
         source: 'active-route',
@@ -115,6 +107,29 @@ function buildMinimapStyle() {
         },
       },
       {
+        id: 'ride-trail-casing',
+        type: 'line',
+        source: 'ride-trail',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': '#0a0e14',
+          'line-width': 5.0,
+          'line-opacity': 0.65,
+        },
+      },
+      {
+        id: 'ride-trail-stroke',
+        type: 'line',
+        source: 'ride-trail',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': '#e879f9',
+          'line-width': 3.0,
+          'line-opacity': 0.92,
+        },
+      },
+      buildRouteArrowLayer('active-route-dir-arrows', 'active-route', 'night'),
+      {
         id: 'next-wp-halo',
         type: 'circle',
         source: 'next-wp',
@@ -122,7 +137,7 @@ function buildMinimapStyle() {
           'circle-radius': 7,
           'circle-color': '#0a0e14',
           'circle-stroke-width': 2,
-          'circle-stroke-color': '#f59e0b',
+          'circle-stroke-color': '#38bdf8',
         },
       },
       {
@@ -131,7 +146,7 @@ function buildMinimapStyle() {
         source: 'next-wp',
         paint: {
           'circle-radius': 3,
-          'circle-color': '#fcd34d',
+          'circle-color': '#f8fafc',
         },
       },
     ],
@@ -164,6 +179,8 @@ export class GtbRideMinimap extends LitElement {
   #styleReady = false;
   #tileLoaded = false;
   #lastCameraAt = 0;
+  /** @type {string} */
+  #lastActiveRouteKey = '';
   #overlaysRequested = false;
   /** @type {GeoJSON.FeatureCollection<GeoJSON.Point>} */
   #regionsFc = EMPTY_POINT_FC;
@@ -250,12 +267,20 @@ export class GtbRideMinimap extends LitElement {
       this.#initMap();
     }
     if (changed.has('snapshot')) {
+      const nextRouteKey = `${this.snapshot?.active_route?.id ?? ''}:${Boolean(this.snapshot?.active_route?.reverse)}`;
+      if (nextRouteKey !== this.#lastActiveRouteKey) {
+        this.#lastActiveRouteKey = nextRouteKey;
+        this.#syncActiveRouteLayer();
+      }
       this.#syncMapCamera();
       this.#syncNextWpLayer();
     }
     if (changed.has('activeRouteDef')) {
       this.#syncActiveRouteLayer();
       this.#syncNextWpLayer();
+      if (!hasLiveRiderPos(this.snapshot)) {
+        this.#syncMapCamera(true);
+      }
     }
     if (changed.has('trail')) {
       this.#syncTrailLayer();
@@ -347,6 +372,7 @@ export class GtbRideMinimap extends LitElement {
 
       map.on('style.load', () => {
         this.#styleReady = true;
+        registerRouteArrowIcons(map);
         this.#syncRegionsLayer();
         this.#syncShieldsLayer();
         this.#syncTrailLayer();
@@ -427,8 +453,39 @@ export class GtbRideMinimap extends LitElement {
       return;
     }
 
-    // If waiting for game, center on active route start if one is loaded.
-    const firstPt = this.activeRouteDef?.geometry?.[0] ?? this.activeRouteDef?.waypoints?.[0];
+    // If waiting for game, fit active route bounds cleanly so the full route is visible offline.
+    const geom = this.#activeGeometry();
+    const fitPts = geom.length >= 2 ? geom : (this.activeRouteDef?.waypoints ?? []);
+    if (fitPts.length >= 2 && immediate) {
+      let minX = Number.POSITIVE_INFINITY;
+      let maxX = Number.NEGATIVE_INFINITY;
+      let minY = Number.POSITIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      for (const p of fitPts) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+      if (Number.isFinite(minX)) {
+        if (maxX - minX < 20 && maxY - minY < 20) {
+          this.#map.jumpTo({
+            center: gameToLngLat(minX, minY),
+            zoom: 13,
+            bearing: 0,
+          });
+        } else {
+          this.#map.fitBounds([gameToLngLat(minX, minY), gameToLngLat(maxX, maxY)], {
+            padding: { top: 40, bottom: 56, left: 32, right: 32 },
+            maxZoom: 14,
+            bearing: 0,
+            duration: 0,
+          });
+        }
+        return;
+      }
+    }
+    const firstPt = fitPts[0];
     if (firstPt && immediate) {
       this.#map.jumpTo({
         center: gameToLngLat(firstPt.x, firstPt.y),
@@ -500,24 +557,53 @@ export class GtbRideMinimap extends LitElement {
     const hasRider = hasLiveRiderPos(this.snapshot);
     const geom = this.#activeGeometry();
     const nextWp = this.#nextTargetWaypoint();
-    const anchor = hasRider
-      ? {
-          x: /** @type {number} */ (this.snapshot?.pos_x),
-          y: /** @type {number} */ (this.snapshot?.pos_y),
-        }
-      : geom[0]
-        ? { x: geom[0].x, y: geom[0].y }
-        : { x: -3000, y: 0 };
+    const offlineFitRoute = !hasRider && geom.length >= 2;
+    let rx = -3000;
+    let ry = 0;
+    let viewW = SVG_SPAN_M * 2.4;
+    let viewH = SVG_SPAN_M;
+    let vx = rx - viewW * 0.5;
+    let vy = -ry - viewH * 0.5;
 
-    const hdg = hasRider ? (this.snapshot?.heading_rad ?? 0) : 0;
-    const rx = anchor.x;
-    const ry = anchor.y;
-    const viewW = SVG_SPAN_M * 2.4;
-    const viewH = SVG_SPAN_M;
-    const vx = rx - viewW * 0.5;
-    const vy = -ry - viewH * 0.5;
+    if (hasRider) {
+      rx = /** @type {number} */ (this.snapshot?.pos_x);
+      ry = /** @type {number} */ (this.snapshot?.pos_y);
+      vx = rx - viewW * 0.5;
+      vy = -ry - viewH * 0.5;
+    } else if (offlineFitRoute) {
+      let minX = Number.POSITIVE_INFINITY;
+      let maxX = Number.NEGATIVE_INFINITY;
+      let minY = Number.POSITIVE_INFINITY;
+      let maxY = Number.NEGATIVE_INFINITY;
+      for (const p of geom) {
+        if (p.x < minX) minX = p.x;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.y > maxY) maxY = p.y;
+      }
+      const pad = Math.max(180, Math.max(maxX - minX, maxY - minY) * 0.2);
+      viewW = Math.max(600, maxX - minX + pad * 2);
+      viewH = Math.max(360, maxY - minY + pad * 2);
+      rx = (minX + maxX) * 0.5;
+      ry = (minY + maxY) * 0.5;
+      vx = rx - viewW * 0.5;
+      vy = -ry - viewH * 0.5;
+    } else if (geom[0]) {
+      rx = geom[0].x;
+      ry = geom[0].y;
+      vx = rx - viewW * 0.5;
+      vy = -ry - viewH * 0.5;
+    }
 
-    const gridStep = 200;
+    const bearing = hasRider ? gtaHeadingToBearing(this.snapshot?.heading_rad ?? 0) : 0;
+    const svgRot = -bearing;
+    const arrowSpacing = Math.max(80, Math.max(viewW, viewH) / 7);
+    const arrowArm = Math.max(7, Math.max(viewW, viewH) * 0.0085);
+    const routeArrows = sampleRouteArrows(geom, arrowSpacing, 32);
+    const routeStrokeW = Math.max(9, Math.max(viewW, viewH) * 0.006);
+    const routeCasingW = routeStrokeW * 1.9;
+
+    const gridStep = Math.max(200, Math.round(Math.max(viewW, viewH) / 8 / 100) * 100);
     const gxStart = Math.floor((vx - viewW) / gridStep) * gridStep;
     const gxEnd = vx + viewW * 2;
     const gyStart = Math.floor((vy - viewH) / gridStep) * gridStep;
@@ -538,19 +624,20 @@ export class GtbRideMinimap extends LitElement {
       <svg
         class="minimap-svg-fallback"
         data-testid="ride-minimap-svg"
+        data-svg-rotation=${svgRot.toFixed(1)}
         viewBox="${vx.toFixed(0)} ${vy.toFixed(0)} ${viewW.toFixed(0)} ${viewH.toFixed(0)}"
-        preserveAspectRatio="xMidYMid slice"
+        preserveAspectRatio=${offlineFitRoute ? 'xMidYMid meet' : 'xMidYMid slice'}
         role="img"
         aria-label="Egocentric heading-up ride minimap"
       >
-        <g transform="rotate(${hdg.toFixed(1)}, ${rx.toFixed(1)}, ${(-ry).toFixed(1)})">
+        <g transform="rotate(${svgRot.toFixed(1)}, ${rx.toFixed(1)}, ${(-ry).toFixed(1)})">
           ${gridXs.map(
             (x) =>
-              svg`<line x1=${x} y1=${gyStart} x2=${x} y2=${gyEnd} stroke="rgba(148,163,184,0.08)" stroke-width="2" />`,
+              svg`<line x1=${x} y1=${gyStart} x2=${x} y2=${gyEnd} stroke="rgba(148,163,184,0.08)" stroke-width=${(routeStrokeW * 0.22).toFixed(1)} />`,
           )}
           ${gridYs.map(
             (y) =>
-              svg`<line x1=${gxStart} y1=${y} x2=${gxEnd} y2=${y} stroke="rgba(148,163,184,0.08)" stroke-width="2" />`,
+              svg`<line x1=${gxStart} y1=${y} x2=${gxEnd} y2=${y} stroke="rgba(148,163,184,0.08)" stroke-width=${(routeStrokeW * 0.22).toFixed(1)} />`,
           )}
           ${landRegions.map(
             (reg) =>
@@ -561,14 +648,50 @@ export class GtbRideMinimap extends LitElement {
               svg`<path d=${ringsToSvgPath(w.rings)} fill="#0b1724" stroke="#182b40" stroke-width="3" />`,
           )}
           ${
+            geom.length >= 2
+              ? svg`
+                  <polyline
+                    class="svg-minimap-active-route"
+                    data-testid="svg-minimap-active-route"
+                    points=${routePts}
+                    fill="none"
+                    stroke="#0a0e14"
+                    stroke-width=${routeCasingW.toFixed(1)}
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                  <polyline
+                    data-testid="svg-minimap-active-route-stroke"
+                    points=${routePts}
+                    fill="none"
+                    stroke="#38bdf8"
+                    stroke-width=${routeStrokeW.toFixed(1)}
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                `
+              : null
+          }
+          ${
             this.trail.length >= 2
               ? svg`
                   <polyline
                     points=${trailPts}
                     fill="none"
+                    stroke="#0a0e14"
+                    stroke-width=${(routeStrokeW * 1.3).toFixed(1)}
+                    stroke-opacity="0.65"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                  <polyline
+                    class="svg-minimap-ride-trail"
+                    data-testid="svg-minimap-ride-trail"
+                    points=${trailPts}
+                    fill="none"
                     stroke="#e879f9"
-                    stroke-width="7"
-                    stroke-opacity="0.82"
+                    stroke-width=${(routeStrokeW * 0.85).toFixed(1)}
+                    stroke-opacity="0.92"
                     stroke-linecap="round"
                     stroke-linejoin="round"
                   />
@@ -578,22 +701,21 @@ export class GtbRideMinimap extends LitElement {
           ${
             geom.length >= 2
               ? svg`
-                  <polyline
-                    points=${routePts}
-                    fill="none"
-                    stroke="#0a0e14"
-                    stroke-width="18"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                  <polyline
-                    points=${routePts}
-                    fill="none"
-                    stroke="#38bdf8"
-                    stroke-width="9"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
+                  <g class="svg-route-arrows" data-testid="svg-minimap-route-arrows" style="pointer-events: none;" opacity="0.78">
+                    ${routeArrows.map(
+                      (a) => svg`
+                        <path
+                          transform="translate(${a.x.toFixed(1)}, ${(-a.y).toFixed(1)}) rotate(${a.angleDeg.toFixed(1)})"
+                          d="M ${(-arrowArm).toFixed(1)} ${(-arrowArm * 0.9).toFixed(1)} L ${(arrowArm * 0.55).toFixed(1)} 0 L ${(-arrowArm).toFixed(1)} ${(arrowArm * 0.9).toFixed(1)}"
+                          fill="none"
+                          stroke="#f8fafc"
+                          stroke-width=${(arrowArm * 0.34).toFixed(1)}
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        />
+                      `,
+                    )}
+                  </g>
                 `
               : null
           }
@@ -603,16 +725,16 @@ export class GtbRideMinimap extends LitElement {
                   <circle
                     cx=${nextWp.x.toFixed(1)}
                     cy=${(-nextWp.y).toFixed(1)}
-                    r="16"
+                    r=${(routeStrokeW * 1.75).toFixed(1)}
                     fill="#0a0e14"
-                    stroke="#f59e0b"
-                    stroke-width="5"
+                    stroke="#38bdf8"
+                    stroke-width=${(routeStrokeW * 0.55).toFixed(1)}
                   />
                   <circle
                     cx=${nextWp.x.toFixed(1)}
                     cy=${(-nextWp.y).toFixed(1)}
-                    r="6"
-                    fill="#fcd34d"
+                    r=${(routeStrokeW * 0.65).toFixed(1)}
+                    fill="#f8fafc"
                   />
                 `
               : null
@@ -640,17 +762,23 @@ export class GtbRideMinimap extends LitElement {
               ? html`<div class="minimap-maplibre-host" data-testid="ride-minimap-maplibre"></div>`
               : this.#renderSvgFallback()
           }
-          <div class="minimap-chevron" aria-hidden="true" title="Rider heading (up)">
-            <svg viewBox="0 0 24 24" width="24" height="24">
-              <polygon
-                points="12,2 20,20 12,15.5 4,20"
-                fill="#22c55e"
-                stroke="#0a0e14"
-                stroke-width="2.2"
-                stroke-linejoin="round"
-              />
-            </svg>
-          </div>
+          ${
+            hasRider
+              ? html`
+                  <div class="minimap-chevron" aria-hidden="true" title="Rider heading (up)">
+                    <svg viewBox="0 0 24 24" width="24" height="24">
+                      <polygon
+                        points="12,2 20,20 12,15.5 4,20"
+                        fill="#f8fafc"
+                        stroke="#0b0f16"
+                        stroke-width="2.2"
+                        stroke-linejoin="round"
+                      />
+                    </svg>
+                  </div>
+                `
+              : null
+          }
           <span class="chart-tag chart-tag-tl">
             HEADING UP${activeRoute ? ` · ${activeRoute.name.toUpperCase()}` : ''}
           </span>

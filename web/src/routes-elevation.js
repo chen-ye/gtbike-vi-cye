@@ -54,8 +54,8 @@ export function renderTinySparkline(samples, active) {
     lineD += i === 0 ? `M ${x.toFixed(1)} ${y.toFixed(1)}` : ` L ${x.toFixed(1)} ${y.toFixed(1)}`;
   }
   const areaD = `${lineD} L ${W} ${H} L 0 ${H} Z`;
-  const stroke = active ? '#f59e0b' : '#94a3b8';
-  const fill = active ? 'rgba(245, 158, 11, 0.24)' : 'rgba(148, 163, 184, 0.16)';
+  const stroke = active ? '#38bdf8' : '#94a3b8';
+  const fill = active ? 'rgba(56, 189, 248, 0.24)' : 'rgba(148, 163, 184, 0.16)';
   return svg`
     <svg class="route-mini-spark" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
       <path d=${areaD} fill=${fill} />
@@ -70,7 +70,7 @@ export function renderTinySparkline(samples, active) {
  * @param {boolean} active
  */
 export function renderShapeThumbnail(points, active) {
-  const stroke = active ? '#f59e0b' : '#38bdf8';
+  const stroke = active ? '#38bdf8' : '#94a3b8';
   if (!Array.isArray(points) || points.length < 2) {
     return svg`
       <svg class="route-shape-thumb is-empty" viewBox="-16 -16 287 287" preserveAspectRatio="xMidYMid meet" aria-hidden="true">
@@ -249,9 +249,6 @@ export function renderElevationProfile(params) {
 
   const displayDistM = totalDistM > 0 ? totalDistM : cumD;
   const gainM = hasDraft ? view.elevGainM : (activeRouteDef?.elev_gain_m ?? 0);
-  const wpCount = hasDraft
-    ? view.waypointCount
-    : (activeRoute?.total_wps ?? activeRouteDef?.waypoints?.length ?? 0);
   const tagLeft = hasDraft
     ? `ELEVATION PROFILE${reverseDraft ? ' · REV' : ''}`
     : `ACTIVE · ${activeRoute?.name ?? 'ROUTE'}`;
@@ -343,7 +340,11 @@ export function renderElevationProfile(params) {
   const hoverGradeColor = hoverSample ? gradeColor(hoverSample.gradePct) : '';
 
   return html`
-    <aside class="routes-card routes-float-profile" aria-label="Route elevation profile">
+    <aside
+      class="routes-card routes-float-profile"
+      data-profile-mode=${hasDraft ? 'draft' : 'active'}
+      aria-label="Route elevation profile"
+    >
       <div
         class="chart-well routes-profile-well ${view.retainedPriorSnap ? 'is-snapping' : ''}"
         data-testid="route-profile-chart"
@@ -429,7 +430,7 @@ export function renderElevationProfile(params) {
                     y=${padTop}
                     width="1.5"
                     height=${yBase - padTop}
-                    fill="#f59e0b"
+                    fill="#38bdf8"
                     fill-opacity="0.92"
                   />
                 `
@@ -492,7 +493,7 @@ export function renderElevationProfile(params) {
           progressX !== null
             ? html`<span
                 class="chart-dot"
-                style="left: ${((progressX / W) * 100).toFixed(2)}%; top: ${((progressDotY / H) * 100).toFixed(2)}%; --dot-color: #f59e0b"
+                style="left: ${((progressX / W) * 100).toFixed(2)}%; top: ${((progressDotY / H) * 100).toFixed(2)}%; --dot-color: #38bdf8"
                 aria-hidden="true"
               ></span>`
             : null
@@ -522,7 +523,7 @@ export function renderElevationProfile(params) {
         }
         <span class="chart-tag chart-tag-tl">${tagLeft}</span>
         <span class="chart-tag chart-tag-tr" data-testid="route-profile-stats">
-          ${formatDistance(displayDistM, isImperial)} · +${formatElevation(gainM, isImperial)} · ${wpCount} WP
+          ${formatDistance(displayDistM, isImperial)} · +${formatElevation(gainM, isImperial)}
         </span>
       </div>
       ${

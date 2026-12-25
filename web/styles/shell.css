@@ -86,6 +86,52 @@ gtb-settings-view {
   grid-template-rows: auto minmax(0, 1fr);
 }
 
+.rider-setup-toast {
+  position: fixed;
+  top: 72px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 45;
+  width: min(440px, calc(100vw - 24px));
+  box-shadow: 0 12px 32px var(--scrim-dark);
+  animation: toast-fade-in var(--dur-med) var(--ease-out);
+}
+
+.toast-close-btn {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 0.9375rem;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.toast-close-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+@keyframes toast-fade-in {
+  from {
+    opacity: 0;
+    transform: translateX(-50%) translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(-50%) translateY(0);
+  }
+}
+
 .shell.is-setup-view > .view-stage {
   display: flex;
   align-items: center;
@@ -219,16 +265,6 @@ gtb-settings-view {
   padding-inline: max(var(--space-5), calc((100% - 1180px) / 2 + var(--space-5)));
   background: var(--bg);
   z-index: 30;
-}
-
-.shell.is-routes-immersive > .notice-banner {
-  position: absolute;
-  top: 76px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: min(560px, calc(100vw - 32px));
-  z-index: 40;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.58);
 }
 
 .shell.is-routes-immersive > .view-stage {
@@ -527,6 +563,18 @@ gtb-settings-view {
   border: 1px solid var(--amber-border);
   background: var(--amber-soft);
   color: var(--amber-text);
+}
+
+/* Global WS-offline banner floats fixed so disconnect/reconnect causes 0.000 CLS on all tabs */
+.shell > .notice-banner {
+  position: fixed;
+  top: 68px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(560px, calc(100vw - 32px));
+  z-index: 40;
+  box-shadow: 0 12px 32px var(--scrim-dark);
+  animation: toast-fade-in var(--dur-med) var(--ease-out);
 }
 
 .notice-banner.err {
@@ -941,12 +989,22 @@ dialog h3 {
     grid-auto-flow: row;
   }
 
+  .shell > .notice-banner {
+    top: 108px;
+    width: calc(100vw - 24px);
+  }
+
   .nav-item {
     padding: 0 8px;
   }
 }
 
 @media (max-width: 640px), (pointer: coarse) {
+  .toast-close-btn {
+    width: 32px;
+    height: 32px;
+  }
+
   .brand-title {
     min-height: 44px;
     margin-block: -6px;
@@ -995,8 +1053,14 @@ dialog h3 {
   .nav-item,
   .seg-btn,
   .keycap,
+  .toast-close-btn,
   input[type="range"]::-webkit-slider-thumb,
   input[type="number"] {
     transition: none;
+  }
+
+  .shell > .notice-banner,
+  .rider-setup-toast {
+    animation: none;
   }
 }

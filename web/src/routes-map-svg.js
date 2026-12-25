@@ -8,6 +8,7 @@ import {
   extractSvgRegionLabels,
   gtaHeadingToBearing,
   ringsToSvgPath,
+  sampleRouteArrows,
 } from './map-common.js';
 import { landmarkIconId, renderPoiIconParts } from './map-icons.js';
 import {
@@ -145,8 +146,7 @@ export function buildSvgRoadPaths(roadsData, theme) {
  *   reverseRoute: boolean;
  *   focusedAnchorIdx: number | null;
  *   interaction: MapInteraction;
- *   hasRider: boolean;
- *   snapshot: UiSnapshot | null;
+ *   riderPos: { x: number; y: number; headingRad: number; isLive: boolean } | null;
  *   onWheel: (ev: WheelEvent) => void;
  *   onPointerDown: (ev: PointerEvent) => void;
  *   onPointerMove: (ev: PointerEvent) => void;
@@ -180,8 +180,7 @@ export function renderSvgFallbackMap(params) {
     reverseRoute,
     focusedAnchorIdx,
     interaction,
-    hasRider,
-    snapshot,
+    riderPos,
   } = params;
 
   const isEdit = viewMode === 'edit';
@@ -191,6 +190,11 @@ export function renderSvgFallbackMap(params) {
   const trailPts = trail.map((p) => `${p.x.toFixed(1)},${(-p.y).toFixed(1)}`).join(' ');
   const rubberPts = svgRubberBand.map((p) => `${p.x.toFixed(1)},${(-p.y).toFixed(1)}`).join(' ');
   const scaleFactor = v.w / 1000;
+  const arrowSpacing = scaleFactor * 120;
+  const arrowArm = scaleFactor * 4.2;
+  const activeArrows =
+    activeGeom.length >= 2 ? sampleRouteArrows(activeGeom, arrowSpacing, 60) : [];
+  const draftArrows = geom.length >= 2 ? sampleRouteArrows(geom, arrowSpacing, 60) : [];
   const pinR = Math.max(40, scaleFactor * 11);
   const fontSize = Math.max(36, scaleFactor * 10);
   const labelSize = Math.max(44, scaleFactor * 10.5);
@@ -220,12 +224,14 @@ export function renderSvgFallbackMap(params) {
           .slice(0, 28);
   const visibleLandmarks = showLandmarks && Array.isArray(landmarks) ? landmarks : [];
 
-  const riderX = snapshot?.pos_x ?? 0;
-  const riderY = snapshot?.pos_y ?? 0;
-  const riderBearing = gtaHeadingToBearing(snapshot?.heading_rad ?? 0);
+  const riderX = riderPos?.x ?? 0;
+  const riderY = riderPos?.y ?? 0;
+  const riderBearing = gtaHeadingToBearing(riderPos?.headingRad ?? 0);
   const chev = pinR * 1.1;
 
   const isDay = mapTheme === 'day';
+  const arrowStroke = isDay ? '#0f172a' : '#f8fafc';
+  const arrowHalo = isDay ? 'rgba(248, 250, 252, 0.72)' : 'rgba(11, 15, 22, 0.55)';
   const gridStroke = isDay ? 'rgba(71,85,105,0.12)' : 'rgba(148,163,184,0.07)';
   const landStateFill = isDay ? '#e8dfd0' : '#141b25';
   const landCountyFill = isDay ? 'rgba(216, 204, 184, 0.5)' : 'rgba(30, 41, 59, 0.34)';
@@ -355,22 +361,6 @@ export function renderSvgFallbackMap(params) {
         }
 
         ${
-          trail.length >= 2
-            ? svg`
-                <polyline
-                  points=${trailPts}
-                  fill="none"
-                  stroke="#e879f9"
-                  stroke-width=${(scaleFactor * 2.6).toFixed(1)}
-                  stroke-opacity="0.85"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              `
-            : null
-        }
-
-        ${
           activeGeom.length >= 2
             ? svg`
                 <polyline
@@ -382,30 +372,91 @@ export function renderSvgFallbackMap(params) {
                   stroke-linejoin="round"
                 />
                 <polyline
+                  class="svg-active-route-stroke"
+                  data-testid="svg-active-route-stroke"
                   points=${activePts}
                   fill="none"
-                  stroke="#f59e0b"
+                  stroke=${isDay ? '#0284c7' : '#38bdf8'}
                   stroke-width=${(scaleFactor * 3.2).toFixed(1)}
                   stroke-linecap="round"
                   stroke-linejoin="round"
                 />
-                ${
-                  !isEdit
-                    ? svg`
-                        <polyline
-                          class="svg-active-route-hit"
-                          points=${activePts}
+              `
+            : null
+        }
+
+        ${
+          trail.length >= 2
+            ? svg`
+                <polyline
+                  points=${trailPts}
+                  fill="none"
+                  stroke="#0a0e14"
+                  stroke-width=${(scaleFactor * 5).toFixed(1)}
+                  stroke-opacity="0.65"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+                <polyline
+                  class="svg-ride-trail"
+                  data-testid="svg-ride-trail"
+                  points=${trailPts}
+                  fill="none"
+                  stroke=${isDay ? '#c026d3' : '#e879f9'}
+                  stroke-width=${(scaleFactor * 3).toFixed(1)}
+                  stroke-opacity="0.92"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              `
+            : null
+        }
+
+        ${
+          activeArrows.length > 0
+            ? svg`
+                <g class="svg-route-arrows" data-testid="svg-active-route-arrows" style="pointer-events: none;" opacity="0.78">
+                  ${activeArrows.map(
+                    (a) => svg`
+                      <g transform="translate(${a.x.toFixed(1)}, ${(-a.y).toFixed(1)}) rotate(${a.angleDeg.toFixed(1)})">
+                        <path
+                          d="M ${(-arrowArm).toFixed(1)} ${(-arrowArm * 0.9).toFixed(1)} L ${(arrowArm * 0.55).toFixed(1)} 0 L ${(-arrowArm).toFixed(1)} ${(arrowArm * 0.9).toFixed(1)}"
                           fill="none"
-                          stroke="transparent"
-                          stroke-width=${(scaleFactor * 16).toFixed(1)}
+                          stroke=${arrowHalo}
+                          stroke-width=${(scaleFactor * 2.8).toFixed(1)}
                           stroke-linecap="round"
                           stroke-linejoin="round"
-                          @pointermove=${params.onRouteHover}
-                          @pointerleave=${params.onRouteLeave}
                         />
-                      `
-                    : null
-                }
+                        <path
+                          d="M ${(-arrowArm).toFixed(1)} ${(-arrowArm * 0.9).toFixed(1)} L ${(arrowArm * 0.55).toFixed(1)} 0 L ${(-arrowArm).toFixed(1)} ${(arrowArm * 0.9).toFixed(1)}"
+                          fill="none"
+                          stroke=${arrowStroke}
+                          stroke-width=${(scaleFactor * 1.45).toFixed(1)}
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                        />
+                      </g>
+                    `,
+                  )}
+                </g>
+              `
+            : null
+        }
+
+        ${
+          activeGeom.length >= 2 && !isEdit
+            ? svg`
+                <polyline
+                  class="svg-active-route-hit"
+                  points=${activePts}
+                  fill="none"
+                  stroke="transparent"
+                  stroke-width=${(scaleFactor * 16).toFixed(1)}
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  @pointermove=${params.onRouteHover}
+                  @pointerleave=${params.onRouteLeave}
+                />
               `
             : null
         }
@@ -423,14 +474,46 @@ export function renderSvgFallbackMap(params) {
                   stroke-linejoin="round"
                 />
                 <polyline
+                  class="svg-draft-route-stroke"
+                  data-testid="svg-draft-route-stroke"
                   points=${geomPts}
                   fill="none"
-                  stroke="#38bdf8"
+                  stroke=${isDay ? '#d97706' : '#f59e0b'}
                   stroke-opacity=${view.retainedPriorSnap ? '0.42' : '1'}
                   stroke-width=${(scaleFactor * 3.2).toFixed(1)}
                   stroke-linecap="round"
                   stroke-linejoin="round"
                 />
+                ${
+                  draftArrows.length > 0
+                    ? svg`
+                        <g class="svg-route-arrows" data-testid="svg-draft-route-arrows" style="pointer-events: none;" opacity="0.78">
+                          ${draftArrows.map(
+                            (a) => svg`
+                              <g transform="translate(${a.x.toFixed(1)}, ${(-a.y).toFixed(1)}) rotate(${a.angleDeg.toFixed(1)})">
+                                <path
+                                  d="M ${(-arrowArm).toFixed(1)} ${(-arrowArm * 0.9).toFixed(1)} L ${(arrowArm * 0.55).toFixed(1)} 0 L ${(-arrowArm).toFixed(1)} ${(arrowArm * 0.9).toFixed(1)}"
+                                  fill="none"
+                                  stroke=${arrowHalo}
+                                  stroke-width=${(scaleFactor * 2.8).toFixed(1)}
+                                  stroke-linecap="round"
+                                  stroke-linejoin="round"
+                                />
+                                <path
+                                  d="M ${(-arrowArm).toFixed(1)} ${(-arrowArm * 0.9).toFixed(1)} L ${(arrowArm * 0.55).toFixed(1)} 0 L ${(-arrowArm).toFixed(1)} ${(arrowArm * 0.9).toFixed(1)}"
+                                  fill="none"
+                                  stroke=${arrowStroke}
+                                  stroke-width=${(scaleFactor * 1.45).toFixed(1)}
+                                  stroke-linecap="round"
+                                  stroke-linejoin="round"
+                                />
+                              </g>
+                            `,
+                          )}
+                        </g>
+                      `
+                    : null
+                }
                 <polyline
                   class="svg-route-hit"
                   points=${geomPts}
@@ -532,8 +615,8 @@ export function renderSvgFallbackMap(params) {
                 cx=${px.toFixed(1)}
                 cy=${(-py).toFixed(1)}
                 r=${(pinR * 0.45).toFixed(1)}
-                fill="#38bdf8"
-                stroke="#0a0e14"
+                fill=${isDay ? '#d97706' : '#f59e0b'}
+                stroke="#0b0f16"
                 stroke-width=${(scaleFactor * 1.4).toFixed(1)}
                 @pointerdown=${(/** @type {PointerEvent} */ e) => e.stopPropagation()}
                 @click=${(/** @type {MouseEvent} */ e) => {
@@ -546,7 +629,7 @@ export function renderSvgFallbackMap(params) {
             `;
           }
 
-          const strokeCol = isStart ? '#22c55e' : isEnd ? '#f59e0b' : '#38bdf8';
+          const strokeCol = isStart ? '#22c55e' : isEnd ? '#f43f5e' : '#f59e0b';
           return svg`
             <g
               class="svg-anchor-handle"
@@ -633,18 +716,47 @@ export function renderSvgFallbackMap(params) {
         }
 
         ${
-          hasRider
-            ? svg`
-                <g transform="translate(${riderX.toFixed(1)}, ${(-riderY).toFixed(1)}) rotate(${riderBearing.toFixed(1)})">
-                  <polygon
-                    points="0,${(-chev).toFixed(1)} ${(chev * 0.78).toFixed(1)},${(chev * 0.85).toFixed(1)} 0,${(chev * 0.42).toFixed(1)} ${(-chev * 0.78).toFixed(1)},${(chev * 0.85).toFixed(1)}"
-                    fill="#22c55e"
-                    stroke="#0a0e14"
-                    stroke-width=${(scaleFactor * 2.2).toFixed(1)}
-                    stroke-linejoin="round"
-                  />
-                </g>
-              `
+          riderPos
+            ? riderPos.isLive
+              ? svg`
+                  <g
+                    class="svg-rider-marker is-live"
+                    data-testid="svg-rider-marker"
+                    data-rider-state="live"
+                    transform="translate(${riderX.toFixed(1)}, ${(-riderY).toFixed(1)}) rotate(${riderBearing.toFixed(1)})"
+                  >
+                    <title>Live Rider Position</title>
+                    <polygon
+                      points="0,${(-chev).toFixed(1)} ${(chev * 0.78).toFixed(1)},${(chev * 0.85).toFixed(1)} 0,${(chev * 0.42).toFixed(1)} ${(-chev * 0.78).toFixed(1)},${(chev * 0.85).toFixed(1)}"
+                      fill="#f8fafc"
+                      stroke="#0b0f16"
+                      stroke-width=${(scaleFactor * 2.2).toFixed(1)}
+                      stroke-linejoin="round"
+                    />
+                  </g>
+                `
+              : svg`
+                  <g
+                    class="svg-rider-marker is-last-known"
+                    data-testid="svg-rider-marker"
+                    data-rider-state="last-known"
+                    transform="translate(${riderX.toFixed(1)}, ${(-riderY).toFixed(1)})"
+                  >
+                    <title>Last Known Ride Position (game offline)</title>
+                    <circle
+                      r=${(pinR * 0.95).toFixed(1)}
+                      fill="rgba(248, 250, 252, 0.18)"
+                      stroke="rgba(248, 250, 252, 0.72)"
+                      stroke-width=${(scaleFactor * 2.2).toFixed(1)}
+                    />
+                    <circle
+                      r=${(pinR * 0.4).toFixed(1)}
+                      fill="#f8fafc"
+                      stroke="#0b0f16"
+                      stroke-width=${(scaleFactor * 1.4).toFixed(1)}
+                    />
+                  </g>
+                `
             : null
         }
       </svg>

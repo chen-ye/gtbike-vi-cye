@@ -804,26 +804,35 @@ export function exitEditMode() {
 }
 
 /**
- * Uniformly downsample a trail to at most `maxPoints` while always preserving
- * the first (`points[0]`) and last (`points[points.length - 1]`) samples.
+ * Phase-locked power-of-2 (dyadic) stride downsampling to at most `maxPoints`,
+ * always preserving `points[0]` and `points[points.length - 1]`.
+ * Keeping `stride` constant between powers of 2 prevents prior vertices from
+ * shifting/wiggling as live points are appended.
  * @template T
  * @param {readonly T[]} points
  * @param {number} [maxPoints]
  * @returns {T[]}
  */
-export function downsampleTrail(points, maxPoints = 600) {
+export function downsampleTrail(points, maxPoints = 1200) {
   if (!Array.isArray(points) || points.length === 0 || maxPoints <= 0) return [];
   const cap = Math.floor(maxPoints);
   if (cap <= 0) return [];
   if (points.length <= cap) return points.slice();
   if (cap === 1) return [points[0]];
   if (cap === 2) return [points[0], points[points.length - 1]];
-  const lastIdx = points.length - 1;
+
+  let stride = 1;
+  while (Math.floor((points.length - 1) / stride) + 2 > cap) {
+    stride *= 2;
+  }
   /** @type {T[]} */
   const out = [];
-  for (let i = 0; i < cap; i += 1) {
-    const idx = Math.round((i / (cap - 1)) * lastIdx);
-    out.push(points[idx]);
+  for (let i = 0; i < points.length; i += stride) {
+    out.push(points[i]);
+  }
+  const last = points[points.length - 1];
+  if (out[out.length - 1] !== last) {
+    out.push(last);
   }
   return out;
 }

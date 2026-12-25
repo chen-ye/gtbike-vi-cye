@@ -1,4 +1,4 @@
-import { LitElement, html } from 'lit';
+import { LitElement, html, svg } from 'lit';
 import {
   LANDMARK_COLOR_KEY,
   MAP_ATTRIBUTION_TEXT,
@@ -15,7 +15,7 @@ import {
   parseRoutesHashParams,
   svgViewToMapCamera,
 } from './map-url-state.js';
-import { hasLiveRiderPos } from './ride-store.js';
+import { resolveRiderMarkerPos } from './ride-store.js';
 import {
   IDLE,
   SHAPE_DRAG_THRESHOLD_PX,
@@ -118,9 +118,93 @@ export { gameToLngLat, lngLatToGame };
  */
 
 const DELETE_CONFIRM_TIMEOUT_MS = 8000;
+const FEEDBACK_DISMISS_TIMEOUT_MS = 4500;
 const ROUTE_POINTS_COLLAPSE_THRESHOLD = 10;
 const URL_STATE_DEBOUNCE_MS = 200;
 const ROUTING_SNAP_DEBOUNCE_MS = 180;
+
+/**
+ * Crisp 18×18 Lucide-style stroke icons for the `#routes` map tools bar.
+ * @param {'sun' | 'moon' | 'roads' | 'landmarks' | 'fit' | 'center' | 'zoom-in' | 'zoom-out'} icon
+ */
+function renderMapToolIcon(icon) {
+  switch (icon) {
+    case 'sun':
+      return svg`
+        <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4" />
+          <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" />
+        </svg>
+      `;
+    case 'moon':
+      return svg`
+        <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M20.2 14.3A8.2 8.2 0 1 1 9.7 3.8a6.4 6.4 0 0 0 10.5 10.5Z" />
+        </svg>
+      `;
+    case 'roads':
+      return svg`
+        <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M7.5 3.5 3.5 20.5M16.5 3.5l4 17M12 4.5v2.5M12 10.5v3M12 17v2.5" />
+        </svg>
+      `;
+    case 'landmarks':
+      return svg`
+        <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 21s-6.5-5.6-6.5-10.7a6.5 6.5 0 1 1 13 0C18.5 15.4 12 21 12 21Z" />
+          <circle cx="12" cy="10.2" r="2.3" />
+        </svg>
+      `;
+    case 'fit':
+      return svg`
+        <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15" />
+          <circle cx="12" cy="12" r="2" />
+        </svg>
+      `;
+    case 'center':
+      return svg`
+        <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="6" />
+          <circle cx="12" cy="12" r="1.8" fill="currentColor" stroke="none" />
+          <path d="M12 2.5v3.2M12 18.3v3.2M2.5 12h3.2M18.3 12h3.2" />
+        </svg>
+      `;
+    case 'zoom-in':
+      return svg`
+        <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 5.5v13M5.5 12h13" />
+        </svg>
+      `;
+    case 'zoom-out':
+      return svg`
+        <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M5.5 12h13" />
+        </svg>
+      `;
+  }
+}
+
+/**
+ * Crisp 15×15 Lucide-style stroke icons for compact saved route card actions.
+ * @param {'export' | 'delete'} icon
+ */
+function renderRouteCardIcon(icon) {
+  switch (icon) {
+    case 'export':
+      return svg`
+        <svg class="route-icon-svg" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3.5v12M7.5 11l4.5 4.5 4.5-4.5M4.5 19.5h15" />
+        </svg>
+      `;
+    case 'delete':
+      return svg`
+        <svg class="route-icon-svg" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4.5 6.5h15M9.5 6.5V4.8a1 1 0 0 1 1-1h3a1 1 0 0 1 1 1v1.7M6.8 6.5l.8 12.2a1.5 1.5 0 0 0 1.5 1.3h5.8a1.5 1.5 0 0 0 1.5-1.3l.8-12.2M10.2 11v5M13.8 11v5" />
+        </svg>
+      `;
+  }
+}
 
 /** @returns {RouteDraft} */
 function loadPersistedDraft() {
@@ -194,6 +278,7 @@ export class GtbRoutesView extends LitElement {
     landmarkImgFailedId: { state: true },
     mapSyncing: { state: true },
     mapSyncError: { state: true },
+    followingRider: { state: true },
   };
 
   /** @type {RoutesMapLibreController} */
@@ -216,6 +301,7 @@ export class GtbRoutesView extends LitElement {
   #interaction = IDLE;
   #markersDirty = false;
   #hasAutoFramed = false;
+  #lastFollowPosKey = '';
   #prevConnected = false;
   #snapSeq = 0;
   #loadSeq = 0;
@@ -227,6 +313,8 @@ export class GtbRoutesView extends LitElement {
   #pendingSnap = null;
   /** @type {number | null} */
   #deleteTimer = null;
+  /** @type {number | null} */
+  #feedbackTimer = null;
   /** @type {number | null} */
   #mapSyncPollTimer = null;
   /** @type {number | null} */
@@ -330,6 +418,7 @@ export class GtbRoutesView extends LitElement {
     this.mapSyncing = false;
     /** @type {string | null} */
     this.mapSyncError = null;
+    this.followingRider = false;
     this.svgView = defaultSvgView();
     this.#routeView = deriveRouteView(this.draft, this.derivedSnap);
 
@@ -374,6 +463,9 @@ export class GtbRoutesView extends LitElement {
       onAutoFrameLock: () => {
         this.#hasAutoFramed = true;
       },
+      onUserPan: () => {
+        this.#stopFollowingRider();
+      },
       getInitialCamera: () => this.#initialCamera,
       onCameraSettled: (cam) => {
         this.#lastCamera = cam;
@@ -403,7 +495,7 @@ export class GtbRoutesView extends LitElement {
           this.#markersDirty = true;
         }
         this.#mapCtrl.syncHoveredAnchorDot();
-        this.#mapCtrl.syncRiderMarker(this.snapshot, hasLiveRiderPos(this.snapshot));
+        this.#mapCtrl.syncRiderMarker(resolveRiderMarkerPos(this.snapshot, this.trail));
         this.#maybeAutoFrame();
       },
       onFallbackToSvg: () => this.#activateSvgFallback(),
@@ -428,6 +520,9 @@ export class GtbRoutesView extends LitElement {
         }
         if (this.recordingsOpen) {
           this.recordingsOpen = false;
+        }
+        if (this.feedback) {
+          this.feedback = null;
         }
       }
     };
@@ -459,6 +554,7 @@ export class GtbRoutesView extends LitElement {
     window.removeEventListener('hashchange', this.#onHashChange);
     this.#clearUrlSyncTimer();
     this.#clearRoutingSnapTimer();
+    this.#clearFeedbackTimer();
     this.#bindStore(null);
     this.#cancelInteraction();
     this.#disarmDelete();
@@ -530,6 +626,13 @@ export class GtbRoutesView extends LitElement {
     if (this.#urlSyncTimer !== null) {
       window.clearTimeout(this.#urlSyncTimer);
       this.#urlSyncTimer = null;
+    }
+  }
+
+  #clearFeedbackTimer() {
+    if (this.#feedbackTimer !== null) {
+      window.clearTimeout(this.#feedbackTimer);
+      this.#feedbackTimer = null;
     }
   }
 
@@ -653,6 +756,18 @@ export class GtbRoutesView extends LitElement {
 
   /** @param {Map<string, unknown>} changed */
   willUpdate(changed) {
+    if (changed.has('feedback')) {
+      this.#clearFeedbackTimer();
+      if (this.feedback && this.feedback.tone !== 'err') {
+        const expected = this.feedback;
+        this.#feedbackTimer = window.setTimeout(() => {
+          this.#feedbackTimer = null;
+          if (this.feedback === expected) {
+            this.feedback = null;
+          }
+        }, FEEDBACK_DISMISS_TIMEOUT_MS);
+      }
+    }
     if (changed.has('store')) {
       this.#bindStore(this.store);
     }
@@ -767,8 +882,26 @@ export class GtbRoutesView extends LitElement {
     if (changed.has('mapConfig')) {
       this.#mapCtrl.syncTileVersionIfChanged();
     }
-    if (changed.has('snapshot') && this.#mapCtrl.mounted) {
-      this.#mapCtrl.syncRiderMarker(this.snapshot, hasLiveRiderPos(this.snapshot));
+    if ((changed.has('snapshot') || changed.has('trail')) && this.#mapCtrl.mounted) {
+      this.#mapCtrl.syncRiderMarker(resolveRiderMarkerPos(this.snapshot, this.trail));
+    }
+    if (this.followingRider && (changed.has('snapshot') || changed.has('trail'))) {
+      const riderPos = resolveRiderMarkerPos(this.snapshot, this.trail);
+      if (riderPos) {
+        const posKey = `${riderPos.x.toFixed(1)},${riderPos.y.toFixed(1)}`;
+        if (posKey !== this.#lastFollowPosKey) {
+          this.#lastFollowPosKey = posKey;
+          if (this.#mapCtrl.mounted) {
+            this.#mapCtrl.panToPoint(riderPos.x, riderPos.y);
+          } else {
+            this.svgView = {
+              ...this.svgView,
+              x: riderPos.x - this.svgView.w * 0.5,
+              y: -riderPos.y - this.svgView.h * 0.5,
+            };
+          }
+        }
+      }
     }
     if (this.#mapCtrl.mounted) {
       if (
@@ -1256,6 +1389,7 @@ export class GtbRoutesView extends LitElement {
   }
 
   #resetView() {
+    this.#stopFollowingRider();
     if (this.#mapCtrl.mounted) {
       this.#mapCtrl.resetView();
     } else {
@@ -1263,20 +1397,31 @@ export class GtbRoutesView extends LitElement {
     }
   }
 
+  #stopFollowingRider() {
+    if (this.followingRider) {
+      this.followingRider = false;
+    }
+    this.#lastFollowPosKey = '';
+  }
+
   #centerOnRider() {
-    if (!hasLiveRiderPos(this.snapshot)) return;
-    const posX = /** @type {number} */ (this.snapshot?.pos_x);
-    const posY = /** @type {number} */ (this.snapshot?.pos_y);
+    const riderPos = resolveRiderMarkerPos(this.snapshot, this.trail);
+    if (!riderPos) return;
+    this.followingRider = true;
+    this.#lastFollowPosKey = `${riderPos.x.toFixed(1)},${riderPos.y.toFixed(1)}`;
+    this.#hasAutoFramed = true;
     if (this.#mapCtrl.mounted) {
-      this.#mapCtrl.centerOnPoint(posX, posY);
+      this.#mapCtrl.centerOnPoint(riderPos.x, riderPos.y);
     } else {
-      const span = 2200;
-      this.svgView = { x: posX - span * 0.5, y: -posY - span * 0.5, w: span, h: span };
+      const span = Math.min(this.svgView.w, 2200);
+      this.svgView = { x: riderPos.x - span * 0.5, y: -riderPos.y - span * 0.5, w: span, h: span };
     }
   }
 
   /** @param {RoutePoint[]} points */
   #fitPoints(points) {
+    if (points.length === 0) return;
+    this.#stopFollowingRider();
     if (points.length === 0) return;
     let minX = Number.POSITIVE_INFINITY;
     let maxX = Number.NEGATIVE_INFINITY;
@@ -1370,6 +1515,7 @@ export class GtbRoutesView extends LitElement {
   #focusAnchor(index) {
     const a = this.#routeView.displayPoints[index];
     if (!a) return;
+    this.#stopFollowingRider();
     this.focusedAnchorIdx = index;
     if (this.#mapCtrl.mounted) {
       this.#mapCtrl.flyToAnchor(a.x, a.y);
@@ -1858,6 +2004,7 @@ export class GtbRoutesView extends LitElement {
         }
         if (viewBox) {
           this.#hasAutoFramed = true;
+          this.#stopFollowingRider();
           if (this.selectedLandmark) {
             this.selectedLandmark = null;
           }
@@ -2304,6 +2451,32 @@ export class GtbRoutesView extends LitElement {
     `;
   }
 
+  #renderFeedbackToast() {
+    if (!this.feedback) return null;
+    const isErr = this.feedback.tone === 'err';
+    return html`
+      <div
+        class="routes-feedback is-${this.feedback.tone}"
+        role=${isErr ? 'alert' : 'status'}
+        aria-live=${isErr ? 'assertive' : 'polite'}
+        data-testid="routes-feedback"
+        data-map-theme=${this.mapTheme}
+      >
+        <span class="routes-feedback-text">${this.feedback.text}</span>
+        <button
+          type="button"
+          class="toast-close-btn"
+          aria-label="Dismiss message"
+          @click=${() => {
+            this.feedback = null;
+          }}
+        >
+          ×
+        </button>
+      </div>
+    `;
+  }
+
   #renderLandmarkPopover() {
     const sel = this.selectedLandmark;
     if (!sel) return null;
@@ -2483,7 +2656,7 @@ export class GtbRoutesView extends LitElement {
     const snap = this.snapshot;
     const activeRoute = snap?.active_route ?? null;
     const isImperial = this.isImperial;
-    const hasRider = hasLiveRiderPos(snap);
+    const riderPos = resolveRiderMarkerPos(snap, this.trail);
     const graphUnavailable = this.mapConfig !== null && !this.mapConfig.graph_loaded;
     const view = this.#routeView;
     const hasUnsnappedLegs = view.unsnappedLegs.length > 0 && Boolean(this.mapConfig?.graph_loaded);
@@ -2559,8 +2732,7 @@ export class GtbRoutesView extends LitElement {
                   reverseRoute: this.draft.reverseRoute,
                   focusedAnchorIdx: this.focusedAnchorIdx,
                   interaction: this.#interaction,
-                  hasRider,
-                  snapshot: snap,
+                  riderPos,
                   onWheel: (ev) => this.#onSvgWheel(ev),
                   onPointerDown: (ev) => this.#onSvgPointerDown(ev),
                   onPointerMove: (ev) => this.#onSvgPointerMove(ev),
@@ -2583,104 +2755,133 @@ export class GtbRoutesView extends LitElement {
           }
 
           <div class="routes-map-top-right">
-            <div class="routes-map-tools" role="toolbar" aria-label="Map tools" data-testid="routes-map-tools">
             <div
-              class="seg-control"
-              role="group"
-              aria-label="Map tile theme"
-              data-testid="seg-map-theme"
+              class="routes-map-tools"
+              role="toolbar"
+              aria-label="Map tools"
+              data-testid="routes-map-tools"
+              data-map-theme=${this.mapTheme}
             >
-              <button
-                type="button"
-                class="seg-btn"
-                aria-pressed=${String(this.mapTheme === 'night')}
-                @click=${() => this.#setMapTheme('night')}
+              <div
+                class="routes-tool-group"
+                role="group"
+                aria-label="Map tile theme"
+                data-testid="seg-map-theme"
               >
-                Night
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                aria-pressed=${String(this.mapTheme === 'day')}
-                @click=${() => this.#setMapTheme('day')}
-              >
-                Day
-              </button>
-            </div>
-            ${
-              this.engineState !== 'maplibre'
-                ? html`
-                    <button
-                      type="button"
-                      class="keycap compact"
-                      title="Reset map view"
-                      @click=${() => this.#resetView()}
-                    >
-                      Fit
-                    </button>
-                  `
-                : null
-            }
-            <button
-              type="button"
-              class="keycap compact routes-roads-toggle ${this.#roadsVisible() ? 'is-selected' : ''}"
-              data-testid="toggle-roads-layer"
-              aria-pressed=${String(this.#roadsVisible())}
-              title=${
-                this.roadsState === 'error' && this.roadsError
-                  ? `Roads overlay error: ${this.roadsError}`
-                  : 'Toggle vector road-graph surface overlay'
+                <button
+                  type="button"
+                  class="routes-tool-btn ${this.mapTheme === 'day' ? 'is-selected' : ''}"
+                  aria-label=${this.mapTheme === 'night' ? 'Day map' : 'Night map'}
+                  aria-pressed=${String(this.mapTheme === 'day')}
+                  title=${this.mapTheme === 'night' ? 'Switch to Day map' : 'Switch to Night map'}
+                  @click=${() => this.#setMapTheme(this.mapTheme === 'night' ? 'day' : 'night')}
+                >
+                  ${renderMapToolIcon(this.mapTheme === 'night' ? 'sun' : 'moon')}
+                </button>
+              </div>
+              <span class="routes-tool-sep" aria-hidden="true"></span>
+              ${
+                this.engineState !== 'maplibre'
+                  ? html`
+                      <button
+                        type="button"
+                        class="routes-tool-btn"
+                        data-testid="btn-map-fit"
+                        aria-label="Reset map view"
+                        title="Reset map view"
+                        @click=${() => this.#resetView()}
+                      >
+                        ${renderMapToolIcon('fit')}
+                      </button>
+                    `
+                  : null
               }
-              @click=${() => this.#toggleRoads()}
-            >
-              ${this.roadsState === 'loading' ? 'Roads…' : 'Roads'}
-            </button>
-            <button
-              type="button"
-              class="keycap compact routes-roads-toggle ${this.#landmarksVisible() ? 'is-selected' : ''}"
-              data-testid="toggle-landmarks-layer"
-              aria-pressed=${String(this.#landmarksVisible())}
-              title=${
-                this.landmarksState === 'error' && this.landmarksError
-                  ? `Landmarks error: ${this.landmarksError}`
-                  : 'Toggle curated scenic landmarks'
-              }
-              @click=${() => this.#toggleLandmarks()}
-            >
-              ${this.landmarksState === 'loading' ? 'Landmarks…' : 'Landmarks'}
-            </button>
-            <button
-              type="button"
-              class="keycap compact routes-center-btn"
-              data-testid="btn-center-rider"
-              ?disabled=${!hasRider}
-              title=${hasRider ? 'Pan map to live rider position' : 'Waiting for GTA VI rider coordinates'}
-              @click=${() => this.#centerOnRider()}
-            >
-              Center
-            </button>
-            <div class="routes-zoom-pair" role="group" aria-label="Map zoom controls">
               <button
                 type="button"
-                class="keycap compact routes-zoom-btn"
-                data-testid="btn-map-zoom-in"
-                title="Zoom in"
-                aria-label="Zoom in"
-                @click=${() => this.#zoomIn()}
+                class="routes-tool-btn routes-roads-toggle ${this.#roadsVisible() ? 'is-selected' : ''} ${this.roadsState === 'loading' ? 'is-loading' : ''}"
+                data-testid="toggle-roads-layer"
+                aria-label="Roads"
+                aria-pressed=${String(this.#roadsVisible())}
+                title=${
+                  this.roadsState === 'error' && this.roadsError
+                    ? `Roads overlay error: ${this.roadsError}`
+                    : this.roadsState === 'loading'
+                      ? 'Loading road surface overlay…'
+                      : 'Toggle vector road-graph surface overlay'
+                }
+                @click=${() => this.#toggleRoads()}
               >
-                +
+                ${renderMapToolIcon('roads')}
               </button>
               <button
                 type="button"
-                class="keycap compact routes-zoom-btn"
-                data-testid="btn-map-zoom-out"
-                title="Zoom out"
-                aria-label="Zoom out"
-                @click=${() => this.#zoomOut()}
+                class="routes-tool-btn routes-roads-toggle ${this.#landmarksVisible() ? 'is-selected' : ''} ${this.landmarksState === 'loading' ? 'is-loading' : ''}"
+                data-testid="toggle-landmarks-layer"
+                aria-label="Landmarks"
+                aria-pressed=${String(this.#landmarksVisible())}
+                title=${
+                  this.landmarksState === 'error' && this.landmarksError
+                    ? `Landmarks error: ${this.landmarksError}`
+                    : this.landmarksState === 'loading'
+                      ? 'Loading scenic landmarks…'
+                      : 'Toggle curated scenic landmarks'
+                }
+                @click=${() => this.#toggleLandmarks()}
               >
-                −
+                ${renderMapToolIcon('landmarks')}
               </button>
-            </div>
+              <button
+                type="button"
+                class="routes-tool-btn routes-center-btn ${this.followingRider ? 'is-active is-selected' : ''} ${riderPos && !riderPos.isLive ? 'is-last-known' : ''}"
+                data-testid="btn-center-rider"
+                data-rider-state=${riderPos ? (riderPos.isLive ? 'live' : 'last-known') : 'none'}
+                aria-pressed=${String(this.followingRider)}
+                aria-label=${
+                  this.followingRider
+                    ? 'Tracking rider (pan map to stop)'
+                    : riderPos
+                      ? riderPos.isLive
+                        ? 'Center on rider'
+                        : 'Center on last known position'
+                      : 'Current position unavailable'
+                }
+                ?disabled=${!riderPos}
+                title=${
+                  this.followingRider
+                    ? 'Tracking rider (pan map to stop)'
+                    : riderPos
+                      ? riderPos.isLive
+                        ? 'Center on rider'
+                        : 'Center on last known position (game offline)'
+                      : 'Current position unavailable (game offline)'
+                }
+                @click=${() => this.#centerOnRider()}
+              >
+                ${renderMapToolIcon('center')}
+              </button>
+              <span class="routes-tool-sep" aria-hidden="true"></span>
+              <div class="routes-zoom-pair" role="group" aria-label="Map zoom controls">
+                <button
+                  type="button"
+                  class="routes-tool-btn routes-zoom-btn"
+                  data-testid="btn-map-zoom-in"
+                  title="Zoom in"
+                  aria-label="Zoom in"
+                  @click=${() => this.#zoomIn()}
+                >
+                  ${renderMapToolIcon('zoom-in')}
+                </button>
+                <button
+                  type="button"
+                  class="routes-tool-btn routes-zoom-btn"
+                  data-testid="btn-map-zoom-out"
+                  title="Zoom out"
+                  aria-label="Zoom out"
+                  @click=${() => this.#zoomOut()}
+                >
+                  ${renderMapToolIcon('zoom-out')}
+                </button>
+              </div>
             </div>
 
             ${
@@ -2695,6 +2896,19 @@ export class GtbRoutesView extends LitElement {
             }
           </div>
 
+          ${renderElevationProfile({
+            view,
+            viewMode: this.viewMode,
+            reverseDraft: this.draft.reverseRoute,
+            activeRoute,
+            activeRouteDef: this.activeRouteDef,
+            activeGeom,
+            graphLoaded: Boolean(this.mapConfig?.graph_loaded),
+            isImperial,
+            hoverSample: this.hoverRouteSample,
+            onHoverDistance: (distM) => this.#setHoverFromDistance(distM),
+          })}
+          ${this.#renderFeedbackToast()}
           ${this.#renderLandmarkPopover()}
           ${this.#renderMapAttribution()}
         </div>
@@ -3038,26 +3252,12 @@ export class GtbRoutesView extends LitElement {
                   : null
               }
 
-              ${
-                this.feedback
-                  ? html`
-                      <p
-                        class="routes-feedback is-${this.feedback.tone}"
-                        role=${this.feedback.tone === 'err' ? 'alert' : 'status'}
-                        data-testid="routes-feedback"
-                      >
-                        ${this.feedback.text}
-                      </p>
-                    `
-                  : null
-              }
-
               ${this.#renderRoutingControls()}
 
               ${this.#renderRoutePointsList(view)}
 
               ${
-                pointCount === 0 && !this.recordingsOpen && !this.feedback
+                pointCount === 0 && !this.recordingsOpen
                   ? html`<p class="routes-builder-hint">Click map to plot route</p>`
                   : null
               }
@@ -3109,10 +3309,17 @@ export class GtbRoutesView extends LitElement {
                           const isEditing = this.draft.editingRouteId === r.id;
                           const isArmed = this.deleteArmedId === r.id;
                           const routeSurface = summarizeSurface(r.surface);
-                          const topSurfaceText = routeSurface
-                            .slice(0, 2)
+                          const fullSurfaceText = routeSurface
                             .map((s) => `${s.pct}% ${s.label}`)
                             .join(' · ');
+                          const activeProgressText =
+                            isActive && activeRoute
+                              ? activeRoute.finished
+                                ? 'ACTIVE · Done'
+                                : activeRoute.distance_done_m > 0
+                                  ? `ACTIVE · ${formatDistance(activeRoute.distance_done_m, isImperial)} / ${formatDistance(activeRoute.total_distance_m, isImperial)}`
+                                  : `ACTIVE · ${formatDistance(activeRoute.distance_remaining_m, isImperial)} left`
+                              : '';
                           return html`
                             <article
                               class="route-card ${isActive ? 'is-active' : ''} ${isEditing ? 'is-editing' : ''}"
@@ -3121,13 +3328,11 @@ export class GtbRoutesView extends LitElement {
                               <div class="route-card-head">
                                 ${renderShapeThumbnail(r.shape_preview, isActive)}
                                 <div class="route-card-title">
-                                  <h3>${r.name}</h3>
+                                  <h3 title=${r.name}>${r.name}</h3>
                                   <span class="route-card-meta">
-                                    <span>${formatDistance(r.total_distance_m, isImperial)}</span>
-                                    <span>+${formatElevation(r.elev_gain_m, isImperial)}</span>
-                                    <span>${r.waypoint_count} WP</span>
-                                    ${r.loop_route ? html`<span>LOOP</span>` : null}
-                                    ${r.reverse ? html`<span>REV</span>` : null}
+                                    <span>${formatDistance(r.total_distance_m, isImperial)} · +${formatElevation(r.elev_gain_m, isImperial)}</span>
+                                    ${r.loop_route ? html`<span class="route-card-tag">LOOP</span>` : null}
+                                    ${r.reverse ? html`<span class="route-card-tag">REV</span>` : null}
                                   </span>
                                   ${
                                     isActive && activeRoute
@@ -3136,9 +3341,7 @@ export class GtbRoutesView extends LitElement {
                                             class="route-active-progress"
                                             data-testid="routes-active-progress"
                                           >
-                                            ${formatDistance(activeRoute.distance_done_m, isImperial)} done ·
-                                            ${formatDistance(activeRoute.distance_remaining_m, isImperial)} left ·
-                                            WP ${Math.min(activeRoute.total_wps, activeRoute.current_wp + 1)}/${activeRoute.total_wps}
+                                            ${activeProgressText}
                                           </span>
                                           <div
                                             class="route-active-progress-track"
@@ -3173,6 +3376,9 @@ export class GtbRoutesView extends LitElement {
                                           <div
                                             class="route-card-surface"
                                             data-testid="route-card-surface-${r.id}"
+                                            role="img"
+                                            aria-label=${fullSurfaceText}
+                                            title=${fullSurfaceText}
                                           >
                                             <div class="route-card-surface-bar" aria-hidden="true">
                                               ${routeSurface.map(
@@ -3184,7 +3390,6 @@ export class GtbRoutesView extends LitElement {
                                                 `,
                                               )}
                                             </div>
-                                            <span class="route-card-surface-label">${topSurfaceText}</span>
                                           </div>
                                         `
                                       : null
@@ -3215,53 +3420,61 @@ export class GtbRoutesView extends LitElement {
                                         </button>
                                       `
                                     : html`
-                                        ${
-                                          isActive
-                                            ? html`
-                                                <button
-                                                  type="button"
-                                                  class="keycap compact danger"
-                                                  data-testid="btn-route-stop-${r.id}"
-                                                  @click=${() => this.#stopRoute()}
-                                                >
-                                                  Stop
-                                                </button>
-                                              `
-                                            : html`
-                                                <button
-                                                  type="button"
-                                                  class="keycap compact"
-                                                  data-testid="btn-route-start-${r.id}"
-                                                  @click=${() => this.#startRoute(r)}
-                                                >
-                                                  Start
-                                                </button>
-                                              `
-                                        }
-                                        <button
-                                          type="button"
-                                          class="keycap compact ${isEditing ? 'is-selected' : ''}"
-                                          data-testid="btn-route-load-${r.id}"
-                                          @click=${() => this.#loadSavedRoute(r.id)}
-                                        >
-                                          Edit
-                                        </button>
-                                        <a
-                                          class="keycap compact route-export-link"
-                                          href=${this.client ? this.client.exportGpxUrl(r.id) : '#routes'}
-                                          download="${r.id}.gpx"
-                                          data-testid="btn-route-export-${r.id}"
-                                        >
-                                          GPX
-                                        </a>
-                                        <button
-                                          type="button"
-                                          class="keycap compact danger"
-                                          data-testid="btn-route-delete-${r.id}"
-                                          @click=${() => this.#armDelete(r.id)}
-                                        >
-                                          Delete
-                                        </button>
+                                        <div class="route-card-actions-main">
+                                          ${
+                                            isActive
+                                              ? html`
+                                                  <button
+                                                    type="button"
+                                                    class="keycap compact danger"
+                                                    data-testid="btn-route-stop-${r.id}"
+                                                    @click=${() => this.#stopRoute()}
+                                                  >
+                                                    Stop
+                                                  </button>
+                                                `
+                                              : html`
+                                                  <button
+                                                    type="button"
+                                                    class="keycap compact primary"
+                                                    data-testid="btn-route-start-${r.id}"
+                                                    @click=${() => this.#startRoute(r)}
+                                                  >
+                                                    Ride
+                                                  </button>
+                                                `
+                                          }
+                                          <button
+                                            type="button"
+                                            class="keycap compact ${isEditing ? 'is-selected' : ''}"
+                                            data-testid="btn-route-load-${r.id}"
+                                            @click=${() => this.#loadSavedRoute(r.id)}
+                                          >
+                                            Edit
+                                          </button>
+                                        </div>
+                                        <div class="route-card-actions-util">
+                                          <a
+                                            class="route-icon-btn route-export-link"
+                                            href=${this.client ? this.client.exportGpxUrl(r.id) : '#routes'}
+                                            download="${r.id}.gpx"
+                                            data-testid="btn-route-export-${r.id}"
+                                            aria-label="Export GPX"
+                                            title="Export GPX"
+                                          >
+                                            ${renderRouteCardIcon('export')}
+                                          </a>
+                                          <button
+                                            type="button"
+                                            class="route-icon-btn is-danger"
+                                            data-testid="btn-route-delete-${r.id}"
+                                            aria-label="Delete route"
+                                            title="Delete route"
+                                            @click=${() => this.#armDelete(r.id)}
+                                          >
+                                            ${renderRouteCardIcon('delete')}
+                                          </button>
+                                        </div>
                                       `
                                 }
                               </div>
@@ -3274,19 +3487,6 @@ export class GtbRoutesView extends LitElement {
             </div>
           </section>
         </div>
-
-        ${renderElevationProfile({
-          view,
-          viewMode: this.viewMode,
-          reverseDraft: this.draft.reverseRoute,
-          activeRoute,
-          activeRouteDef: this.activeRouteDef,
-          activeGeom,
-          graphLoaded: Boolean(this.mapConfig?.graph_loaded),
-          isImperial,
-          hoverSample: this.hoverRouteSample,
-          onHoverDistance: (distM) => this.#setHoverFromDistance(distM),
-        })}
       </div>
     `;
   }

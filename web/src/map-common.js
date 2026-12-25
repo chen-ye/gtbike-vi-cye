@@ -493,14 +493,92 @@ export function lngLatToGame(lng, lat) {
 }
 
 /**
- * Convert GTA VI `GET_ENTITY_HEADING` (degrees CCW from North: 0=N, 90=W, 180=S, 270=E)
+ * Convert GTA VI `GET_ENTITY_HEADING` (radians CCW from North: 0=N, π/2=W, π=S, 3π/2=E)
  * to MapLibre GL JS camera `bearing` (degrees CW from North so player's forward faces UP).
- * @param {number} gtaHeadingDeg
+ * @param {number} gtaHeadingRad
  * @returns {number}
  */
-export function gtaHeadingToBearing(gtaHeadingDeg) {
-  if (!Number.isFinite(gtaHeadingDeg)) return 0;
-  return ((-gtaHeadingDeg % 360) + 360) % 360;
+export function gtaHeadingToBearing(gtaHeadingRad) {
+  if (!Number.isFinite(gtaHeadingRad)) return 0;
+  const deg = (gtaHeadingRad * 180) / Math.PI;
+  return ((-deg % 360) + 360) % 360;
+}
+
+/**
+ * Shared MapLibre symbol layer for unobtrusive directional chevrons along a route line.
+ * Coordinates must be ordered in effective travel direction (reversed when `reverse` is true).
+ * @param {string} id
+ * @param {string} source
+ * @param {'night' | 'day'} theme
+ * @returns {import('maplibre-gl').SymbolLayerSpecification}
+ */
+export function buildRouteArrowLayer(id, source, theme) {
+  return {
+    id,
+    type: 'symbol',
+    source,
+    layout: {
+      'symbol-placement': 'line',
+      'symbol-spacing': 120,
+      'icon-image': theme === 'day' ? 'route-dir-arrow-day' : 'route-dir-arrow-dark',
+      'icon-size': ['interpolate', ['linear'], ['zoom'], 9, 0.55, 12, 0.72, 15, 0.85],
+      'icon-rotation-alignment': 'map',
+      'icon-pitch-alignment': 'map',
+      'icon-keep-upright': false,
+      'icon-allow-overlap': false,
+      'icon-ignore-placement': true,
+    },
+    paint: {
+      'icon-opacity': 0.75,
+    },
+  };
+}
+
+/**
+ * Sample evenly-spaced directional arrow markers along a route polyline in SVG Y-inverted space.
+ * Angles are in degrees CW from `+x` (right) matching a `>` chevron glyph.
+ * @param {Array<{ x: number; y: number }>} points
+ * @param {number} spacingWorld
+ * @param {number} [maxCount]
+ * @returns {Array<{ x: number; y: number; angleDeg: number }>}
+ */
+export function sampleRouteArrows(points, spacingWorld, maxCount = 60) {
+  if (!Array.isArray(points) || points.length < 2 || !Number.isFinite(spacingWorld)) {
+    return [];
+  }
+  const step = Math.max(1e-3, spacingWorld);
+  let totalLen = 0;
+  for (let i = 0; i < points.length - 1; i += 1) {
+    totalLen += Math.hypot(points[i + 1].x - points[i].x, points[i + 1].y - points[i].y);
+  }
+  if (!(totalLen > 1e-3)) return [];
+
+  /** @type {Array<{ x: number; y: number; angleDeg: number }>} */
+  const out = [];
+  const effectiveStep = Math.max(step, totalLen / Math.max(1, maxCount));
+  let nextDist = totalLen < step * 1.1 ? totalLen * 0.5 : effectiveStep * 0.5;
+  let accum = 0;
+
+  for (let i = 0; i < points.length - 1 && out.length < maxCount; i += 1) {
+    const a = points[i];
+    const b = points[i + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const segLen = Math.hypot(dx, dy);
+    if (segLen <= 1e-6) continue;
+    const angleDeg = (Math.atan2(-dy, dx) * 180) / Math.PI;
+    while (nextDist <= accum + segLen && out.length < maxCount) {
+      const t = (nextDist - accum) / segLen;
+      out.push({
+        x: a.x + dx * t,
+        y: a.y + dy * t,
+        angleDeg,
+      });
+      nextDist += effectiveStep;
+    }
+    accum += segLen;
+  }
+  return out;
 }
 
 export function canUseWebGL() {

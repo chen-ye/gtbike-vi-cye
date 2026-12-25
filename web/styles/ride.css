@@ -100,6 +100,12 @@
   justify-items: end;
 }
 
+.lcd-sub.is-spacer {
+  visibility: hidden;
+  pointer-events: none;
+  user-select: none;
+}
+
 .band-label-row {
   display: inline-flex;
   align-items: center;
@@ -108,6 +114,7 @@
   min-height: 24px;
   white-space: nowrap;
   min-width: 0;
+  overflow: hidden;
 }
 
 .band-label-right {
@@ -120,7 +127,7 @@
   justify-content: space-between;
   flex-wrap: nowrap;
   gap: 6px;
-  min-height: 24px;
+  height: 24px;
   min-width: 0;
 }
 
@@ -132,18 +139,7 @@
   letter-spacing: 0.09em;
   text-transform: uppercase;
   color: var(--label);
-  line-height: 1;
-  white-space: nowrap;
-}
-
-/* Bare colored inline mono zone label (no pill box) */
-.zone-tag {
-  font-family: var(--font-mono);
-  font-size: var(--text-2xs);
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  line-height: 1;
-  color: var(--zone-color);
+  line-height: 1.2;
   white-space: nowrap;
 }
 
@@ -419,9 +415,11 @@
 }
 
 .route-name-link {
-  display: inline-flex;
-  align-items: center;
+  display: block;
+  flex: 1 1 auto;
+  min-width: 0;
   min-height: 24px;
+  padding: 3px 0;
   font-family: var(--font-display);
   font-stretch: condensed;
   font-size: var(--text-2xs);
@@ -433,8 +431,7 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  min-width: 0;
-  line-height: 1;
+  line-height: 1.5;
 }
 
 .route-name-link:hover {
@@ -443,17 +440,18 @@
 }
 
 .hud-route-stop {
+  position: relative;
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
   justify-content: center;
   min-height: 24px;
-  min-width: 24px;
+  height: 24px;
   border: 0;
-  padding: 2px 6px;
-  margin: -2px -4px -2px 0;
+  padding: 0 7px;
+  margin: 0 -2px 0 0;
   border-radius: 4px;
-  background: transparent;
+  background: var(--red-soft);
   color: var(--red-text);
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
@@ -465,7 +463,7 @@
 }
 
 .hud-route-stop:hover {
-  background: var(--red-soft);
+  background: var(--danger-hover);
   color: var(--red-pale);
 }
 
@@ -650,20 +648,31 @@ gtb-ride-minimap {
   right: 0;
   bottom: 0;
   z-index: 5;
-  display: flex;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   align-items: center;
-  justify-content: space-around;
   gap: 8px;
-  padding: 8px 14px;
+  padding: 8px 12px;
   background: rgba(10, 14, 20, 0.88);
   border-top: 1px solid var(--lcd-divider);
+  overflow: hidden;
+}
+
+.lcd-map-hud-strip.is-4col {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
 .map-hud-cell {
   display: inline-flex;
   align-items: baseline;
-  gap: 6px;
+  justify-content: center;
+  gap: 5px;
   min-width: 0;
+  overflow: hidden;
+}
+
+.map-hud-cell.is-route .map-hud-lbl {
+  color: var(--sky-text);
 }
 
 .map-hud-lbl {
@@ -681,8 +690,11 @@ gtb-ride-minimap {
   font-variant-numeric: tabular-nums;
   font-size: 1.125rem;
   font-weight: 700;
+  line-height: 1.1;
   color: var(--text);
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .map-hud-unit {
@@ -772,8 +784,21 @@ gtb-ride-minimap {
 }
 
 .menu-feedback {
+  position: absolute;
+  bottom: 10px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  max-width: calc(100% - 24px);
   margin: 0;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--green-border);
+  background: var(--card-glass);
+  box-shadow: 0 6px 18px var(--scrim-dark);
   text-align: center;
+  pointer-events: auto;
+  animation: toast-fade-in var(--dur-med) var(--ease-out);
 }
 
 .menu-respawn-panel {
@@ -1257,18 +1282,17 @@ gtb-ride-minimap {
     margin-block: -10px;
   }
 
-  .route-name-link {
-    min-height: 44px;
-    margin-block: -6px;
+  .hud-route-stop::after {
+    content: "";
+    position: absolute;
+    top: -12px;
+    right: -8px;
+    bottom: 0;
+    left: -6px;
   }
 
-  .bezel-btn,
-  .hud-route-stop {
+  .bezel-btn {
     min-height: 44px;
-  }
-
-  .hud-route-stop {
-    min-width: 44px;
   }
 }
 
@@ -1331,7 +1355,7 @@ gtb-ride-minimap {
   }
 
   .lcd-page-map .minimap-attribution {
-    bottom: 46px;
+    bottom: 52px;
   }
 
   .bezel-btn[aria-pressed="true"]::after {
@@ -1356,6 +1380,12 @@ gtb-ride-minimap {
   .lcd-map-hud-strip {
     padding: 6px 8px;
     gap: 6px;
+  }
+
+  .map-hud-cell {
+    flex-direction: column;
+    align-items: center;
+    gap: 1px;
   }
 
   .map-hud-val {
@@ -1407,5 +1437,9 @@ gtb-ride-minimap {
   .bike-radio-card,
   .bike-radio-dot {
     transition: none;
+  }
+
+  .menu-feedback {
+    animation: none;
   }
 }

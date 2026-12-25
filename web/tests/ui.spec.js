@@ -56,7 +56,9 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await expect(page.getByTestId('hud-sensor-hrm')).toHaveText('MOCK');
   await expect(page.getByTestId('hud-sensor-sterzo')).toHaveText('MOCK');
   await expect(page.getByTestId('hud-sensor-grade')).toBeHidden();
-  await expect(page.getByTestId('zone-tag')).toHaveText('Z3 TMP');
+  await expect(page.getByTestId('zone-tag')).toHaveCount(0);
+  await expect(page.locator('.led-slot.is-lit')).toHaveCount(3);
+  await expect(page.locator('.led-slot.is-lit .led-label').last()).toHaveText('Z3');
 
   // Outer lower-bezel physical hardware toggle buttons + In-Game HUD rail.
   const btnDrive = page.getByTestId('btn-toggle-drive');
@@ -118,7 +120,9 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await page.getByTestId('nav-ride').click();
   await expect.poll(() => page.evaluate(() => window.location.hash)).toBe('#ride');
   await expect(page.getByTestId('val-power')).toContainText('450');
-  await expect(page.getByTestId('zone-tag')).toHaveText('Z7 NEU');
+  await expect(page.getByTestId('zone-tag')).toHaveCount(0);
+  await expect(page.locator('.led-slot.is-lit')).toHaveCount(7);
+  await expect(page.locator('.led-slot.is-lit .led-label').last()).toHaveText('Z7');
   await expect(page.getByTestId('val-power-sub')).toContainText('180% FTP');
   await expect(page.getByTestId('val-grade')).toContainText('+8.0');
   await expect(page.getByTestId('val-trainer-grade')).toContainText('+4.0%');
@@ -222,7 +226,8 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
 
   await page.getByTestId('nav-ride').click();
   await expect(page.getByTestId('val-power')).toContainText('0');
-  await expect(page.getByTestId('zone-tag')).toBeHidden();
+  await expect(page.getByTestId('zone-tag')).toHaveCount(0);
+  await expect(page.locator('.led-slot.is-lit')).toHaveCount(0);
   await expect(page.getByTestId('val-hr')).toContainText('--');
   await expect(page.locator('body')).not.toContainText('Searching for HRM');
   await expect(page.getByTestId('val-steer')).toContainText('+0.0');
@@ -1225,29 +1230,107 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
   expect(mobileProfileRect.height, 'mobile #routes elevation profile is visible').toBeGreaterThan(
     60,
   );
+  const activeCardMetrics = await page.evaluate(() => {
+    const card = document.querySelector('.route-card.is-active');
+    const prog = card?.querySelector('.route-active-progress');
+    if (!card || !prog) return null;
+    return {
+      cardHeight: card.getBoundingClientRect().height,
+      cardText: card.textContent ?? '',
+      progHeight: prog.getBoundingClientRect().height,
+    };
+  });
+  expect(activeCardMetrics).not.toBeNull();
+  expect(activeCardMetrics?.cardHeight ?? 999).toBeLessThanOrEqual(124);
+  expect(activeCardMetrics?.cardText ?? '').not.toContain('WP');
+  expect(activeCardMetrics?.progHeight ?? 999).toBeLessThanOrEqual(18);
   await page.setViewportSize({ width: 1280, height: 800 });
 
   await page.getByTestId('nav-ride').click();
   await expect(page.getByTestId('hud-route-name')).toHaveText('Vice Beach Test Loop');
   await expect(page.getByTestId('val-distance-left')).toContainText('left');
-  await expect(page.getByTestId('val-route-wp')).toContainText('WP 1/');
+  await expect(page.getByTestId('val-route-wp')).not.toContainText('WP');
   await expect(page.getByTestId('val-route-wp')).toContainText('LOOP');
   await expect(page.getByTestId('route-sparkline')).toBeVisible();
 
-  // Flip LCD to Map Page -> egocentric minimap fills LCD with live route overlay strip.
+  // Flip LCD to Map Page -> egocentric minimap fills LCD with live route overlay strip (no WP noise).
   await page.getByTestId('btn-toggle-page').click();
   await expect(page.getByTestId('ride-minimap')).toBeVisible();
-  await expect(page.getByTestId('lcd-map-hud-strip')).toContainText('WP 1/');
+  await expect(page.getByTestId('lcd-map-hud-strip')).toContainText('ROUTE');
+  await expect(page.getByTestId('lcd-map-hud-strip')).not.toContainText('WP');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(100);
+  const hudStripMetrics = await page.evaluate(() => {
+    const strip = document.querySelector('[data-testid="lcd-map-hud-strip"]');
+    if (!strip) return null;
+    const cells = Array.from(strip.querySelectorAll('.map-hud-cell')).map((c) => {
+      const r = c.getBoundingClientRect();
+      return { left: r.left, right: r.right };
+    });
+    let overlap = false;
+    for (let i = 1; i < cells.length; i += 1) {
+      if (cells[i].left < cells[i - 1].right - 0.5) overlap = true;
+    }
+    return { scrollWidth: strip.scrollWidth, clientWidth: strip.clientWidth, overlap };
+  });
+  expect(hudStripMetrics).not.toBeNull();
+  expect(hudStripMetrics?.scrollWidth ?? 999).toBeLessThanOrEqual(
+    (hudStripMetrics?.clientWidth ?? 0) + 0.5,
+  );
+  expect(hudStripMetrics?.overlap).toBe(false);
+  await page.setViewportSize({ width: 1280, height: 800 });
   await page.getByTestId('btn-toggle-page').click();
   await expect(page.getByTestId('ride-minimap')).toBeHidden();
 
-  // Verify zero horizontal overflow on Route-Mode #ride at 390x844 mobile.
+  // Verify zero horizontal overflow and aligned route/steering cells on Route-Mode #ride at 390x844 mobile.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(100);
   const mobileOverflow = await page.evaluate(
     () => document.documentElement.scrollWidth - window.innerWidth,
   );
   expect(mobileOverflow).toBeLessThanOrEqual(0);
+  const rideAlign = await page.evaluate(() => {
+    const routeCell = document.querySelector('.lcd-cell.is-route');
+    const steerCell = routeCell?.nextElementSibling;
+    if (!routeCell || !steerCell) return null;
+    const routeLabelRow = routeCell.querySelector('.cell-label-row');
+    const steerLabelRow = steerCell.querySelector('.cell-label-row');
+    const routeVal = routeCell.querySelector('.lcd-val');
+    const steerVal = steerCell.querySelector('.lcd-val');
+    const routeLink = routeCell.querySelector('.route-name-link');
+    const stopBtn = routeCell.querySelector('.hud-route-stop');
+    if (!routeLabelRow || !steerLabelRow || !routeVal || !steerVal || !routeLink || !stopBtn) {
+      return null;
+    }
+    const linkStyle = getComputedStyle(routeLink);
+    return {
+      labelRowTopDiff: Math.abs(
+        routeLabelRow.getBoundingClientRect().top - steerLabelRow.getBoundingClientRect().top,
+      ),
+      valTopDiff: Math.abs(
+        routeVal.getBoundingClientRect().top - steerVal.getBoundingClientRect().top,
+      ),
+      valBottomDiff: Math.abs(
+        routeVal.getBoundingClientRect().bottom - steerVal.getBoundingClientRect().bottom,
+      ),
+      stopHeight: stopBtn.getBoundingClientRect().height,
+      linkBottom: routeLink.getBoundingClientRect().bottom,
+      valTop: routeVal.getBoundingClientRect().top,
+      linkOverflow: linkStyle.overflow,
+      linkTextOverflow: linkStyle.textOverflow,
+      linkWhiteSpace: linkStyle.whiteSpace,
+    };
+  });
+  expect(rideAlign).not.toBeNull();
+  expect(rideAlign?.labelRowTopDiff).toBeLessThanOrEqual(2);
+  expect(rideAlign?.valTopDiff).toBeLessThanOrEqual(2);
+  expect(rideAlign?.valBottomDiff).toBeLessThanOrEqual(2);
+  expect(rideAlign?.stopHeight).toBeGreaterThanOrEqual(24);
+  expect(rideAlign?.stopHeight).toBeLessThanOrEqual(26);
+  expect(rideAlign?.linkBottom ?? 999).toBeLessThanOrEqual((rideAlign?.valTop ?? 0) + 0.5);
+  expect(rideAlign?.linkOverflow).toBe('hidden');
+  expect(rideAlign?.linkTextOverflow).toBe('ellipsis');
+  expect(rideAlign?.linkWhiteSpace).toBe('nowrap');
   await page.setViewportSize({ width: 1280, height: 800 });
 
   // Stop the route directly from the #ride Head Unit.
@@ -1469,8 +1552,13 @@ test('Routes road-graph overlay toggle caches payload, shows legend, and renders
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
   await expect(page.getByTestId('routes-svg-map')).toBeVisible();
 
-  // Saved route card renders compact surface bar & top-2 breakdown label.
-  await expect(page.getByTestId('route-card-surface-surf-demo')).toContainText(
+  // Saved route card renders compact surface bar with full breakdown tooltip & accessible label.
+  await expect(page.getByTestId('route-card-surface-surf-demo')).toHaveAttribute(
+    'title',
+    '72% Paved · 28% Dirt',
+  );
+  await expect(page.getByTestId('route-card-surface-surf-demo')).toHaveAttribute(
+    'aria-label',
     '72% Paved · 28% Dirt',
   );
 
@@ -2908,4 +2996,728 @@ test('Routes collapsible Routing controls snap/save options and Elevation Profil
   await expect(page.getByTestId('routing-summary-badge')).toHaveText('Paved · Avoid Hwys');
   await page.getByTestId('btn-route-load-rt-routing-test').click();
   await expect(page.getByTestId('routing-summary-badge')).toHaveText('Paved · Avoid Hwys');
+});
+
+test('Zero-CLS audit for #routes floating toast, overlays, and #ride telemetry/Save GPX', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.addInitScript(() => {
+    // @ts-ignore
+    window.__forceSvgMap = true;
+    // @ts-ignore
+    window.__clsTotal = 0;
+    // @ts-ignore
+    window.__clsEntries = [];
+    const obs = new PerformanceObserver((list) => {
+      for (const entry of list.getEntries()) {
+        const ls = /** @type {PerformanceEntry & { value: number; hadRecentInput: boolean }} */ (
+          entry
+        );
+        if (!ls.hadRecentInput) {
+          // @ts-ignore
+          window.__clsTotal += ls.value;
+          // @ts-ignore
+          window.__clsEntries.push({ value: ls.value, startTime: ls.startTime });
+        }
+      }
+    });
+    obs.observe({ type: 'layout-shift', buffered: true });
+  });
+
+  await page.route('**/api/map/roads', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        lines: {
+          highway: [
+            [
+              [0, 0],
+              [500, 0],
+            ],
+          ],
+          paved: [
+            [
+              [0, 100],
+              [500, 100],
+            ],
+          ],
+          dirt: [],
+          tunnel: [],
+          rail: [],
+        },
+      }),
+    });
+  });
+  await page.route('**/api/map/landmarks', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([
+        {
+          id: 'lm-cls-1',
+          name: 'Vice Pier',
+          category: 'native_waink_landmarks',
+          x: 100,
+          y: 100,
+          z: 5,
+        },
+      ]),
+    });
+  });
+  await page.route('**/api/routes/snap', async (route) => {
+    const body = route.request().postDataJSON();
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        anchors: body.anchors,
+        waypoints: [
+          { x: -1000, y: 200, z: 10, radius_m: 18 },
+          { x: 0, y: 200, z: 22, radius_m: 18 },
+        ],
+        geometry: [
+          { x: -1000, y: 200, z: 10 },
+          { x: -500, y: 200, z: 18 },
+          { x: 0, y: 200, z: 22 },
+        ],
+        total_distance_m: 1000,
+        elev_gain_m: 12,
+        profile_samples: [20, 120, 200],
+        surface: { paved_m: 1000, highway_m: 0, dirt_m: 0, tunnel_m: 0, rail_m: 0 },
+        surface_spans: [{ start_m: 0, end_m: 1000, class: 0 }],
+        snapped_to_graph: true,
+        routing: body.routing,
+      }),
+    });
+  });
+  await page.route('**/api/routes', async (route) => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON();
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          id: 'rt-round-and-round',
+          name: body.name,
+          description: '',
+          loop_route: body.loop_route,
+          reverse: body.reverse,
+          routing: body.routing,
+          anchors: body.anchors,
+          waypoints: body.waypoints ?? [],
+          geometry: body.geometry ?? [],
+          total_distance_m: 1000,
+          elev_gain_m: 12,
+          profile_samples: [20, 120, 200],
+          updated_at_unix_s: 1700000000,
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.goto('/#routes');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await page.getByTestId('btn-new-route').click();
+
+  const mapEl = page.locator('.routes-svg-canvas');
+  const box = await mapEl.boundingBox();
+  expect(box).not.toBeNull();
+  if (!box) return;
+  await page.mouse.click(box.x + box.width * 0.42, box.y + box.height * 0.45);
+  await page.mouse.click(box.x + box.width * 0.56, box.y + box.height * 0.45);
+  await expect(page.getByTestId('btn-route-save')).toBeEnabled();
+
+  // Reset CLS baseline right before transient toast & overlay checks.
+  await page.evaluate(() => {
+    // @ts-ignore
+    window.__clsTotal = 0;
+    // @ts-ignore
+    window.__clsEntries = [];
+  });
+
+  const routingBtn = page.getByTestId('btn-toggle-routing');
+  const routingTopBefore = await routingBtn.evaluate((el) => el.getBoundingClientRect().top);
+
+  await page.getByTestId('input-route-name').fill('round and round');
+  await page.getByTestId('btn-route-save').click();
+
+  const toast = page.getByTestId('routes-feedback');
+  await expect(toast).toBeVisible();
+  await expect(toast).toContainText('Saved "round and round"');
+  expect(await toast.evaluate((el) => getComputedStyle(el).position)).toBe('absolute');
+
+  // Verify the floating toast caused ZERO vertical shift in the Route Builder card.
+  const routingTopDuring = await routingBtn.evaluate((el) => el.getBoundingClientRect().top);
+  expect(Math.abs(routingTopDuring - routingTopBefore)).toBeLessThanOrEqual(0.5);
+
+  // Switch Day/Night while toast is open, verify frosted Day toast glass.
+  await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Day' }).click();
+  await expect(toast).toHaveAttribute('data-map-theme', 'day');
+  const dayToastBg = await toast.evaluate((el) => getComputedStyle(el).backgroundColor);
+  expect(dayToastBg).toContain('220, 252, 231');
+  await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Night' }).click();
+
+  // Dismiss toast and verify routing section never moved.
+  await toast.getByRole('button', { name: 'Dismiss message' }).click();
+  await expect(toast).toBeHidden();
+  const routingTopAfter = await routingBtn.evaluate((el) => el.getBoundingClientRect().top);
+  expect(Math.abs(routingTopAfter - routingTopBefore)).toBeLessThanOrEqual(0.5);
+
+  // Toggle Roads and Landmarks overlays on/off.
+  await page.getByTestId('toggle-roads-layer').click();
+  await expect(page.getByTestId('roads-legend')).toBeVisible();
+  await page.getByTestId('toggle-landmarks-layer').click();
+  await expect(page.getByTestId('landmarks-legend')).toBeVisible();
+  await page.getByTestId('toggle-roads-layer').click();
+  await page.getByTestId('toggle-landmarks-layer').click();
+
+  const routesCls = await page.evaluate(() => {
+    // @ts-ignore
+    return /** @type {number} */ (window.__clsTotal);
+  });
+  expect(routesCls).toBeLessThan(0.005);
+
+  // Navigate to #ride and verify telemetry updates + floating Save GPX feedback cause 0.000 CLS.
+  await page.getByTestId('nav-ride').click();
+  await expect(page.getByTestId('val-power')).toBeVisible();
+  await page.evaluate(() => {
+    // @ts-ignore
+    window.__clsTotal = 0;
+  });
+  await page.waitForTimeout(800);
+  await page.getByTestId('btn-toggle-menu').click();
+  await expect(page.getByTestId('lcd-menu')).toBeVisible();
+  const backBtnTopBefore = await page
+    .getByTestId('btn-menu-back')
+    .evaluate((el) => el.getBoundingClientRect().top);
+  await page.getByTestId('btn-save-gpx').click();
+  await page.waitForTimeout(300);
+  const backBtnTopAfter = await page
+    .getByTestId('btn-menu-back')
+    .evaluate((el) => el.getBoundingClientRect().top);
+  expect(Math.abs(backBtnTopAfter - backBtnTopBefore)).toBeLessThanOrEqual(0.5);
+
+  const rideCls = await page.evaluate(() => {
+    // @ts-ignore
+    return /** @type {number} */ (window.__clsTotal);
+  });
+  expect(rideCls).toBeLessThan(0.005);
+});
+
+test('#routes map tools bar uses non-wrapping SVG icon buttons on desktop and mobile 360px/390px', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    // @ts-ignore
+    window.__forceSvgMap = true;
+  });
+
+  /** @param {number} width @param {number} height @param {number} minBtnSize */
+  async function assertSingleRowIconToolbar(width, height, minBtnSize) {
+    await page.setViewportSize({ width, height });
+    await page.goto('/#routes');
+    await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+    const toolbar = page.getByTestId('routes-map-tools');
+    await expect(toolbar).toBeVisible();
+
+    const metrics = await toolbar.evaluate((el) => {
+      const buttons = Array.from(el.querySelectorAll('button')).filter((b) => {
+        const style = getComputedStyle(b);
+        return style.display !== 'none' && style.visibility !== 'hidden';
+      });
+      const rects = buttons.map((b) => {
+        const r = b.getBoundingClientRect();
+        return {
+          top: Math.round(r.top),
+          left: Math.round(r.left),
+          right: Math.round(r.right),
+          width: r.width,
+          height: r.height,
+          ariaLabel: b.getAttribute('aria-label') ?? '',
+          title: b.getAttribute('title') ?? '',
+          hasSvg: Boolean(b.querySelector('svg')),
+          text: b.textContent?.trim() ?? '',
+        };
+      });
+      const tbRect = el.getBoundingClientRect();
+      return {
+        rects,
+        tbRight: tbRect.right,
+        scrollWidth: document.documentElement.scrollWidth,
+        viewportWidth: window.innerWidth,
+      };
+    });
+
+    expect(metrics.rects.length).toBeGreaterThanOrEqual(5);
+    const firstTop = metrics.rects[0].top;
+    for (const btn of metrics.rects) {
+      expect(btn.top).toBe(firstTop);
+      expect(btn.width).toBeGreaterThanOrEqual(minBtnSize);
+      expect(btn.height).toBeGreaterThanOrEqual(minBtnSize);
+      expect(btn.ariaLabel.length).toBeGreaterThan(0);
+      expect(btn.title.length).toBeGreaterThan(0);
+      expect(btn.hasSvg).toBe(true);
+      expect(btn.text).toBe('');
+    }
+    expect(metrics.tbRight).toBeLessThanOrEqual(metrics.viewportWidth + 0.5);
+    expect(metrics.scrollWidth).toBeLessThanOrEqual(metrics.viewportWidth + 0.5);
+  }
+
+  await assertSingleRowIconToolbar(1280, 800, 40);
+  await assertSingleRowIconToolbar(390, 844, 44);
+  await assertSingleRowIconToolbar(360, 800, 44);
+
+  // Verify theme icon toggle flips aria-label & theme state cleanly on mobile too.
+  const themeBtn = page.getByTestId('seg-map-theme').getByRole('button', { name: 'Day' });
+  await expect(themeBtn).toHaveAttribute('aria-label', 'Day map');
+  await expect(themeBtn).toHaveAttribute('aria-pressed', 'false');
+  await themeBtn.click();
+  await expect(page.getByTestId('routes-svg-map')).toHaveAttribute('data-map-theme', 'day');
+  const nightBtn = page.getByTestId('seg-map-theme').getByRole('button', { name: 'Night' });
+  await expect(nightBtn).toHaveAttribute('aria-label', 'Night map');
+  await expect(nightBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('routes-map-tools')).toHaveAttribute('data-map-theme', 'day');
+});
+
+test('#routes mobile center control & distilled route-card layout', async ({ page }) => {
+  await page.addInitScript(() => {
+    // @ts-ignore
+    window.__forceSvgMap = true;
+  });
+
+  // 1) Fresh offline session (no trail, no live pos): Center button stays visible & disabled on mobile.
+  await page.route('**/api/ride/trail', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ points: [] }),
+    });
+  });
+  await page.route('**/api/routes', async (route) => {
+    if (route.request().method() !== 'GET') {
+      await route.continue();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        active_id: null,
+        graph_loaded: true,
+        routes: [
+          {
+            id: 'round-and-round',
+            name: 'Round And Round',
+            description: '',
+            loop_route: true,
+            reverse: false,
+            waypoint_count: 2884,
+            anchor_count: 14,
+            total_distance_m: 265380,
+            elev_gain_m: 5312,
+            profile_samples: [40, 120, 210, 90, 180],
+            surface: {
+              paved_m: 122075,
+              highway_m: 13269,
+              dirt_m: 130036,
+              tunnel_m: 0,
+              rail_m: 0,
+            },
+            updated_at_unix_s: 1700000000,
+          },
+        ],
+      }),
+    });
+  });
+
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto('/#routes');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  const centerBtn = page.getByTestId('btn-center-rider');
+  await expect(centerBtn).toBeVisible();
+  await expect(centerBtn).toBeDisabled();
+  await expect(centerBtn).toHaveAttribute('data-rider-state', 'none');
+  await expect(page.getByTestId('svg-rider-marker')).toHaveCount(0);
+
+  // Distilled route card: compact height, zero WP noise, icon buttons with accessible names.
+  const card = page.getByTestId('route-item-round-and-round');
+  await expect(card).toBeVisible();
+  await expect(card).not.toContainText('WP');
+  await expect(card).toContainText('Ride');
+  await expect(card).toContainText('Edit');
+  await expect(page.getByTestId('btn-route-export-round-and-round')).toHaveAttribute(
+    'aria-label',
+    'Export GPX',
+  );
+  await expect(page.getByTestId('btn-route-delete-round-and-round')).toHaveAttribute(
+    'aria-label',
+    'Delete route',
+  );
+  const cardBox = await card.boundingBox();
+  expect(cardBox).not.toBeNull();
+  expect(cardBox?.height ?? 999).toBeLessThanOrEqual(124);
+
+  // 2) Offline session WITH ride trail: muted last-known marker renders & Center button enables.
+  await page.unroute('**/api/ride/trail');
+  await page.route('**/api/ride/trail', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        points: [
+          { x: -1200, y: 400, z: 12 },
+          { x: -800, y: 650, z: 18 },
+        ],
+      }),
+    });
+  });
+  await page.reload();
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(centerBtn).toBeVisible();
+  await expect(centerBtn).toBeEnabled();
+  await expect(centerBtn).toHaveAttribute('data-rider-state', 'last-known');
+  await expect(page.getByTestId('svg-rider-marker')).toHaveAttribute(
+    'data-rider-state',
+    'last-known',
+  );
+  await centerBtn.click();
+  await expect(centerBtn).toHaveAttribute('aria-pressed', 'true');
+});
+
+test('#ride heading-up bearing, amber route + direction arrows, [x, y] trail breadcrumbs z-order, and #routes follow/unfollow on pan', async ({
+  page,
+}) => {
+  /** @type {string[]} */
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+
+  // Intercept WebSocket to feed deterministic live GTA VI radian headings & active route state.
+  await page.addInitScript(() => {
+    // @ts-ignore
+    window.__forceSvgMap = true;
+    const OrigWS = window.WebSocket;
+    /** @type {Array<(msg: string) => void>} */
+    const listeners = [];
+    // @ts-ignore
+    window.__pushSnap = (/** @type {Record<string, unknown>} */ snap) => {
+      for (const fn of listeners) fn(JSON.stringify(snap));
+    };
+    // @ts-ignore
+    window.WebSocket = class MockWS extends EventTarget {
+      constructor(/** @type {string | URL} */ url, /** @type {string | string[] | undefined} */ p) {
+        super();
+        this.url = String(url);
+        this.protocol = typeof p === 'string' ? p : '';
+        this.readyState = 0;
+        this.bufferedAmount = 0;
+        this.extensions = '';
+        this.binaryType = 'blob';
+        /** @type {((ev: Event) => void) | null} */
+        this.onopen = null;
+        /** @type {((ev: MessageEvent) => void) | null} */
+        this.onmessage = null;
+        /** @type {((ev: CloseEvent) => void) | null} */
+        this.onclose = null;
+        /** @type {((ev: Event) => void) | null} */
+        this.onerror = null;
+        const deliver = (/** @type {string} */ data) => {
+          const ev = new MessageEvent('message', { data });
+          this.onmessage?.(ev);
+          this.dispatchEvent(ev);
+        };
+        listeners.push(deliver);
+        setTimeout(() => {
+          this.readyState = 1;
+          const openEv = new Event('open');
+          this.onopen?.(openEv);
+          this.dispatchEvent(openEv);
+          deliver(JSON.stringify({ type: 'welcome', client_id: 1 }));
+        }, 10);
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+    };
+    void OrigWS;
+  });
+
+  // Rust /api/ride/trail returns [[x, y], ...] 2-element tuples!
+  await page.route('**/api/ride/trail', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        points: [
+          [-1500, 200],
+          [-1200, 200],
+          [-900, 200],
+        ],
+      }),
+    });
+  });
+
+  const mockRouteDef = {
+    id: 'rt-heading-test',
+    name: 'East Coast Line',
+    description: '',
+    loop_route: false,
+    reverse: false,
+    anchors: [
+      { x: -1600, y: 200 },
+      { x: -600, y: 200 },
+    ],
+    waypoints: [
+      { x: -1600, y: 200, z: 10, radius_m: 18 },
+      { x: -600, y: 200, z: 10, radius_m: 18 },
+    ],
+    geometry: [
+      { x: -1600, y: 200, z: 10 },
+      { x: -1100, y: 200, z: 10 },
+      { x: -600, y: 200, z: 10 },
+    ],
+    total_distance_m: 1000,
+    elev_gain_m: 0,
+    profile_samples: [20, 20, 20],
+    updated_at_unix_s: 1700000000,
+  };
+
+  await page.route('**/api/routes/rt-heading-test', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(mockRouteDef),
+    });
+  });
+  await page.route('**/api/routes', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        active_id: 'rt-heading-test',
+        graph_loaded: true,
+        routes: [
+          {
+            id: mockRouteDef.id,
+            name: mockRouteDef.name,
+            description: '',
+            loop_route: false,
+            reverse: false,
+            waypoint_count: 2,
+            anchor_count: 2,
+            total_distance_m: 1000,
+            elev_gain_m: 0,
+            profile_samples: [20, 20, 20],
+            updated_at_unix_s: 1700000000,
+          },
+        ],
+      }),
+    });
+  });
+
+  const makeSnap = (
+    /** @type {number} */ posX,
+    /** @type {number} */ posY,
+    /** @type {number} */ headingRad,
+    /** @type {'WAIT' | 'BIKE'} */ gameState = 'BIKE',
+  ) => ({
+    game_state: gameState,
+    on_bike: gameState === 'BIKE',
+    in_air: false,
+    override_enabled: true,
+    autopilot: false,
+    show_hud: true,
+    hud_mode: 'full',
+    bike_model: 'road',
+    bike_index: 0,
+    pipe_connected: false,
+    trainer_connected: true,
+    sterzo_connected: true,
+    hr_connected: true,
+    ftms_status: 'mock',
+    hrm_status: 'mock',
+    sterzo_status: 'mock',
+    sim_target: { grade_pct: 0, wind_mps: 0, crr: 0.004, cw: 0.35 },
+    web_clients: 1,
+    ble_scan: { active: false, devices: [] },
+    recording: false,
+    power_w: 200,
+    cadence_rpm: 85,
+    heart_rate_bpm: 140,
+    target_speed_kmh: 32,
+    actual_speed_kmh: 32,
+    raw_grade_pct: 0,
+    trainer_grade_pct: 0,
+    steer_angle_deg: 0,
+    steer_norm: 0,
+    distance_m: 100,
+    elapsed_s: 15,
+    trackpoints: 3,
+    last_saved_gpx: null,
+    pos_x: posX,
+    pos_y: posY,
+    heading_rad: headingRad,
+    config_exists: true,
+    active_route: {
+      id: mockRouteDef.id,
+      name: mockRouteDef.name,
+      loop_route: false,
+      reverse: false,
+      finished: false,
+      current_wp: 1,
+      total_wps: 2,
+      distance_done_m: 400,
+      distance_remaining_m: 600,
+      distance_to_next_m: 600,
+      total_distance_m: 1000,
+      profile_samples: [20, 20, 20],
+    },
+    control: {
+      mock_ftms: true,
+      mock_hrm: true,
+      mock_sterzo: true,
+      mock_grade_override: false,
+      mock_power_w: 200,
+      mock_cadence_rpm: 85,
+      mock_hr_bpm: 140,
+      mock_grade_pct: 0,
+      mock_steer_deg: 0,
+      mock_brake: 0,
+      rider_weight_kg: 75,
+      ftp_w: 250,
+      steer_deadband_deg: 1.5,
+      steer_scale: 1,
+      steer_mode: 'direct',
+      steer_invert: false,
+      units: 'metric',
+      difficulty: 0.5,
+      trainer_mode: 'sim',
+      erg_target_w: 200,
+      equip_kit: false,
+    },
+  });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto('/#ride');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  // First verify offline active route display & framing (WAIT state).
+  // @ts-ignore
+  await page.evaluate((s) => window.__pushSnap(s), makeSnap(-1200, 200, 0, 'WAIT'));
+  await page.getByTestId('btn-toggle-page').click();
+  const minimap = page.getByTestId('ride-minimap');
+  await expect(minimap).toBeVisible();
+  await expect(page.getByTestId('svg-minimap-active-route-stroke')).toHaveAttribute(
+    'stroke',
+    '#38bdf8',
+  );
+  await expect(page.getByTestId('svg-minimap-ride-trail')).toHaveAttribute('stroke', '#e879f9');
+  await expect(page.getByTestId('svg-minimap-route-arrows')).toBeVisible();
+  await expect(page.getByTestId('ride-minimap-svg')).toHaveAttribute(
+    'preserveAspectRatio',
+    'xMidYMid meet',
+  );
+
+  // Now push live BIKE telemetry & verify radian->bearing conversion, white player arrow, and z-order!
+  // @ts-ignore
+  await page.evaluate((s) => window.__pushSnap(s), makeSnap(-1200, 200, Math.PI / 2, 'BIKE'));
+  await expect(minimap).toHaveAttribute('data-bearing', '270.0');
+  await expect(page.getByTestId('ride-minimap-svg')).toHaveAttribute('data-svg-rotation', '-270.0');
+  await expect(page.locator('.minimap-chevron polygon')).toHaveAttribute('fill', '#f8fafc');
+  await expect(page.getByTestId('ride-minimap-svg')).toHaveAttribute(
+    'preserveAspectRatio',
+    'xMidYMid slice',
+  );
+
+  // Verify z-order: ride trail sits AFTER (above) active route stroke in SVG DOM order!
+  const minimapZOrder = await page.evaluate(() => {
+    const route = document.querySelector('[data-testid="svg-minimap-active-route-stroke"]');
+    const trail = document.querySelector('[data-testid="svg-minimap-ride-trail"]');
+    if (!route || !trail) return false;
+    return Boolean(route.compareDocumentPosition(trail) & Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+  expect(minimapZOrder).toBe(true);
+
+  // Test PI (South -> 180°) and 3*PI/2 (East -> 90°).
+  // @ts-ignore
+  await page.evaluate((s) => window.__pushSnap(s), makeSnap(-1100, 200, Math.PI, 'BIKE'));
+  await expect(minimap).toHaveAttribute('data-bearing', '180.0');
+  await expect(page.getByTestId('ride-minimap-svg')).toHaveAttribute('data-svg-rotation', '-180.0');
+
+  // @ts-ignore
+  await page.evaluate((s) => window.__pushSnap(s), makeSnap(-1000, 200, (3 * Math.PI) / 2, 'BIKE'));
+  await expect(minimap).toHaveAttribute('data-bearing', '90.0');
+  await expect(page.getByTestId('ride-minimap-svg')).toHaveAttribute('data-svg-rotation', '-90.0');
+
+  // Switch to #routes: verify GPS Blue active route, white rider arrow, magenta trail on top, direction arrows, no WP noise, and Center follow/unfollow on pan.
+  await page.getByTestId('nav-routes').click();
+  await expect(page.getByTestId('routes-svg-map')).toBeVisible();
+  await expect(page.getByTestId('svg-active-route-stroke')).toHaveAttribute('stroke', '#38bdf8');
+  await expect(page.getByTestId('svg-ride-trail')).toHaveAttribute('stroke', '#e879f9');
+  await expect(page.getByTestId('svg-active-route-arrows')).toBeVisible();
+  await expect(page.locator('[data-testid="svg-rider-marker"] polygon')).toHaveAttribute(
+    'fill',
+    '#f8fafc',
+  );
+  await expect(page.getByTestId('route-profile-stats')).not.toContainText('WP');
+
+  // Verify Edit draft route line uses Amber #f59e0b.
+  await page.getByTestId('btn-new-route').click();
+  const editSvgBox = await page.locator('.routes-svg-canvas').boundingBox();
+  expect(editSvgBox).not.toBeNull();
+  if (editSvgBox) {
+    await page.mouse.click(
+      editSvgBox.x + editSvgBox.width * 0.45,
+      editSvgBox.y + editSvgBox.height * 0.45,
+    );
+    await page.mouse.click(
+      editSvgBox.x + editSvgBox.width * 0.58,
+      editSvgBox.y + editSvgBox.height * 0.52,
+    );
+  }
+  await expect(page.getByTestId('svg-draft-route-stroke')).toHaveAttribute('stroke', '#f59e0b');
+  await page.getByTestId('btn-exit-edit').click();
+
+  const routesZOrder = await page.evaluate(() => {
+    const route = document.querySelector('[data-testid="svg-active-route-stroke"]');
+    const trail = document.querySelector('[data-testid="svg-ride-trail"]');
+    if (!route || !trail) return false;
+    return Boolean(route.compareDocumentPosition(trail) & Node.DOCUMENT_POSITION_FOLLOWING);
+  });
+  expect(routesZOrder).toBe(true);
+
+  // Click Center -> activates followingRider (aria-pressed="true"), tracks subsequent rider moves!
+  const centerBtn = page.getByTestId('btn-center-rider');
+  await centerBtn.click();
+  await expect(centerBtn).toHaveAttribute('aria-pressed', 'true');
+  const vbBefore = await page.locator('.routes-svg-canvas').getAttribute('viewBox');
+
+  // @ts-ignore
+  await page.evaluate((s) => window.__pushSnap(s), makeSnap(-400, 500, (3 * Math.PI) / 2, 'BIKE'));
+  await expect
+    .poll(() => page.locator('.routes-svg-canvas').getAttribute('viewBox'))
+    .not.toBe(vbBefore);
+  await expect(centerBtn).toHaveAttribute('aria-pressed', 'true');
+
+  // Manually pan/drag the SVG canvas -> immediately cancels followingRider (aria-pressed="false")!
+  const svgBox = await page.locator('.routes-svg-canvas').boundingBox();
+  expect(svgBox).not.toBeNull();
+  if (svgBox) {
+    const sx = svgBox.x + svgBox.width * 0.5;
+    const sy = svgBox.y + svgBox.height * 0.5;
+    await page.mouse.move(sx, sy);
+    await page.mouse.down();
+    await page.mouse.move(sx + 60, sy + 40, { steps: 4 });
+    await page.mouse.up();
+  }
+  await expect(centerBtn).toHaveAttribute('aria-pressed', 'false');
+
+  expect(errors).toEqual([]);
 });
