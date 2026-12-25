@@ -4,22 +4,24 @@
 //! no-ops on `,` (`VK_OEM_COMMA`, `0xBC`) with a live diagnostic probe targeting the verified
 //! 3-stage ECS Blackboard -> MoVE bicycle pedaling pipeline:
 //!
-//! 1. Stance writer `0x0127B980` -> `0x009F03F0` (`0x42DA9210` / `veh_control + 0xE8`)
+//! 1. Stance writer `0x0127B980` -> `0x009F03F0` (`0x42DA9210` / `veh_control + 0xE8`),
+//!    pulsing `ActionDirtyComp(ped_id) + 0x62 = 1` (`0x04E371C0`) to trigger ActionTree transitions
 //! 2. Rate runner `0x01221FE0` (vtable `0x065C7310`) -> `0x051DB2E0` -> `0xFD3C3275`
-//! 3. MoVE graph reader `0x05268890` -> `0x0042FA70`
+//! 3. Ped/Vehicle 6-slot `fwMoveNetworkPlayer` manager (`0x04D9FA40` / `0x05306060`) +
+//!    universal `InsertFloatInner` funnel (`0x04E4DFB2` -> `0x04DA2EE0`)
 //!
 //! Modes cycled on `,`:
 //! - `Off` (default — zero code patching, zero per-frame work)
 //! - `Observe` (4 Hz read-only telemetry on overlay + `ViceHook.log`, zero patching)
-//! - `DumpMove` (1-shot 2 s capture of `[ctrl + 0x290] + 0xF0` schema + `fwMoveNetworkPlayer` floats)
-//! - `HookCoast` (edge-triggers `0x009F03F0(..., 1)` + intercepts `0x0127BFE3` to test coasting)
-//! - `HookLiveCadence` (maps live trainer `cadence_rpm` to stance + pedal rate)
+//! - `DumpMove` (1-shot 2 s capture of ped+bike 6-slot `fwMoveNetworkPlayer` buffers + `0x04E4DFB2` float signals)
+//! - `HookCoast` (edge-triggers `0x009F03F0(..., 0)` + `ActionDirtyComp +0x62 = 1` + intercepts `0x0127BFE3` to test coasting)
+//! - `HookLiveCadence` (maps live trainer `cadence_rpm` to stance `0`/`2` + pedal rate)
 //!
 //! **Hot-reload safety:** Call `restore_on_unload()` from `__gtbikevi_unload` before unloading.
 
 #[cfg(all(windows, not(test)))]
 use core::cell::UnsafeCell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 #[cfg(all(windows, not(test)))]
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -44,39 +46,21 @@ pub const VEHICLE_TYPE_BICYCLE: u8 = 8; // at CVehicle + 0xFA
 pub const VEH_OFF_TYPE: usize = 0xFA;
 pub const ENTITY_OFF_ID: usize = 0x9C; // u32, both CPed and CVehicle
 pub const PED_BB_COMP_OFF_BB: usize = 0x40; // CBlackboard* = comp + 0x40
+pub const ACTION_DIRTY_OFF_FLAG: usize = 0x62; // u8 dirty flag on ActionDirtyComp
 pub const VEH_CTRL_OFF_PEDAL_STATE: usize = 0xE8; // i32
 pub const VEH_CTRL_OFF_PEDAL_EFFORT: usize = 0xEC; // f32
 pub const VEH_CTRL_OFF_COAST_FLAG: usize = 0xF0; // u8
 pub const VEH_CTRL_OFF_PEDAL_ACTIVE: usize = 0xF1; // u8
 
-pub const BIKE_STATE_COAST: i32 = 1;
-pub const BIKE_STATE_PEDAL: i32 = 2;
+pub const BIKE_STATE_COAST: i32 = 0; // COAST / FREEWHEEL
+#[cfg(test)]
+pub const BIKE_STATE_KICKOFF: i32 = 1; // PEDAL KICK-OFF
+pub const BIKE_STATE_PEDAL: i32 = 2; // CRUISE / PEDAL
+#[cfg(test)]
+pub const BIKE_STATE_SPRINT: i32 = 3; // SPRINT
 const STATE_OVERRIDE_NONE: i32 = i32::MIN;
 
-// --- Verified 1.0.2.1 motion reader & MoVE schema / parameter buffer offsets ---
-#[cfg(all(windows, not(test)))]
-pub const CTRL_OFF_PED: usize = 0x10;
-#[cfg(all(windows, not(test)))]
-pub const CTRL_OFF_PLAYER: usize = 0x280;
-#[cfg(all(windows, not(test)))]
-pub const CTRL_OFF_SCHEMA: usize = 0x290;
-#[cfg(all(windows, not(test)))]
-pub const CTRL_OFF_FLOAT_VALS: usize = 0x3F8;
-
-#[cfg(all(windows, not(test)))]
-pub const SCHEMA_OFF_FLOAT_ENTRIES: usize = 0xF0;
-#[cfg(all(windows, not(test)))]
-pub const SCHEMA_OFF_INT_ENTRIES: usize = 0xF8;
-#[cfg(all(windows, not(test)))]
-pub const SCHEMA_OFF_FLOAT_COUNT: usize = 0x153;
-#[cfg(all(windows, not(test)))]
-pub const SCHEMA_OFF_INT_COUNT: usize = 0x154;
-
-#[cfg(all(windows, not(test)))]
-pub const FLOAT_BIND_STRIDE: usize = 0x3C;
-#[cfg(all(windows, not(test)))]
-pub const INT_BIND_STRIDE: usize = 0x10;
-
+// --- Verified 1.0.2.1 fwMoveNetworkPlayer parameter buffer offsets ---
 #[cfg(all(windows, not(test)))]
 pub const PLAYER_PARAM_BUF_OFFS: [usize; 3] = [0x18, 0x48, 0xE0];
 #[cfg(all(windows, not(test)))]
@@ -87,13 +71,23 @@ pub const MV_BUF_OFF_COUNT: usize = 0x24;
 pub const MV_BUF_OFF_USED: usize = 0x26;
 #[cfg(all(windows, not(test)))]
 pub const MV_BUF_OFF_CAP: usize = 0x28;
+#[cfg(all(windows, not(test)))]
+pub const MV_SLOT_INDIRECT_PLAYER_OFF: usize = 0x18;
 pub const MV_PARAM_TYPE_FLOAT: u8 = 4;
 pub const MV_PARAM_MIN_HEADER: usize = 0x10;
 pub const MV_PARAM_MIN_FLOAT_STRIDE: usize = 0x14;
 const MV_PARAM_MAX_STEPS: usize = 512;
+const MV_BUF_MAX_SANE_CAP: u16 = 0xFFFF;
+const MV_BUF_MAX_SANE_COUNT: u16 = 0x1000;
+const MIN_USER_PTR: usize = 0x0001_0000;
+const MAX_USER_PTR: usize = 0x0000_8000_0000_0000;
 
-pub const MAX_FLOAT_BINDINGS: usize = 128;
-pub const MAX_INT_BINDINGS: usize = 64;
+pub const OWNER_PED: u8 = 0;
+pub const OWNER_VEH: u8 = 1;
+pub const MAX_MOVE_SLOTS_PER_OWNER: usize = 6;
+pub const MAX_MOVE_SLOTS_TOTAL: usize = MAX_MOVE_SLOTS_PER_OWNER * 2;
+#[cfg(all(windows, not(test)))]
+pub const MAX_MOVE_RANGES: usize = 48;
 pub const MAX_MOVE_SIGNALS: usize = 128;
 #[cfg(all(windows, not(test)))]
 const MOVE_DUMP_DURATION: Duration = Duration::from_secs(2);
@@ -196,28 +190,32 @@ pub const SIG_BIKE_STATE_CALLSITE: [u8; 24] = [
     0x08, 0x44, 0x77, 0xFF, 0x08, 0x5C, 0x24, 0x40,
 ];
 
-pub const RVA_MOTION_READER: usize = 0x0526_8890;
-pub const SIG_MOTION_READER: [u8; 28] = [
-    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x48,
-    0xC5, 0xF8, 0x29, 0x74, 0x24, 0x30, 0x80, 0xB9, 0x2C, 0x04, 0x00, 0x00,
+pub const RVA_ACTION_DIRTY_COMP: usize = 0x04E3_71C0;
+pub const SIG_ACTION_DIRTY_COMP: [u8; 28] = [
+    0x89, 0xC8, 0x25, 0x00, 0x00, 0x3E, 0x00, 0x3D, 0x00, 0x00, 0x06, 0x00, 0x75, 0x34, 0x81, 0xE1,
+    0xFF, 0xFF, 0x01, 0x00, 0x0F, 0xAF, 0x0D, 0xF1, 0x7C, 0xD8, 0x05, 0x48,
 ];
 
-pub const RVA_MOTION_READER_CALL1_SIG: usize = 0x0526_8710;
-pub const MOTION_READER_CALL1_OFF: usize = 0x11;
-pub const RVA_MOTION_READER_CALL1: usize =
-    RVA_MOTION_READER_CALL1_SIG + MOTION_READER_CALL1_OFF; // 0x0526_8721 (disp_mod8 = 2)
-pub const SIG_MOTION_READER_CALL1: [u8; 24] = [
-    0x00, 0x00, 0x48, 0x89, 0xC1, 0xE8, 0x26, 0x00, 0x00, 0x00, 0x48, 0x89, 0xF1, 0xC5, 0xF8, 0x28,
-    0xCE, 0xE8, 0x6A, 0x01, 0x00, 0x00, 0xE8, 0x85,
+pub const RVA_MOVE_MGR: usize = 0x04D9_FA40;
+pub const SIG_MOVE_MGR: [u8; 24] = [
+    0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x09, 0x48, 0x8B,
+    0x40, 0x30, 0x48, 0x83, 0xC4, 0x28, 0xC3, 0x31,
 ];
 
-pub const RVA_MOTION_READER_CALL2_SIG: usize = 0x030A_432B;
-pub const MOTION_READER_CALL2_OFF: usize = 0x10;
-pub const RVA_MOTION_READER_CALL2: usize =
-    RVA_MOTION_READER_CALL2_SIG + MOTION_READER_CALL2_OFF; // 0x030A_433B (disp_mod8 = 4)
-pub const SIG_MOTION_READER_CALL2: [u8; 24] = [
-    0xF6, 0xC1, 0x08, 0x74, 0x10, 0xC5, 0xFA, 0x10, 0x88, 0x0C, 0x01, 0x00, 0x00, 0x48, 0x89, 0xF1,
-    0xE8, 0x50, 0x45, 0x1C, 0x02, 0x48, 0x8B, 0x8E,
+pub const RVA_GET_MOVE_SLOT: usize = 0x0530_6060;
+pub const SIG_GET_MOVE_SLOT: [u8; 28] = [
+    0x0F, 0xB6, 0x05, 0xA1, 0x88, 0x8B, 0x05, 0x48, 0x0F, 0xBE, 0xD2, 0x48, 0x8D, 0x04, 0x40, 0x48,
+    0x8D, 0x04, 0x42, 0x0F, 0xB6, 0x44, 0x01, 0x19, 0x48, 0x8B, 0x84, 0xC1,
+];
+
+pub const RVA_INSERT_FLOAT_INNER: usize = 0x04DA_2EE0;
+pub const RVA_INSERT_FLOAT_HASH_CALL_SIG: usize = 0x04E4_DFA4;
+pub const INSERT_FLOAT_CALL_OFF: usize = 0x0E;
+pub const RVA_INSERT_FLOAT_CALL: usize =
+    RVA_INSERT_FLOAT_HASH_CALL_SIG + INSERT_FLOAT_CALL_OFF; // 0x04E4_DFB2 (disp_mod8 = 3)
+pub const SIG_INSERT_FLOAT_HASH_CALL: [u8; 24] = [
+    0xC1, 0x85, 0xD2, 0x75, 0x02, 0x31, 0xC9, 0x84, 0xC9, 0x75, 0x59, 0x48, 0x89, 0xC1, 0xE8, 0x29,
+    0x4F, 0xF5, 0xFF, 0x48, 0x85, 0xC0, 0x74, 0x3F,
 ];
 
 type EntityRefFn = unsafe extern "C" fn(*const Entity) -> *mut u8;
@@ -231,8 +229,13 @@ type BbTryGetIntFn = unsafe extern "C" fn(*mut u8, u64, *mut i32) -> u8;
 #[cfg(all(windows, not(test)))]
 type SignalFlushFn = unsafe extern "C" fn(*mut u8, *mut u8);
 type BikeStateSetFn = unsafe extern "C" fn(*mut u8, u32, i32);
+type ActionDirtyCompFn = unsafe extern "C" fn(u32) -> *mut u8;
 #[cfg(all(windows, not(test)))]
-type MotionReaderFn = unsafe extern "C" fn(*mut u8, f32);
+type MoveMgrFn = unsafe extern "C" fn(u32) -> *mut u8;
+#[cfg(all(windows, not(test)))]
+type GetMoveSlotFn = unsafe extern "C" fn(*mut u8, i8) -> *mut u8;
+#[cfg(all(windows, not(test)))]
+type InsertFloatInnerFn = unsafe extern "C" fn(*mut u8) -> u64;
 
 #[cfg(all(windows, not(test)))]
 mod win32 {
@@ -284,11 +287,27 @@ static LAST_FLUSH_CTX_MATCH: AtomicBool = AtomicBool::new(false);
 static STATE_HIT_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAST_ORIG_STATE: AtomicI32 = AtomicI32::new(-1);
 static LAST_APPLIED_STATE: AtomicI32 = AtomicI32::new(-1);
-static MOTION_HIT_COUNT: AtomicU64 = AtomicU64::new(0);
+static ACTION_DIRTY_PULSES: AtomicU64 = AtomicU64::new(0);
+static INSERT_FLOAT_TOTAL_HITS: AtomicU64 = AtomicU64::new(0);
+static INSERT_FLOAT_MATCH_HITS: AtomicU64 = AtomicU64::new(0);
 
 static MOVE_DUMP_ACTIVE: AtomicBool = AtomicBool::new(false);
 #[cfg(all(windows, not(test)))]
 static MOVE_DUMP_BUSY: AtomicBool = AtomicBool::new(false);
+
+// Lock-free atomic range table read by `detour_insert_float` during `DumpMove`.
+#[cfg(all(windows, not(test)))]
+const ZERO_ATOMIC_USIZE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(windows, not(test)))]
+const ZERO_ATOMIC_U8: AtomicU8 = AtomicU8::new(0);
+#[cfg(all(windows, not(test)))]
+static MOVE_RANGE_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(windows, not(test)))]
+static MOVE_RANGE_BASE: [AtomicUsize; MAX_MOVE_RANGES] = [ZERO_ATOMIC_USIZE; MAX_MOVE_RANGES];
+#[cfg(all(windows, not(test)))]
+static MOVE_RANGE_END: [AtomicUsize; MAX_MOVE_RANGES] = [ZERO_ATOMIC_USIZE; MAX_MOVE_RANGES];
+#[cfg(all(windows, not(test)))]
+static MOVE_RANGE_META: [AtomicU8; MAX_MOVE_RANGES] = [ZERO_ATOMIC_U8; MAX_MOVE_RANGES];
 
 #[cfg(all(windows, not(test)))]
 struct SyncMoveDump(UnsafeCell<MoveDumpBuffer>);
@@ -316,30 +335,7 @@ struct PatchedCallsite {
 #[derive(Clone, Copy, Debug)]
 struct InstalledHooks {
     trampoline: usize,
-    sites: [PatchedCallsite; 4],
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct FloatBinding {
-    pub move_hash: u32,
-    pub bb_key: u32,
-    pub scope: u32,
-    pub in_min: f32,
-    pub in_max: f32,
-    pub slew: f32,
-    pub remap: u32,
-    pub out_min: f32,
-    pub out_max: f32,
-    pub flags: u32,
-    pub val: f32,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct IntBinding {
-    pub move_hash: u32,
-    pub bb_key: u32,
-    pub scope: u32,
-    pub flags: u32,
+    sites: [PatchedCallsite; 3],
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -350,12 +346,39 @@ pub struct MoveBufferHeader {
     pub cap: u16,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MoveSlotInfo {
+    pub owner: u8,
+    pub slot: u8,
+    pub raw_ptr: usize,
+    pub player: usize,
+    pub indirect: bool,
+    pub buf_headers: [MoveBufferHeader; 3],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MoveRange {
+    pub base: usize,
+    pub end: usize,
+    pub owner: u8,
+    pub buf_idx: u8,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SignalSource {
+    Buffer,
+    Hook,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MoveSignalEntry {
     pub hash: u32,
+    pub owner: u8,
     pub buf_idx: u8,
     pub active: bool,
     pub hits: u32,
+    pub buf_hits: u32,
+    pub hook_hits: u32,
     pub min: f32,
     pub max: f32,
     pub last: f32,
@@ -363,108 +386,105 @@ pub struct MoveSignalEntry {
 
 #[derive(Clone)]
 pub struct MoveDumpBuffer {
-    pub schema_captured: bool,
-    pub ctrl_addr: usize,
     pub ped_id: u32,
-    pub schema_addr: usize,
-    pub player_addr: usize,
-    pub float_entries_addr: usize,
-    pub int_entries_addr: usize,
-    pub float_vals_addr: usize,
-    pub float_total: u8,
-    pub float_captured: usize,
-    pub int_total: u8,
-    pub int_captured: usize,
-    pub float_bindings: [FloatBinding; MAX_FLOAT_BINDINGS],
-    pub int_bindings: [IntBinding; MAX_INT_BINDINGS],
-    pub buf_headers: [MoveBufferHeader; 3],
+    pub veh_id: u32,
+    pub ped_mgr_addr: usize,
+    pub veh_mgr_addr: usize,
+    pub slot_count: usize,
+    pub slots: [MoveSlotInfo; MAX_MOVE_SLOTS_TOTAL],
+    pub range_count: usize,
+    #[cfg(all(windows, not(test)))]
+    pub ranges: [MoveRange; MAX_MOVE_RANGES],
     pub signal_count: usize,
     pub signal_overflow: u32,
     pub signals: [MoveSignalEntry; MAX_MOVE_SIGNALS],
     pub capture_hits: u32,
+    pub hook_total_hits: u64,
+    pub hook_match_hits: u64,
 }
 
 impl MoveDumpBuffer {
     pub const fn new() -> Self {
         Self {
-            schema_captured: false,
-            ctrl_addr: 0,
             ped_id: 0,
-            schema_addr: 0,
-            player_addr: 0,
-            float_entries_addr: 0,
-            int_entries_addr: 0,
-            float_vals_addr: 0,
-            float_total: 0,
-            float_captured: 0,
-            int_total: 0,
-            int_captured: 0,
-            float_bindings: [FloatBinding {
-                move_hash: 0,
-                bb_key: 0,
-                scope: 0,
-                in_min: 0.0,
-                in_max: 0.0,
-                slew: 0.0,
-                remap: 0,
-                out_min: 0.0,
-                out_max: 0.0,
-                flags: 0,
-                val: 0.0,
-            }; MAX_FLOAT_BINDINGS],
-            int_bindings: [IntBinding {
-                move_hash: 0,
-                bb_key: 0,
-                scope: 0,
-                flags: 0,
-            }; MAX_INT_BINDINGS],
-            buf_headers: [MoveBufferHeader {
+            veh_id: 0,
+            ped_mgr_addr: 0,
+            veh_mgr_addr: 0,
+            slot_count: 0,
+            slots: [MoveSlotInfo {
+                owner: 0,
+                slot: 0,
+                raw_ptr: 0,
+                player: 0,
+                indirect: false,
+                buf_headers: [MoveBufferHeader {
+                    base: 0,
+                    count: 0,
+                    used: 0,
+                    cap: 0,
+                }; 3],
+            }; MAX_MOVE_SLOTS_TOTAL],
+            range_count: 0,
+            #[cfg(all(windows, not(test)))]
+            ranges: [MoveRange {
                 base: 0,
-                count: 0,
-                used: 0,
-                cap: 0,
-            }; 3],
+                end: 0,
+                owner: 0,
+                buf_idx: 0,
+            }; MAX_MOVE_RANGES],
             signal_count: 0,
             signal_overflow: 0,
             signals: [MoveSignalEntry {
                 hash: 0,
+                owner: 0,
                 buf_idx: 0,
                 active: false,
                 hits: 0,
+                buf_hits: 0,
+                hook_hits: 0,
                 min: 0.0,
                 max: 0.0,
                 last: 0.0,
             }; MAX_MOVE_SIGNALS],
             capture_hits: 0,
+            hook_total_hits: 0,
+            hook_match_hits: 0,
         }
     }
 
     pub fn reset(&mut self) {
-        self.schema_captured = false;
-        self.ctrl_addr = 0;
         self.ped_id = 0;
-        self.schema_addr = 0;
-        self.player_addr = 0;
-        self.float_entries_addr = 0;
-        self.int_entries_addr = 0;
-        self.float_vals_addr = 0;
-        self.float_total = 0;
-        self.float_captured = 0;
-        self.int_total = 0;
-        self.int_captured = 0;
-        self.buf_headers = [MoveBufferHeader::default(); 3];
+        self.veh_id = 0;
+        self.ped_mgr_addr = 0;
+        self.veh_mgr_addr = 0;
+        self.slot_count = 0;
+        self.range_count = 0;
         self.signal_count = 0;
         self.signal_overflow = 0;
         for slot in &mut self.signals {
             slot.active = false;
         }
         self.capture_hits = 0;
+        self.hook_total_hits = 0;
+        self.hook_match_hits = 0;
     }
 
-    pub fn record_signal(&mut self, buf_idx: u8, hash: u32, val: f32) {
+    pub fn record_signal(
+        &mut self,
+        owner: u8,
+        buf_idx: u8,
+        hash: u32,
+        val: f32,
+        source: SignalSource,
+    ) {
         for slot in &mut self.signals[..self.signal_count] {
-            if slot.active && slot.buf_idx == buf_idx && slot.hash == hash {
+            if slot.active && slot.owner == owner && slot.hash == hash {
                 slot.hits = slot.hits.saturating_add(1);
+                match source {
+                    SignalSource::Buffer => slot.buf_hits = slot.buf_hits.saturating_add(1),
+                    SignalSource::Hook => slot.hook_hits = slot.hook_hits.saturating_add(1),
+                }
+                slot.buf_idx = buf_idx;
                 if val.is_finite() {
                     if !slot.min.is_finite() || val < slot.min {
                         slot.min = val;
@@ -478,11 +498,18 @@ impl MoveDumpBuffer {
             }
         }
         if self.signal_count < MAX_MOVE_SIGNALS {
+            let (buf_hits, hook_hits) = match source {
+                SignalSource::Buffer => (1, 0),
+                SignalSource::Hook => (0, 1),
+            };
             self.signals[self.signal_count] = MoveSignalEntry {
                 hash,
+                owner,
                 buf_idx,
                 active: true,
                 hits: 1,
+                buf_hits,
+                hook_hits,
                 min: val,
                 max: val,
                 last: val,
@@ -494,17 +521,56 @@ impl MoveDumpBuffer {
     }
 }
 
+pub fn owner_label(owner: u8) -> &'static str {
+    if owner == OWNER_VEH {
+        "veh"
+    } else {
+        "ped"
+    }
+}
+
+pub fn is_sane_user_ptr(addr: usize) -> bool {
+    addr >= MIN_USER_PTR && addr < MAX_USER_PTR
+}
+
+pub fn is_sane_buf_header(hdr: MoveBufferHeader) -> bool {
+    is_sane_user_ptr(hdr.base)
+        && hdr.cap > 0
+        && hdr.cap <= MV_BUF_MAX_SANE_CAP
+        && hdr.used <= hdr.cap
+        && hdr.count <= MV_BUF_MAX_SANE_COUNT
+        && hdr.base.checked_add(hdr.cap as usize).is_some()
+}
+
+/// Match an `InsertFloatInner` entry pointer against discovered ped/bike buffer ranges.
+/// Returns `(owner, buf_idx)` when `addr` falls within `[range.base, range.end)` with room
+/// for at least the 0x14-byte float entry payload.
+#[cfg(test)]
+pub fn match_move_range(addr: usize, ranges: &[MoveRange]) -> Option<(u8, u8)> {
+    if addr == 0 {
+        return None;
+    }
+    let end_needed = addr.checked_add(MV_PARAM_MIN_FLOAT_STRIDE)?;
+    for r in ranges {
+        if r.base != 0 && addr >= r.base && end_needed <= r.end {
+            return Some((r.owner, r.buf_idx));
+        }
+    }
+    None
+}
+
 /// Walk a downward-packed `mvParameterBuffer` (`[base + cap - used .. base + cap]`).
 ///
 /// For each entry: reads `stride = *(u8*)(p + 0x0E)` and `ptype = *(u8*)(p + 0x0F)`.
 /// When `ptype == 4` (float) and `stride >= 0x14`, reads `hash = *(u32*)(p + 0x08)`
-/// and `val = *(f32*)(p + 0x10)` and invokes `on_float(buf_idx, hash, val)`.
+/// and `val = *(f32*)(p + 0x10)` and invokes `on_float(owner, buf_idx, hash, val)`.
 /// Stops safely on out-of-bounds offsets, `stride < 0x10`, failed reads, or `MV_PARAM_MAX_STEPS`.
 pub fn walk_mv_param_buffer_with(
+    owner: u8,
     buf_idx: u8,
     hdr: MoveBufferHeader,
     mut read: impl FnMut(usize, &mut [u8]) -> bool,
-    mut on_float: impl FnMut(u8, u32, f32),
+    mut on_float: impl FnMut(u8, u8, u32, f32),
 ) -> usize {
     if hdr.base == 0 || hdr.cap == 0 || hdr.used == 0 || hdr.used > hdr.cap {
         return 0;
@@ -540,7 +606,7 @@ pub fn walk_mv_param_buffer_with(
             if let Some(val_addr) = entry_addr.checked_add(0x10) {
                 if mem_read_slice_with(val_addr, &mut val_bytes, |a, b| read(a, b)) {
                     let val = f32::from_le_bytes(val_bytes);
-                    on_float(buf_idx, hash, val);
+                    on_float(owner, buf_idx, hash, val);
                 }
             }
         }
@@ -679,7 +745,7 @@ fn verify_all_signatures(base: usize) -> Result<(), &'static str> {
     if base == 0 {
         return Err("game base is 0");
     }
-    let checks: [(&'static str, bool); 15] = [
+    let checks: [(&'static str, bool); 16] = [
         ("entity_ref", check_sig(base, RVA_ENTITY_REF, &SIG_ENTITY_REF)),
         ("veh_ref", check_sig(base, RVA_VEH_REF, &SIG_VEH_REF)),
         ("ped_blackboard", check_sig(base, RVA_PED_BLACKBOARD, &SIG_PED_BLACKBOARD)),
@@ -710,14 +776,15 @@ fn verify_all_signatures(base: usize) -> Result<(), &'static str> {
             "bike_state_callsite",
             check_sig(base, RVA_BIKE_STATE_CALLSITE_SIG, &SIG_BIKE_STATE_CALLSITE),
         ),
-        ("motion_reader", check_sig(base, RVA_MOTION_READER, &SIG_MOTION_READER)),
         (
-            "motion_reader_call1",
-            check_sig(base, RVA_MOTION_READER_CALL1_SIG, &SIG_MOTION_READER_CALL1),
+            "action_dirty_comp",
+            check_sig(base, RVA_ACTION_DIRTY_COMP, &SIG_ACTION_DIRTY_COMP),
         ),
+        ("move_mgr", check_sig(base, RVA_MOVE_MGR, &SIG_MOVE_MGR)),
+        ("get_move_slot", check_sig(base, RVA_GET_MOVE_SLOT, &SIG_GET_MOVE_SLOT)),
         (
-            "motion_reader_call2",
-            check_sig(base, RVA_MOTION_READER_CALL2_SIG, &SIG_MOTION_READER_CALL2),
+            "insert_float_hash_call",
+            check_sig(base, RVA_INSERT_FLOAT_HASH_CALL_SIG, &SIG_INSERT_FLOAT_HASH_CALL),
         ),
     ];
     for (name, ok) in checks {
@@ -747,10 +814,35 @@ fn game_image_base() -> usize {
 
 fn clear_override_atomics() {
     MOVE_DUMP_ACTIVE.store(false, Ordering::Release);
+    #[cfg(all(windows, not(test)))]
+    MOVE_RANGE_COUNT.store(0, Ordering::Release);
     ACTIVE_RATE_BITS.store(0, Ordering::Release);
     STATE_OVERRIDE.store(STATE_OVERRIDE_NONE, Ordering::Release);
     PLAYER_PED_ID.store(0, Ordering::Release);
     PLAYER_VEH_ID.store(0, Ordering::Release);
+}
+
+/// Atomically set `*(u8*)(ActionDirtyComp(ped_id) + 0x62) = 1` (matching `xchg byte ptr [rax+0x62], 1`)
+/// so ActionTree immediately re-evaluates the coast/pedal transition.
+fn pulse_action_dirty(base: usize, ped_id: u32) -> bool {
+    if base == 0 || ped_id == 0 {
+        return false;
+    }
+    let get_comp: ActionDirtyCompFn = unsafe { core::mem::transmute(base + RVA_ACTION_DIRTY_COMP) };
+    let comp = unsafe { get_comp(ped_id) };
+    if comp.is_null() {
+        return false;
+    }
+    let flag_addr = (comp as usize).wrapping_add(ACTION_DIRTY_OFF_FLAG);
+    if !is_sane_user_ptr(flag_addr) {
+        return false;
+    }
+    unsafe {
+        let flag = &*(flag_addr as *const AtomicU8);
+        flag.swap(1, Ordering::AcqRel);
+    }
+    ACTION_DIRTY_PULSES.fetch_add(1, Ordering::Relaxed);
+    true
 }
 
 #[cfg(all(windows, not(test)))]
@@ -799,181 +891,208 @@ unsafe extern "C" fn detour_bike_state_set(ped: *mut u8, veh_id: u32, state: i32
     }
     let player_veh_id = PLAYER_VEH_ID.load(Ordering::Acquire);
     let override_state = STATE_OVERRIDE.load(Ordering::Acquire);
-    let effective_state =
-        if player_veh_id != 0 && veh_id == player_veh_id && override_state != STATE_OVERRIDE_NONE {
-            STATE_HIT_COUNT.fetch_add(1, Ordering::Relaxed);
-            LAST_ORIG_STATE.store(state, Ordering::Relaxed);
-            LAST_APPLIED_STATE.store(override_state, Ordering::Relaxed);
-            override_state
-        } else {
-            state
-        };
+    let intercepted =
+        player_veh_id != 0 && veh_id == player_veh_id && override_state != STATE_OVERRIDE_NONE;
+    let effective_state = if intercepted {
+        STATE_HIT_COUNT.fetch_add(1, Ordering::Relaxed);
+        LAST_ORIG_STATE.store(state, Ordering::Relaxed);
+        LAST_APPLIED_STATE.store(override_state, Ordering::Relaxed);
+        override_state
+    } else {
+        state
+    };
     let orig: BikeStateSetFn = core::mem::transmute(base + RVA_BIKE_STATE_SET);
     orig(ped, veh_id, effective_state);
-}
-
-#[cfg(all(windows, not(test)))]
-fn snapshot_move_schema(buf: &mut MoveDumpBuffer, ctrl_addr: usize, ped_id: u32) {
-    buf.schema_captured = true;
-    buf.ctrl_addr = ctrl_addr;
-    buf.ped_id = ped_id;
-    let Some(schema_addr) = mem_read_usize(ctrl_addr + CTRL_OFF_SCHEMA) else {
-        return;
-    };
-    buf.schema_addr = schema_addr;
-    if schema_addr == 0 {
-        return;
-    }
-
-    let float_count = mem_read_bytes::<1>(schema_addr + SCHEMA_OFF_FLOAT_COUNT)
-        .map(|b| b[0])
-        .unwrap_or(0);
-    let int_count = mem_read_bytes::<1>(schema_addr + SCHEMA_OFF_INT_COUNT)
-        .map(|b| b[0])
-        .unwrap_or(0);
-    let float_entries = mem_read_usize(schema_addr + SCHEMA_OFF_FLOAT_ENTRIES).unwrap_or(0);
-    let int_entries = mem_read_usize(schema_addr + SCHEMA_OFF_INT_ENTRIES).unwrap_or(0);
-    let float_vals = mem_read_usize(ctrl_addr + CTRL_OFF_FLOAT_VALS).unwrap_or(0);
-
-    buf.float_total = float_count;
-    buf.int_total = int_count;
-    buf.float_entries_addr = float_entries;
-    buf.int_entries_addr = int_entries;
-    buf.float_vals_addr = float_vals;
-
-    if float_entries != 0 {
-        let n = (float_count as usize).min(MAX_FLOAT_BINDINGS);
-        let mut raw = [0u8; FLOAT_BIND_STRIDE];
-        let mut captured = 0usize;
-        for i in 0..n {
-            let Some(addr) = float_entries.checked_add(i * FLOAT_BIND_STRIDE) else {
-                break;
-            };
-            if !mem_read_slice(addr, &mut raw) {
-                break;
-            }
-            let val = if float_vals != 0 {
-                float_vals
-                    .checked_add(i * 4)
-                    .and_then(mem_read_f32)
-                    .unwrap_or(f32::NAN)
-            } else {
-                f32::NAN
-            };
-            buf.float_bindings[captured] = FloatBinding {
-                move_hash: u32::from_le_bytes([raw[0x00], raw[0x01], raw[0x02], raw[0x03]]),
-                bb_key: u32::from_le_bytes([raw[0x04], raw[0x05], raw[0x06], raw[0x07]]),
-                scope: u32::from_le_bytes([raw[0x0C], raw[0x0D], raw[0x0E], raw[0x0F]]),
-                in_min: f32::from_le_bytes([raw[0x14], raw[0x15], raw[0x16], raw[0x17]]),
-                in_max: f32::from_le_bytes([raw[0x18], raw[0x19], raw[0x1A], raw[0x1B]]),
-                slew: f32::from_le_bytes([raw[0x1C], raw[0x1D], raw[0x1E], raw[0x1F]]),
-                remap: u32::from_le_bytes([raw[0x20], raw[0x21], raw[0x22], raw[0x23]]),
-                out_min: f32::from_le_bytes([raw[0x24], raw[0x25], raw[0x26], raw[0x27]]),
-                out_max: f32::from_le_bytes([raw[0x28], raw[0x29], raw[0x2A], raw[0x2B]]),
-                flags: u32::from_le_bytes([raw[0x38], raw[0x39], raw[0x3A], raw[0x3B]]),
-                val,
-            };
-            captured += 1;
-        }
-        buf.float_captured = captured;
-    }
-
-    if int_entries != 0 {
-        let n = (int_count as usize).min(MAX_INT_BINDINGS);
-        let mut raw = [0u8; INT_BIND_STRIDE];
-        let mut captured = 0usize;
-        for i in 0..n {
-            let Some(addr) = int_entries.checked_add(i * INT_BIND_STRIDE) else {
-                break;
-            };
-            if !mem_read_slice(addr, &mut raw) {
-                break;
-            }
-            buf.int_bindings[captured] = IntBinding {
-                move_hash: u32::from_le_bytes([raw[0x00], raw[0x01], raw[0x02], raw[0x03]]),
-                bb_key: u32::from_le_bytes([raw[0x04], raw[0x05], raw[0x06], raw[0x07]]),
-                scope: u32::from_le_bytes([raw[0x08], raw[0x09], raw[0x0A], raw[0x0B]]),
-                flags: u32::from_le_bytes([raw[0x0C], raw[0x0D], raw[0x0E], raw[0x0F]]),
-            };
-            captured += 1;
-        }
-        buf.int_captured = captured;
+    if intercepted {
+        let ped_id = PLAYER_PED_ID.load(Ordering::Acquire);
+        pulse_action_dirty(base, ped_id);
     }
 }
 
 #[cfg(all(windows, not(test)))]
-unsafe extern "C" fn detour_motion_reader(ctrl: *mut u8, dt: f32) {
+fn match_atomic_move_range(addr: usize) -> Option<(u8, u8)> {
+    if addr == 0 {
+        return None;
+    }
+    let end_needed = addr.checked_add(MV_PARAM_MIN_FLOAT_STRIDE)?;
+    let count = MOVE_RANGE_COUNT.load(Ordering::Acquire).min(MAX_MOVE_RANGES);
+    for i in 0..count {
+        let base = MOVE_RANGE_BASE[i].load(Ordering::Relaxed);
+        let end = MOVE_RANGE_END[i].load(Ordering::Relaxed);
+        if base != 0 && addr >= base && end_needed <= end {
+            let meta = MOVE_RANGE_META[i].load(Ordering::Relaxed);
+            return Some((meta & 0x0F, meta >> 4));
+        }
+    }
+    None
+}
+
+#[cfg(all(windows, not(test)))]
+unsafe extern "C" fn detour_insert_float(entry: *mut u8) -> u64 {
     let base = HOOK_GAME_BASE.load(Ordering::Acquire);
     if base == 0 {
-        return;
+        return 0;
     }
-    let orig: MotionReaderFn = core::mem::transmute(base + RVA_MOTION_READER);
-    orig(ctrl, dt);
+    let orig: InsertFloatInnerFn = core::mem::transmute(base + RVA_INSERT_FLOAT_INNER);
+    if !MOVE_DUMP_ACTIVE.load(Ordering::Relaxed) {
+        return orig(entry);
+    }
 
-    if ctrl.is_null() {
-        return;
-    }
-    let ped_id = PLAYER_PED_ID.load(Ordering::Acquire);
-    if ped_id == 0 {
-        return;
-    }
-    let ctrl_addr = ctrl as usize;
-    let Some(ped) = mem_read_usize(ctrl_addr + CTRL_OFF_PED) else {
-        return;
-    };
-    if mem_read_u32(ped + ENTITY_OFF_ID) != Some(ped_id) {
-        return;
-    }
-    MOTION_HIT_COUNT.fetch_add(1, Ordering::Relaxed);
-
-    if !MOVE_DUMP_ACTIVE.load(Ordering::Acquire) {
-        return;
-    }
-    // Non-blocking try-lock: never stall or deadlock the game thread.
-    if MOVE_DUMP_BUSY
-        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-    if MOVE_DUMP_ACTIVE.load(Ordering::Acquire) {
-        let buf = &mut *MOVE_DUMP_BUFFER.0.get();
-        if !buf.schema_captured {
-            snapshot_move_schema(buf, ctrl_addr, ped_id);
+    INSERT_FLOAT_TOTAL_HITS.fetch_add(1, Ordering::Relaxed);
+    let entry_addr = entry as usize;
+    if let Some((owner, buf_idx)) = match_atomic_move_range(entry_addr) {
+        INSERT_FLOAT_MATCH_HITS.fetch_add(1, Ordering::Relaxed);
+        // Read hash and value BEFORE calling orig(entry), then return orig(entry) untouched.
+        if let (Some(hash), Some(val)) = (
+            mem_read_u32(entry_addr + 0x08),
+            mem_read_f32(entry_addr + 0x10),
+        ) {
+            if MOVE_DUMP_BUSY
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                if MOVE_DUMP_ACTIVE.load(Ordering::Acquire) {
+                    let buf = &mut *MOVE_DUMP_BUFFER.0.get();
+                    buf.record_signal(owner, buf_idx, hash, val, SignalSource::Hook);
+                }
+                MOVE_DUMP_BUSY.store(false, Ordering::Release);
+            }
         }
-        if let Some(player_addr) = mem_read_usize(ctrl_addr + CTRL_OFF_PLAYER) {
-            buf.player_addr = player_addr;
-            if player_addr != 0 {
-                for (buf_idx, &buf_off) in PLAYER_PARAM_BUF_OFFS.iter().enumerate() {
-                    let Some(param_buf_addr) = player_addr.checked_add(buf_off) else {
-                        continue;
-                    };
-                    let mut counts = [0u8; 6];
-                    if !mem_read_slice(param_buf_addr + MV_BUF_OFF_COUNT, &mut counts) {
-                        continue;
+    }
+    orig(entry)
+}
+
+#[cfg(all(windows, not(test)))]
+fn read_player_buf_headers(player_addr: usize) -> [MoveBufferHeader; 3] {
+    let mut headers = [MoveBufferHeader::default(); 3];
+    for (buf_idx, &buf_off) in PLAYER_PARAM_BUF_OFFS.iter().enumerate() {
+        let Some(param_buf_addr) = player_addr.checked_add(buf_off) else {
+            continue;
+        };
+        let mut counts = [0u8; 6];
+        if !mem_read_slice(param_buf_addr + MV_BUF_OFF_COUNT, &mut counts) {
+            continue;
+        }
+        let used_off = MV_BUF_OFF_USED - MV_BUF_OFF_COUNT;
+        let cap_off = MV_BUF_OFF_CAP - MV_BUF_OFF_COUNT;
+        headers[buf_idx] = MoveBufferHeader {
+            base: mem_read_usize(param_buf_addr + MV_BUF_OFF_BASE).unwrap_or(0),
+            count: u16::from_le_bytes([counts[0], counts[1]]),
+            used: u16::from_le_bytes([counts[used_off], counts[used_off + 1]]),
+            cap: u16::from_le_bytes([counts[cap_off], counts[cap_off + 1]]),
+        };
+    }
+    headers
+}
+
+#[cfg(all(windows, not(test)))]
+fn resolve_move_player(raw_ptr: usize) -> Option<(usize, bool, [MoveBufferHeader; 3])> {
+    if !is_sane_user_ptr(raw_ptr) {
+        return None;
+    }
+    let direct_hdrs = read_player_buf_headers(raw_ptr);
+    if direct_hdrs.iter().copied().any(is_sane_buf_header) {
+        return Some((raw_ptr, false, direct_hdrs));
+    }
+    if let Some(inner) = mem_read_usize(raw_ptr + MV_SLOT_INDIRECT_PLAYER_OFF) {
+        if is_sane_user_ptr(inner) {
+            let inner_hdrs = read_player_buf_headers(inner);
+            if inner_hdrs.iter().copied().any(is_sane_buf_header) {
+                return Some((inner, true, inner_hdrs));
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(windows, not(test)))]
+fn discover_owner_slots(
+    base: usize,
+    owner: u8,
+    entity_id: u32,
+    slots: &mut [MoveSlotInfo; MAX_MOVE_SLOTS_TOTAL],
+    slot_count: &mut usize,
+    ranges: &mut [MoveRange; MAX_MOVE_RANGES],
+    range_count: &mut usize,
+) -> usize {
+    if entity_id == 0 {
+        return 0;
+    }
+    let get_mgr: MoveMgrFn = unsafe { core::mem::transmute(base + RVA_MOVE_MGR) };
+    let mgr = unsafe { get_mgr(entity_id) };
+    if mgr.is_null() {
+        return 0;
+    }
+    let get_slot: GetMoveSlotFn = unsafe { core::mem::transmute(base + RVA_GET_MOVE_SLOT) };
+    for s in 0..MAX_MOVE_SLOTS_PER_OWNER {
+        let raw = unsafe { get_slot(mgr, s as i8) };
+        let raw_ptr = raw as usize;
+        if raw_ptr == 0 {
+            continue;
+        }
+        let Some((player, indirect, buf_headers)) = resolve_move_player(raw_ptr) else {
+            // Still record unrecognized non-null slots for diagnostics without adding bogus ranges.
+            if *slot_count < MAX_MOVE_SLOTS_TOTAL {
+                slots[*slot_count] = MoveSlotInfo {
+                    owner,
+                    slot: s as u8,
+                    raw_ptr,
+                    player: 0,
+                    indirect: false,
+                    buf_headers: [MoveBufferHeader::default(); 3],
+                };
+                *slot_count += 1;
+            }
+            continue;
+        };
+        // Deduplicate by resolved fwMoveNetworkPlayer* within the same owner.
+        if slots[..*slot_count]
+            .iter()
+            .any(|existing| existing.owner == owner && existing.player == player)
+        {
+            continue;
+        }
+        if *slot_count < MAX_MOVE_SLOTS_TOTAL {
+            slots[*slot_count] = MoveSlotInfo {
+                owner,
+                slot: s as u8,
+                raw_ptr,
+                player,
+                indirect,
+                buf_headers,
+            };
+            *slot_count += 1;
+        }
+        for (buf_idx, hdr) in buf_headers.iter().copied().enumerate() {
+            if is_sane_buf_header(hdr) {
+                if let Some(end) = hdr.base.checked_add(hdr.cap as usize) {
+                    if *range_count < MAX_MOVE_RANGES {
+                        ranges[*range_count] = MoveRange {
+                            base: hdr.base,
+                            end,
+                            owner,
+                            buf_idx: buf_idx as u8,
+                        };
+                        *range_count += 1;
                     }
-                    let count_off = 0usize;
-                    let used_off = MV_BUF_OFF_USED - MV_BUF_OFF_COUNT;
-                    let cap_off = MV_BUF_OFF_CAP - MV_BUF_OFF_COUNT;
-                    let hdr = MoveBufferHeader {
-                        base: mem_read_usize(param_buf_addr + MV_BUF_OFF_BASE).unwrap_or(0),
-                        count: u16::from_le_bytes([counts[count_off], counts[count_off + 1]]),
-                        used: u16::from_le_bytes([counts[used_off], counts[used_off + 1]]),
-                        cap: u16::from_le_bytes([counts[cap_off], counts[cap_off + 1]]),
-                    };
-                    buf.buf_headers[buf_idx] = hdr;
-                    walk_mv_param_buffer_with(
-                        buf_idx as u8,
-                        hdr,
-                        mem_read_slice,
-                        |idx, hash, val| buf.record_signal(idx, hash, val),
-                    );
                 }
             }
         }
-        buf.capture_hits = buf.capture_hits.saturating_add(1);
     }
-    MOVE_DUMP_BUSY.store(false, Ordering::Release);
+    mgr as usize
+}
+
+#[cfg(all(windows, not(test)))]
+fn publish_atomic_ranges(ranges: &[MoveRange], count: usize) {
+    let n = count.min(MAX_MOVE_RANGES);
+    MOVE_RANGE_COUNT.store(0, Ordering::Release);
+    for i in 0..n {
+        let r = ranges[i];
+        MOVE_RANGE_BASE[i].store(r.base, Ordering::Relaxed);
+        MOVE_RANGE_END[i].store(r.end, Ordering::Relaxed);
+        MOVE_RANGE_META[i].store((r.owner & 0x0F) | (r.buf_idx << 4), Ordering::Relaxed);
+    }
+    MOVE_RANGE_COUNT.store(n, Ordering::Release);
 }
 
 #[cfg(all(windows, not(test)))]
@@ -994,12 +1113,11 @@ fn alloc_trampoline_near(base: usize) -> Result<usize, &'static str> {
             return None;
         }
         let addr = ptr as usize;
-        // Verify all 4 call sites can reach their trampoline slots with a signed 32-bit rel32.
+        // Verify all 3 call sites can reach their trampoline slots with a signed 32-bit rel32.
         let targets = [
             (RVA_SIGNAL_RUNNER_FLUSH_CALL, addr),
             (RVA_BIKE_STATE_CALL, addr + TRAMPOLINE_SLOT_STRIDE),
-            (RVA_MOTION_READER_CALL1, addr + TRAMPOLINE_SLOT_STRIDE * 2),
-            (RVA_MOTION_READER_CALL2, addr + TRAMPOLINE_SLOT_STRIDE * 2),
+            (RVA_INSERT_FLOAT_CALL, addr + TRAMPOLINE_SLOT_STRIDE * 2),
         ];
         let all_ok = targets.iter().all(|&(rva, slot)| {
             let next_rip = base.wrapping_add(rva + 5);
@@ -1119,11 +1237,11 @@ fn ensure_hooks_installed(base: usize) -> Result<(), &'static str> {
         let trampoline = alloc_trampoline_near(base)?;
         let flush_stub = trampoline;
         let state_stub = trampoline + TRAMPOLINE_SLOT_STRIDE;
-        let mr_stub = trampoline + TRAMPOLINE_SLOT_STRIDE * 2;
+        let if_stub = trampoline + TRAMPOLINE_SLOT_STRIDE * 2;
 
         let flush_bytes = encode_abs_jmp_stub(detour_signal_flush as *const () as usize);
         let state_bytes = encode_abs_jmp_stub(detour_bike_state_set as *const () as usize);
-        let mr_bytes = encode_abs_jmp_stub(detour_motion_reader as *const () as usize);
+        let if_bytes = encode_abs_jmp_stub(detour_insert_float as *const () as usize);
         unsafe {
             core::ptr::copy_nonoverlapping(
                 flush_bytes.as_ptr(),
@@ -1135,7 +1253,7 @@ fn ensure_hooks_installed(base: usize) -> Result<(), &'static str> {
                 state_stub as *mut u8,
                 state_bytes.len(),
             );
-            core::ptr::copy_nonoverlapping(mr_bytes.as_ptr(), mr_stub as *mut u8, mr_bytes.len());
+            core::ptr::copy_nonoverlapping(if_bytes.as_ptr(), if_stub as *mut u8, if_bytes.len());
             let _ = win32::FlushInstructionCache(
                 win32::GetCurrentProcess(),
                 trampoline as *const core::ffi::c_void,
@@ -1161,20 +1279,14 @@ fn ensure_hooks_installed(base: usize) -> Result<(), &'static str> {
                 state_stub,
             ),
             prepare_callsite(
-                "mr1",
-                base + RVA_MOTION_READER_CALL1,
-                base + RVA_MOTION_READER,
-                mr_stub,
-            ),
-            prepare_callsite(
-                "mr2",
-                base + RVA_MOTION_READER_CALL2,
-                base + RVA_MOTION_READER,
-                mr_stub,
+                "insert_float",
+                base + RVA_INSERT_FLOAT_CALL,
+                base + RVA_INSERT_FLOAT_INNER,
+                if_stub,
             ),
         ) {
-            (Ok(s0), Ok(s1), Ok(s2), Ok(s3)) => [s0, s1, s2, s3],
-            (Err(e), _, _, _) | (_, Err(e), _, _) | (_, _, Err(e), _) | (_, _, _, Err(e)) => {
+            (Ok(s0), Ok(s1), Ok(s2)) => [s0, s1, s2],
+            (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
                 free_tramp();
                 return Err(e);
             }
@@ -1219,8 +1331,8 @@ fn ensure_hooks_installed(base: usize) -> Result<(), &'static str> {
 
         *guard = Some(InstalledHooks { trampoline, sites });
         vicehook::log(&format!(
-            "GTBikeVI [CADENCE]: 4 hooks installed (base=0x{base:X}, tramp=0x{trampoline:X}, flush=0x{:X}, state=0x{:X}, mr1=0x{:X}, mr2=0x{:X})",
-            sites[0].call_addr, sites[1].call_addr, sites[2].call_addr, sites[3].call_addr
+            "GTBikeVI [CADENCE]: 3 hooks installed (base=0x{base:X}, tramp=0x{trampoline:X}, flush=0x{:X}, state=0x{:X}, insert_float=0x{:X})",
+            sites[0].call_addr, sites[1].call_addr, sites[2].call_addr
         ));
         Ok(())
     }
@@ -1245,7 +1357,7 @@ pub fn restore_on_unload() {
         let Some(hooks) = installed else {
             return;
         };
-        let mut results = [false; 4];
+        let mut results = [false; 3];
         for (i, site) in hooks.sites.iter().enumerate() {
             results[i] = patch_qword_atomic(
                 site.qword_addr,
@@ -1266,11 +1378,11 @@ pub fn restore_on_unload() {
                     win32::MEM_RELEASE,
                 );
             }
-            vicehook::log("GTBikeVI [CADENCE]: all 4 hooks restored and trampoline freed on unload");
+            vicehook::log("GTBikeVI [CADENCE]: all 3 hooks restored and trampoline freed on unload");
         } else {
             vicehook::log(&format!(
-                "GTBikeVI [CADENCE]: WARNING partial hook restore (flush={}, state={}, mr1={}, mr2={}); keeping trampoline mapped",
-                results[0], results[1], results[2], results[3]
+                "GTBikeVI [CADENCE]: WARNING partial hook restore (flush={}, state={}, insert_float={}); keeping trampoline mapped",
+                results[0], results[1], results[2]
             ));
         }
     }
@@ -1294,7 +1406,9 @@ struct CadenceSample {
     state_hits: u64,
     last_orig_state: i32,
     last_applied_state: i32,
-    motion_hits: u64,
+    dirty_pulses: u64,
+    insert_match_hits: u64,
+    insert_total_hits: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1363,7 +1477,9 @@ fn sample_blackboard_and_ctrl(
         state_hits: STATE_HIT_COUNT.load(Ordering::Relaxed),
         last_orig_state: LAST_ORIG_STATE.load(Ordering::Relaxed),
         last_applied_state: LAST_APPLIED_STATE.load(Ordering::Relaxed),
-        motion_hits: MOTION_HIT_COUNT.load(Ordering::Relaxed),
+        dirty_pulses: ACTION_DIRTY_PULSES.load(Ordering::Relaxed),
+        insert_match_hits: INSERT_FLOAT_MATCH_HITS.load(Ordering::Relaxed),
+        insert_total_hits: INSERT_FLOAT_TOTAL_HITS.load(Ordering::Relaxed),
         ..CadenceSample::default()
     };
 
@@ -1444,8 +1560,13 @@ fn format_overlay_line(mode: CadenceProbeMode, s: &CadenceSample) -> String {
     );
     if mode.needs_hooks() {
         format!(
-            "{base} fh={} cm={} sh={} mh={}",
-            s.flush_hits, s.flush_ctx_match as u8, s.state_hits, s.motion_hits
+            "{base} fh={} cm={} sh={} dp={} if={}/{}",
+            s.flush_hits,
+            s.flush_ctx_match as u8,
+            s.state_hits,
+            s.dirty_pulses,
+            s.insert_match_hits,
+            s.insert_total_hits
         )
     } else {
         base
@@ -1455,7 +1576,7 @@ fn format_overlay_line(mode: CadenceProbeMode, s: &CadenceSample) -> String {
 fn format_log_line(mode: CadenceProbeMode, s: &CadenceSample) -> String {
     let is_bike = u8::from(s.veh_type == Some(VEHICLE_TYPE_BICYCLE));
     format!(
-        "GTBikeVI [CADENCE] mode={} ped=0x{:X} veh=0x{:X} vt={}(bike={is_bike}) bb_rate={} bb_state={} ctrl_state={} effort={} f0/f1={}/{} rpm={:.1} fh={} ctx=0x{:X} cm={} sh={} st={}->{} mh={}",
+        "GTBikeVI [CADENCE] mode={} ped=0x{:X} veh=0x{:X} vt={}(bike={is_bike}) bb_rate={} bb_state={} ctrl_state={} effort={} f0/f1={}/{} rpm={:.1} fh={} ctx=0x{:X} cm={} sh={} st={}->{} dp={} if={}/{}",
         mode.label(),
         s.ped_id,
         s.veh_id,
@@ -1473,60 +1594,49 @@ fn format_log_line(mode: CadenceProbeMode, s: &CadenceSample) -> String {
         s.state_hits,
         s.last_orig_state,
         s.last_applied_state,
-        s.motion_hits,
+        s.dirty_pulses,
+        s.insert_match_hits,
+        s.insert_total_hits,
     )
 }
 
 fn format_move_dump_lines(buf: &MoveDumpBuffer) -> Vec<String> {
     let mut lines = Vec::new();
     lines.push(format!(
-        "GTBikeVI [MOVE-DUMP] summary hits={} ped=0x{:X} ctrl=0x{:X} schema=0x{:X} player=0x{:X} f_entries=0x{:X} i_entries=0x{:X} f_vals=0x{:X} float_bindings={}/{} int_bindings={}/{} signals={} overflow={} bufs=[(c={},u={},cap={}),(c={},u={},cap={}),(c={},u={},cap={})]",
+        "GTBikeVI [MOVE-DUMP] summary hits={} ped=0x{:X} veh=0x{:X} ped_mgr=0x{:X} veh_mgr=0x{:X} slots={} ranges={} if_match={} if_total={} signals={} overflow={}",
         buf.capture_hits,
         buf.ped_id,
-        buf.ctrl_addr,
-        buf.schema_addr,
-        buf.player_addr,
-        buf.float_entries_addr,
-        buf.int_entries_addr,
-        buf.float_vals_addr,
-        buf.float_captured,
-        buf.float_total,
-        buf.int_captured,
-        buf.int_total,
+        buf.veh_id,
+        buf.ped_mgr_addr,
+        buf.veh_mgr_addr,
+        buf.slot_count,
+        buf.range_count,
+        buf.hook_match_hits,
+        buf.hook_total_hits,
         buf.signal_count,
         buf.signal_overflow,
-        buf.buf_headers[0].count,
-        buf.buf_headers[0].used,
-        buf.buf_headers[0].cap,
-        buf.buf_headers[1].count,
-        buf.buf_headers[1].used,
-        buf.buf_headers[1].cap,
-        buf.buf_headers[2].count,
-        buf.buf_headers[2].used,
-        buf.buf_headers[2].cap,
     ));
 
-    for (i, b) in buf.float_bindings[..buf.float_captured].iter().enumerate() {
+    for (i, sl) in buf.slots[..buf.slot_count].iter().enumerate() {
         lines.push(format!(
-            "GTBikeVI [MOVE-DUMP] fbind[{i}] move=0x{:08X} bb=0x{:08X} scope={} in=[{:.3},{:.3}] slew={:.3} remap=0x{:X} out=[{:.3},{:.3}] flags=0x{:X} val={:.4}",
-            b.move_hash,
-            b.bb_key,
-            b.scope,
-            b.in_min,
-            b.in_max,
-            b.slew,
-            b.remap,
-            b.out_min,
-            b.out_max,
-            b.flags,
-            b.val,
-        ));
-    }
-
-    for (i, b) in buf.int_bindings[..buf.int_captured].iter().enumerate() {
-        lines.push(format!(
-            "GTBikeVI [MOVE-DUMP] ibind[{i}] move=0x{:08X} bb=0x{:08X} scope={} flags=0x{:X}",
-            b.move_hash, b.bb_key, b.scope, b.flags,
+            "GTBikeVI [MOVE-DUMP] slot[{i}] owner={} idx={} raw=0x{:X} player=0x{:X} ind={} bufs=[(b=0x{:X},c={},u={},cap={}),(b=0x{:X},c={},u={},cap={}),(b=0x{:X},c={},u={},cap={})]",
+            owner_label(sl.owner),
+            sl.slot,
+            sl.raw_ptr,
+            sl.player,
+            sl.indirect as u8,
+            sl.buf_headers[0].base,
+            sl.buf_headers[0].count,
+            sl.buf_headers[0].used,
+            sl.buf_headers[0].cap,
+            sl.buf_headers[1].base,
+            sl.buf_headers[1].count,
+            sl.buf_headers[1].used,
+            sl.buf_headers[1].cap,
+            sl.buf_headers[2].base,
+            sl.buf_headers[2].count,
+            sl.buf_headers[2].used,
+            sl.buf_headers[2].cap,
         ));
     }
 
@@ -1535,11 +1645,19 @@ fn format_move_dump_lines(buf: &MoveDumpBuffer) -> Vec<String> {
         .copied()
         .filter(|s| s.active)
         .collect();
-    sigs.sort_by_key(|s| (s.buf_idx, s.hash));
+    sigs.sort_by(|a, b| b.hits.cmp(&a.hits).then_with(|| (a.owner, a.hash).cmp(&(b.owner, b.hash))));
     for (i, s) in sigs.iter().enumerate() {
         lines.push(format!(
-            "GTBikeVI [MOVE-DUMP] sig[{i}] buf={} hash=0x{:08X} hits={} min={:.4} max={:.4} last={:.4}",
-            s.buf_idx, s.hash, s.hits, s.min, s.max, s.last,
+            "GTBikeVI [MOVE-DUMP] sig[{i}] hash=0x{:08X} owner={} buf={} hits={} (b={},h={}) min={:.4} max={:.4} last={:.4}",
+            s.hash,
+            owner_label(s.owner),
+            s.buf_idx,
+            s.hits,
+            s.buf_hits,
+            s.hook_hits,
+            s.min,
+            s.max,
+            s.last,
         ));
     }
     lines
@@ -1590,7 +1708,7 @@ impl CadenceProbe {
         let res = verify_all_signatures(base).map(|()| base);
         match res {
             Ok(b) => vicehook::log(&format!(
-                "GTBikeVI [CADENCE]: all 15 GTA VI 1.0.2.1 signatures verified (base=0x{b:X})"
+                "GTBikeVI [CADENCE]: all 16 GTA VI 1.0.2.1 signatures verified (base=0x{b:X})"
             )),
             Err(name) => vicehook::log(&format!(
                 "GTBikeVI [CADENCE]: signature check FAILED at '{name}' (base=0x{base:X})"
@@ -1646,76 +1764,160 @@ impl CadenceProbe {
         vicehook::notify(&msg);
     }
 
-    fn tick_dump_move(&mut self, now: Instant, refs: EntityRefs, on_bike: bool) {
+    fn tick_dump_move(&mut self, base: usize, now: Instant, refs: EntityRefs, on_bike: bool) {
         #[cfg(all(windows, not(test)))]
-        match self.dump_state {
-            DumpState::Idle => {
-                if !on_bike || refs.ped_id == 0 {
-                    self.last_overlay_line = "CAD [DUMP MOVE] MOUNT BIKE".to_string();
-                    return;
+        {
+            let run_discovery_and_walk = |ped_id: u32, veh_id: u32, buf: &mut MoveDumpBuffer| {
+                let mut slots = [MoveSlotInfo::default(); MAX_MOVE_SLOTS_TOTAL];
+                let mut slot_count = 0usize;
+                let mut ranges = [MoveRange::default(); MAX_MOVE_RANGES];
+                let mut range_count = 0usize;
+
+                let ped_mgr = discover_owner_slots(
+                    base,
+                    OWNER_PED,
+                    ped_id,
+                    &mut slots,
+                    &mut slot_count,
+                    &mut ranges,
+                    &mut range_count,
+                );
+                let veh_mgr = discover_owner_slots(
+                    base,
+                    OWNER_VEH,
+                    veh_id,
+                    &mut slots,
+                    &mut slot_count,
+                    &mut ranges,
+                    &mut range_count,
+                );
+
+                let ranges_changed = buf.range_count != range_count
+                    || buf.ranges[..range_count] != ranges[..range_count];
+                buf.ped_id = ped_id;
+                buf.veh_id = veh_id;
+                buf.ped_mgr_addr = ped_mgr;
+                buf.veh_mgr_addr = veh_mgr;
+                buf.slot_count = slot_count;
+                buf.slots = slots;
+                buf.range_count = range_count;
+                buf.ranges = ranges;
+                if ranges_changed {
+                    publish_atomic_ranges(&buf.ranges, buf.range_count);
                 }
-                MOVE_DUMP_ACTIVE.store(false, Ordering::Release);
-                if MOVE_DUMP_BUSY
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    return;
+
+                for sl in &slots[..slot_count] {
+                    if sl.player == 0 {
+                        continue;
+                    }
+                    for (buf_idx, &hdr) in sl.buf_headers.iter().enumerate() {
+                        if !is_sane_buf_header(hdr) {
+                            continue;
+                        }
+                        walk_mv_param_buffer_with(
+                            sl.owner,
+                            buf_idx as u8,
+                            hdr,
+                            mem_read_slice,
+                            |owner, idx, hash, val| {
+                                buf.record_signal(owner, idx, hash, val, SignalSource::Buffer);
+                            },
+                        );
+                    }
                 }
-                unsafe {
-                    (*MOVE_DUMP_BUFFER.0.get()).reset();
-                }
-                MOVE_DUMP_BUSY.store(false, Ordering::Release);
-                PLAYER_PED_ID.store(refs.ped_id, Ordering::Release);
-                PLAYER_VEH_ID.store(refs.veh_id, Ordering::Release);
-                MOVE_DUMP_ACTIVE.store(true, Ordering::Release);
-                self.dump_state = DumpState::Capturing { started_at: now };
-                vicehook::log(&format!(
-                    "GTBikeVI [MOVE-DUMP]: started 2s capture (ped=0x{:X}, veh=0x{:X})",
-                    refs.ped_id, refs.veh_id
-                ));
-                self.last_overlay_line = "CAD [DUMP MOVE] CAPTURING 2.0s".to_string();
-            }
-            DumpState::Capturing { started_at } => {
-                if on_bike && refs.ped_id != 0 {
+                buf.capture_hits = buf.capture_hits.saturating_add(1);
+                (slot_count, range_count)
+            };
+
+            match self.dump_state {
+                DumpState::Idle => {
+                    if !on_bike || refs.ped_id == 0 {
+                        self.last_overlay_line = "CAD [DUMP MOVE] MOUNT BIKE".to_string();
+                        return;
+                    }
+                    MOVE_DUMP_ACTIVE.store(false, Ordering::Release);
+                    MOVE_RANGE_COUNT.store(0, Ordering::Release);
+                    INSERT_FLOAT_TOTAL_HITS.store(0, Ordering::Relaxed);
+                    INSERT_FLOAT_MATCH_HITS.store(0, Ordering::Relaxed);
+                    if MOVE_DUMP_BUSY
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let (slot_count, range_count) = unsafe {
+                        let buf = &mut *MOVE_DUMP_BUFFER.0.get();
+                        buf.reset();
+                        run_discovery_and_walk(refs.ped_id, refs.veh_id, buf)
+                    };
+                    MOVE_DUMP_BUSY.store(false, Ordering::Release);
                     PLAYER_PED_ID.store(refs.ped_id, Ordering::Release);
                     PLAYER_VEH_ID.store(refs.veh_id, Ordering::Release);
+                    MOVE_DUMP_ACTIVE.store(true, Ordering::Release);
+                    self.dump_state = DumpState::Capturing { started_at: now };
+                    vicehook::log(&format!(
+                        "GTBikeVI [MOVE-DUMP]: started 2s capture (ped=0x{:X}, veh=0x{:X}, slots={slot_count}, ranges={range_count})",
+                        refs.ped_id, refs.veh_id
+                    ));
+                    self.last_overlay_line =
+                        format!("CAD [DUMP MOVE] CAPTURING 2.0s sl={slot_count}");
                 }
-                let elapsed = now.duration_since(started_at);
-                if elapsed < MOVE_DUMP_DURATION {
-                    let rem = MOVE_DUMP_DURATION.saturating_sub(elapsed).as_secs_f32();
+                DumpState::Capturing { started_at } => {
+                    if on_bike && refs.ped_id != 0 {
+                        PLAYER_PED_ID.store(refs.ped_id, Ordering::Release);
+                        PLAYER_VEH_ID.store(refs.veh_id, Ordering::Release);
+                        if MOVE_DUMP_BUSY
+                            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            let _ = unsafe {
+                                let buf = &mut *MOVE_DUMP_BUFFER.0.get();
+                                run_discovery_and_walk(refs.ped_id, refs.veh_id, buf)
+                            };
+                            MOVE_DUMP_BUSY.store(false, Ordering::Release);
+                        }
+                    }
+                    let elapsed = now.duration_since(started_at);
+                    if elapsed < MOVE_DUMP_DURATION {
+                        let rem = MOVE_DUMP_DURATION.saturating_sub(elapsed).as_secs_f32();
+                        self.last_overlay_line = format!(
+                            "CAD [DUMP MOVE] CAP {rem:.1}s if={}/{}",
+                            INSERT_FLOAT_MATCH_HITS.load(Ordering::Relaxed),
+                            INSERT_FLOAT_TOTAL_HITS.load(Ordering::Relaxed)
+                        );
+                        return;
+                    }
+                    MOVE_DUMP_ACTIVE.store(false, Ordering::Release);
+                    MOVE_RANGE_COUNT.store(0, Ordering::Release);
+                    if MOVE_DUMP_BUSY
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let mut snapshot = unsafe { (*MOVE_DUMP_BUFFER.0.get()).clone() };
+                    MOVE_DUMP_BUSY.store(false, Ordering::Release);
+                    snapshot.hook_total_hits = INSERT_FLOAT_TOTAL_HITS.load(Ordering::Relaxed);
+                    snapshot.hook_match_hits = INSERT_FLOAT_MATCH_HITS.load(Ordering::Relaxed);
+                    for line in format_move_dump_lines(&snapshot) {
+                        vicehook::log(&line);
+                    }
+                    vicehook::notify("GTBikeVI: MoVE dump logged to ViceHook.log");
+                    self.dump_state = DumpState::Done;
                     self.last_overlay_line = format!(
-                        "CAD [DUMP MOVE] CAPTURING {rem:.1}s mh={}",
-                        MOTION_HIT_COUNT.load(Ordering::Relaxed)
+                        "CAD [DUMP MOVE] DONE sl={} sig={} if={}/{}",
+                        snapshot.slot_count,
+                        snapshot.signal_count,
+                        snapshot.hook_match_hits,
+                        snapshot.hook_total_hits
                     );
-                    return;
                 }
-                MOVE_DUMP_ACTIVE.store(false, Ordering::Release);
-                if MOVE_DUMP_BUSY
-                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                    .is_err()
-                {
-                    return;
-                }
-                let snapshot = unsafe { (*MOVE_DUMP_BUFFER.0.get()).clone() };
-                MOVE_DUMP_BUSY.store(false, Ordering::Release);
-                for line in format_move_dump_lines(&snapshot) {
-                    vicehook::log(&line);
-                }
-                vicehook::notify("GTBikeVI: MoVE dump logged to ViceHook.log");
-                self.dump_state = DumpState::Done;
-                self.last_overlay_line = format!(
-                    "CAD [DUMP MOVE] DONE hits={} f={} i={} sig={}",
-                    snapshot.capture_hits,
-                    snapshot.float_captured,
-                    snapshot.int_captured,
-                    snapshot.signal_count
-                );
+                DumpState::Done => {}
             }
-            DumpState::Done => {}
         }
         #[cfg(any(not(windows), test))]
         {
-            let _ = (now, refs, on_bike);
+            let _ = (base, now, refs, on_bike);
             self.dump_state = DumpState::Done;
             self.last_overlay_line = "CAD [DUMP MOVE] WIN ONLY".to_string();
         }
@@ -1751,10 +1953,12 @@ impl CadenceProbe {
             CadenceProbeMode::DumpMove => {
                 ACTIVE_RATE_BITS.store(0, Ordering::Release);
                 STATE_OVERRIDE.store(STATE_OVERRIDE_NONE, Ordering::Release);
-                self.tick_dump_move(now, refs, on_bike);
+                self.tick_dump_move(base, now, refs, on_bike);
             }
             CadenceProbeMode::HookCoast | CadenceProbeMode::HookLiveCadence => {
                 MOVE_DUMP_ACTIVE.store(false, Ordering::Release);
+                #[cfg(all(windows, not(test)))]
+                MOVE_RANGE_COUNT.store(0, Ordering::Release);
                 if on_bike && refs.ped_id != 0 {
                     PLAYER_PED_ID.store(refs.ped_id, Ordering::Release);
                     PLAYER_VEH_ID.store(refs.veh_id, Ordering::Release);
@@ -1770,7 +1974,8 @@ impl CadenceProbe {
                     STATE_OVERRIDE.store(desired_state, Ordering::Release);
 
                     // `0x0127BFE3` is edge-triggered on `new_state != ctrl_state`; kick
-                    // `0x009F03F0(ped_ptr, veh_id, desired_state)` once whenever they differ.
+                    // `0x009F03F0(ped_ptr, veh_id, desired_state)` and pulse
+                    // `ActionDirtyComp(ped_id) + 0x62 = 1` whenever they differ.
                     if refs.veh_type == Some(VEHICLE_TYPE_BICYCLE)
                         && refs.veh_id != 0
                         && !refs.ped_ptr.is_null()
@@ -1787,6 +1992,7 @@ impl CadenceProbe {
                                 let set_state: BikeStateSetFn =
                                     unsafe { core::mem::transmute(base + RVA_BIKE_STATE_SET) };
                                 unsafe { set_state(refs.ped_ptr, refs.veh_id, desired_state) };
+                                pulse_action_dirty(base, refs.ped_id);
                             } else {
                                 self.last_forced_state = None;
                             }
@@ -1848,19 +2054,24 @@ mod tests {
 
     #[test]
     fn live_cadence_override_math() {
-        // Coasting <= 1.0 RPM and invalid values
+        assert_eq!(BIKE_STATE_COAST, 0);
+        assert_eq!(BIKE_STATE_KICKOFF, 1);
+        assert_eq!(BIKE_STATE_PEDAL, 2);
+        assert_eq!(BIKE_STATE_SPRINT, 3);
+
+        // Coasting <= 1.0 RPM and invalid values -> state 0 (COAST / FREEWHEEL)
         for rpm in [0.0, 0.5, 1.0, -10.0, f32::NAN, f32::INFINITY] {
             assert_eq!(
                 compute_live_cadence_override(rpm),
                 LiveCadenceOverride {
-                    state: BIKE_STATE_COAST,
+                    state: 0,
                     rate: None,
                 }
             );
         }
         // Very low pedaling clamps up to 0.15
         let tiny = compute_live_cadence_override(2.0);
-        assert_eq!(tiny.state, BIKE_STATE_PEDAL);
+        assert_eq!(tiny.state, 2);
         assert_eq!(tiny.rate, Some(0.15));
 
         // 55 RPM -> 55 / 75 = 0.7333...
@@ -1974,82 +2185,95 @@ mod tests {
     }
 
     #[test]
-    fn callsite_patch_motion_reader_call1_disp_mod8_2() {
-        // Real 1.0.2.1 motion reader call site 1: 0x0526_8721 (disp_mod8 = 2, rel32 = 0x16A -> 0x0526_8890)
+    fn callsite_patch_insert_float_disp_mod8_3() {
+        // Real 1.0.2.1 InsertFloatInner call site: 0x04E4_DFB2 (disp_mod8 = 3, rel32 = 0xFFF54F29 -> 0x04DA_2EE0)
         let base: usize = 0x0000_7FF6_0000_0000;
-        let call_addr = base + RVA_MOTION_READER_CALL1;
-        assert_eq!((call_addr + 1) & 7, 2);
+        let call_addr = base + RVA_INSERT_FLOAT_CALL;
+        assert_eq!(call_addr, base + 0x04E4_DFB2);
+        assert_eq!((call_addr + 1) & 7, 3);
         let qword_addr = (call_addr + 1) & !7;
-        assert_eq!(qword_addr, base + 0x0526_8720);
+        assert_eq!(qword_addr, base + 0x04E4_DFB0);
 
-        let orig_bytes: [u8; 8] = SIG_MOTION_READER_CALL1[0x10..0x18].try_into().unwrap();
-        assert_eq!(orig_bytes, [0xCE, 0xE8, 0x6A, 0x01, 0x00, 0x00, 0xE8, 0x85]);
+        let orig_bytes: [u8; 8] = SIG_INSERT_FLOAT_HASH_CALL[0x0C..0x14].try_into().unwrap();
+        assert_eq!(orig_bytes, [0x89, 0xC1, 0xE8, 0x29, 0x4F, 0xF5, 0xFF, 0x48]);
         let orig_qword = u64::from_le_bytes(orig_bytes);
-        let stub_addr = base + 0x0010_0000;
+        let stub_addr = base + 0x0020_0000;
 
         let patch = compute_callsite_patch(call_addr, orig_qword, stub_addr).unwrap();
         assert_eq!(patch.qword_addr, qword_addr);
-        assert_eq!(patch.disp_mod8, 2);
-        assert_eq!(patch.orig_rel32, 0x0000_016A);
+        assert_eq!(patch.disp_mod8, 3);
+        assert_eq!(patch.orig_rel32, -0x000A_B0D7);
         assert!(verify_call_target(
             call_addr,
             patch.orig_rel32,
-            base + RVA_MOTION_READER
+            base + RVA_INSERT_FLOAT_INNER
         ));
         assert!(verify_call_target(call_addr, patch.new_rel32, stub_addr));
 
-        // Surrounding bytes (0..2 and 6..8) must stay untouched!
+        // Surrounding bytes (0..3 and 7) must stay untouched!
         let patched_bytes = patch.patched_qword.to_le_bytes();
-        assert_eq!(&patched_bytes[0..2], &orig_bytes[0..2]);
-        assert_eq!(&patched_bytes[6..8], &orig_bytes[6..8]);
+        assert_eq!(&patched_bytes[0..3], &orig_bytes[0..3]);
+        assert_eq!(patched_bytes[7], orig_bytes[7]);
         assert_eq!(
             i32::from_le_bytes([
-                patched_bytes[2],
                 patched_bytes[3],
                 patched_bytes[4],
                 patched_bytes[5],
+                patched_bytes[6],
             ]),
             patch.new_rel32
         );
     }
 
     #[test]
-    fn callsite_patch_motion_reader_call2_disp_mod8_4() {
-        // Real 1.0.2.1 motion reader call site 2: 0x030A_433B (disp_mod8 = 4, rel32 = 0x021C4550 -> 0x0526_8890)
-        let base: usize = 0x0000_7FF6_0000_0000;
-        let call_addr = base + RVA_MOTION_READER_CALL2;
-        assert_eq!((call_addr + 1) & 7, 4);
-        let qword_addr = (call_addr + 1) & !7;
-        assert_eq!(qword_addr, base + 0x030A_4338);
+    fn move_range_matching_and_header_sanity() {
+        let ranges = [
+            MoveRange {
+                base: 0x1000_0000,
+                end: 0x1000_0080,
+                owner: OWNER_PED,
+                buf_idx: 1,
+            },
+            MoveRange {
+                base: 0x2000_0000,
+                end: 0x2000_0040,
+                owner: OWNER_VEH,
+                buf_idx: 2,
+            },
+        ];
 
-        let orig_bytes: [u8; 8] = SIG_MOTION_READER_CALL2[0x0D..0x15].try_into().unwrap();
-        assert_eq!(orig_bytes, [0x48, 0x89, 0xF1, 0xE8, 0x50, 0x45, 0x1C, 0x02]);
-        let orig_qword = u64::from_le_bytes(orig_bytes);
-        let stub_addr = base - 0x0010_0000;
+        assert_eq!(match_move_range(0, &ranges), None);
+        assert_eq!(match_move_range(0x0FFF_FFFF, &ranges), None);
+        assert_eq!(match_move_range(0x1000_0000, &ranges), Some((OWNER_PED, 1)));
+        assert_eq!(match_move_range(0x1000_006C, &ranges), Some((OWNER_PED, 1))); // +0x14 == end
+        assert_eq!(match_move_range(0x1000_006D, &ranges), None); // +0x14 exceeds end
+        assert_eq!(match_move_range(0x2000_0010, &ranges), Some((OWNER_VEH, 2)));
+        assert_eq!(match_move_range(0x3000_0000, &ranges), None);
 
-        let patch = compute_callsite_patch(call_addr, orig_qword, stub_addr).unwrap();
-        assert_eq!(patch.qword_addr, qword_addr);
-        assert_eq!(patch.disp_mod8, 4);
-        assert_eq!(patch.orig_rel32, 0x021C_4550);
-        assert!(verify_call_target(
-            call_addr,
-            patch.orig_rel32,
-            base + RVA_MOTION_READER
-        ));
-        assert!(verify_call_target(call_addr, patch.new_rel32, stub_addr));
-
-        // Surrounding bytes (0..4) must stay untouched!
-        let patched_bytes = patch.patched_qword.to_le_bytes();
-        assert_eq!(&patched_bytes[0..4], &orig_bytes[0..4]);
-        assert_eq!(
-            i32::from_le_bytes([
-                patched_bytes[4],
-                patched_bytes[5],
-                patched_bytes[6],
-                patched_bytes[7],
-            ]),
-            patch.new_rel32
-        );
+        assert!(is_sane_buf_header(MoveBufferHeader {
+            base: 0x1000_0000,
+            count: 4,
+            used: 0x40,
+            cap: 0x80,
+        }));
+        assert!(!is_sane_buf_header(MoveBufferHeader {
+            base: 0,
+            count: 0,
+            used: 0,
+            cap: 0x80,
+        }));
+        assert!(!is_sane_buf_header(MoveBufferHeader {
+            base: 0x1000_0000,
+            count: 1,
+            used: 0x90,
+            cap: 0x80,
+        }));
+        assert!(!is_sane_buf_header(MoveBufferHeader {
+            base: 0x1000_0000,
+            count: 1,
+            used: 0,
+            cap: 0,
+        }));
     }
 
     #[test]
@@ -2095,10 +2319,11 @@ mod tests {
 
         let mut dump = MoveDumpBuffer::new();
         let walked = walk_mv_param_buffer_with(
+            OWNER_PED,
             1,
             hdr,
             |a, o| read_mem(&mem, a, o),
-            |idx, hash, val| dump.record_signal(idx, hash, val),
+            |owner, idx, hash, val| dump.record_signal(owner, idx, hash, val, SignalSource::Buffer),
         );
         assert_eq!(walked, 4);
         assert_eq!(dump.signal_count, 2);
@@ -2107,9 +2332,12 @@ mod tests {
             dump.signals[0],
             MoveSignalEntry {
                 hash: 0x1111_2222,
+                owner: OWNER_PED,
                 buf_idx: 1,
                 active: true,
                 hits: 1,
+                buf_hits: 1,
+                hook_hits: 0,
                 min: 1.25,
                 max: 1.25,
                 last: 1.25,
@@ -2119,135 +2347,130 @@ mod tests {
             dump.signals[1],
             MoveSignalEntry {
                 hash: 0x3333_4444,
+                owner: OWNER_PED,
                 buf_idx: 1,
                 active: true,
                 hits: 1,
+                buf_hits: 1,
+                hook_hits: 0,
                 min: -0.50,
                 max: -0.50,
                 last: -0.50,
             }
         );
 
-        // Second pass with updated float values accumulates min/max/last/hits cleanly.
-        write_entry(&mut mem, 0x24, 0x1111_2222, 0x14, MV_PARAM_TYPE_FLOAT, 0.25);
-        let walked2 = walk_mv_param_buffer_with(
-            1,
-            hdr,
-            |a, o| read_mem(&mem, a, o),
-            |idx, hash, val| dump.record_signal(idx, hash, val),
-        );
-        assert_eq!(walked2, 4);
+        // Hook hit with the same (owner, hash) merges cleanly and tracks buf_hits vs hook_hits.
+        dump.record_signal(OWNER_PED, 1, 0x1111_2222, 0.25, SignalSource::Hook);
         assert_eq!(dump.signal_count, 2);
         assert_eq!(dump.signals[0].hits, 2);
+        assert_eq!(dump.signals[0].buf_hits, 1);
+        assert_eq!(dump.signals[0].hook_hits, 1);
         assert_eq!(dump.signals[0].min, 0.25);
         assert_eq!(dump.signals[0].max, 1.25);
         assert_eq!(dump.signals[0].last, 0.25);
 
-        // Same hash in a different buffer gets its own slot.
+        // Same hash on a different owner (veh vs ped) gets its own slot.
         walk_mv_param_buffer_with(
+            OWNER_VEH,
             2,
             hdr,
             |a, o| read_mem(&mem, a, o),
-            |idx, hash, val| dump.record_signal(idx, hash, val),
+            |owner, idx, hash, val| dump.record_signal(owner, idx, hash, val, SignalSource::Buffer),
         );
         assert_eq!(dump.signal_count, 4);
 
         // Safety guards: zero base, empty used, used > cap, and invalid stride < 0x10.
         assert_eq!(
             walk_mv_param_buffer_with(
+                OWNER_PED,
                 0,
                 MoveBufferHeader { base: 0, count: 1, used: 0x14, cap: 0x40 },
                 |a, o| read_mem(&mem, a, o),
-                |_, _, _| panic!("should not emit"),
+                |_, _, _, _| panic!("should not emit"),
             ),
             0
         );
         assert_eq!(
             walk_mv_param_buffer_with(
+                OWNER_PED,
                 0,
                 MoveBufferHeader { base: BASE, count: 0, used: 0, cap: 0x40 },
                 |a, o| read_mem(&mem, a, o),
-                |_, _, _| panic!("should not emit"),
+                |_, _, _, _| panic!("should not emit"),
             ),
             0
         );
         assert_eq!(
             walk_mv_param_buffer_with(
+                OWNER_PED,
                 0,
                 MoveBufferHeader { base: BASE, count: 1, used: 0x90, cap: 0x80 },
                 |a, o| read_mem(&mem, a, o),
-                |_, _, _| panic!("should not emit"),
+                |_, _, _, _| panic!("should not emit"),
             ),
             0
         );
         mem[0x24 + 0x0E] = 0x08; // corrupt stride < 0x10 stops immediately
         assert_eq!(
             walk_mv_param_buffer_with(
+                OWNER_PED,
                 0,
                 hdr,
                 |a, o| read_mem(&mem, a, o),
-                |_, _, _| panic!("should not emit"),
+                |_, _, _, _| panic!("should not emit"),
             ),
             0
         );
 
         // Table overflow increments signal_overflow without panicking or overwriting.
         for i in 0..(MAX_MOVE_SIGNALS + 5) {
-            dump.record_signal(0, i as u32, i as f32);
+            dump.record_signal(OWNER_PED, 0, i as u32, i as f32, SignalSource::Hook);
         }
         assert_eq!(dump.signal_count, MAX_MOVE_SIGNALS);
         assert_eq!(dump.signal_overflow, 9);
 
-        // Formatting and reset work cleanly without panicking.
+        // Formatting sorts signals by hits descending and formats slots cleanly.
         dump.reset();
-        assert!(!dump.schema_captured);
+        assert_eq!(dump.slot_count, 0);
         assert_eq!(dump.signal_count, 0);
         assert_eq!(dump.signal_overflow, 0);
-        dump.schema_captured = true;
-        dump.ctrl_addr = 0x1000;
         dump.ped_id = 0x42;
-        dump.schema_addr = 0x2000;
-        dump.player_addr = 0x3000;
-        dump.float_entries_addr = 0x4000;
-        dump.int_entries_addr = 0x5000;
-        dump.float_vals_addr = 0x6000;
-        dump.float_total = 1;
-        dump.float_captured = 1;
-        dump.float_bindings[0] = FloatBinding {
-            move_hash: 0xAAAA_BBBB,
-            bb_key: BB_KEY_BIKE_PEDAL_RATE,
-            scope: 1,
-            in_min: 0.0,
-            in_max: 2.0,
-            slew: 10.0,
-            remap: 1,
-            out_min: 0.0,
-            out_max: 1.0,
-            flags: 0x0A,
-            val: 0.75,
+        dump.veh_id = 0x99;
+        dump.ped_mgr_addr = 0x1000_0000;
+        dump.veh_mgr_addr = 0x2000_0000;
+        dump.slot_count = 1;
+        dump.slots[0] = MoveSlotInfo {
+            owner: OWNER_PED,
+            slot: 2,
+            raw_ptr: 0x3000_0000,
+            player: 0x3000_0100,
+            indirect: true,
+            buf_headers: [
+                MoveBufferHeader {
+                    base: BASE,
+                    count: 1,
+                    used: 0x14,
+                    cap: CAP as u16,
+                },
+                MoveBufferHeader::default(),
+                MoveBufferHeader::default(),
+            ],
         };
-        dump.int_total = 1;
-        dump.int_captured = 1;
-        dump.int_bindings[0] = IntBinding {
-            move_hash: 0xCCCC_DDDD,
-            bb_key: BB_KEY_BIKE_PEDAL_STATE,
-            scope: 2,
-            flags: 0x8000,
-        };
-        dump.buf_headers[0] = MoveBufferHeader {
-            base: BASE,
-            count: 1,
-            used: 0x14,
-            cap: CAP as u16,
-        };
-        dump.record_signal(0, 0x1111_2222, 0.5);
+        dump.range_count = 1;
         dump.capture_hits = 7;
+        dump.hook_match_hits = 3;
+        dump.hook_total_hits = 42;
+        dump.record_signal(OWNER_PED, 0, 0xAAAA_1111, 0.5, SignalSource::Buffer);
+        dump.record_signal(OWNER_VEH, 1, 0xBBBB_2222, 1.0, SignalSource::Hook);
+        dump.record_signal(OWNER_VEH, 1, 0xBBBB_2222, 2.0, SignalSource::Hook);
         let lines = format_move_dump_lines(&dump);
         assert_eq!(lines.len(), 4);
         assert!(lines[0].starts_with("GTBikeVI [MOVE-DUMP] summary hits=7"));
-        assert!(lines[1].contains("bb=0xFD3C3275"));
-        assert!(lines[2].contains("bb=0x42DA9210"));
-        assert!(lines[3].contains("hash=0x11112222"));
+        assert!(lines[0].contains("if_match=3 if_total=42"));
+        assert!(lines[1].contains("owner=ped idx=2"));
+        assert!(lines[2].contains("hash=0xBBBB2222 owner=veh"));
+        assert!(lines[2].contains("hits=2 (b=0,h=2)"));
+        assert!(lines[3].contains("hash=0xAAAA1111 owner=ped"));
     }
 
     #[test]
@@ -2270,9 +2493,10 @@ mod tests {
         assert_eq!(SIG_BIKE_PEDAL_CTOR.len(), 36);
         assert_eq!(SIG_BIKE_STATE_SET.len(), 28);
         assert_eq!(SIG_BIKE_STATE_CALLSITE.len(), 24);
-        assert_eq!(SIG_MOTION_READER.len(), 28);
-        assert_eq!(SIG_MOTION_READER_CALL1.len(), 24);
-        assert_eq!(SIG_MOTION_READER_CALL2.len(), 24);
+        assert_eq!(SIG_ACTION_DIRTY_COMP.len(), 28);
+        assert_eq!(SIG_MOVE_MGR.len(), 24);
+        assert_eq!(SIG_GET_MOVE_SLOT.len(), 28);
+        assert_eq!(SIG_INSERT_FLOAT_HASH_CALL.len(), 24);
 
         // Verify constructor embeds BB_KEY_BIKE_PEDAL_RATE and RVA_BIKE_PEDAL_RATE_VTABLE
         assert_eq!(
@@ -2285,11 +2509,10 @@ mod tests {
             RVA_BIKE_PEDAL_RATE_VTABLE as i128
         );
 
-        // Verify call-site signatures actually have 0xE8 at their call offsets
+        // Verify all 3 hooked call-site signatures actually have 0xE8 at their call offsets
         assert_eq!(SIG_SIGNAL_RUNNER_FLUSH[SIGNAL_RUNNER_FLUSH_CALL_OFF], 0xE8);
         assert_eq!(SIG_BIKE_STATE_CALLSITE[BIKE_STATE_CALL_OFF], 0xE8);
-        assert_eq!(SIG_MOTION_READER_CALL1[MOTION_READER_CALL1_OFF], 0xE8);
-        assert_eq!(SIG_MOTION_READER_CALL2[MOTION_READER_CALL2_OFF], 0xE8);
+        assert_eq!(SIG_INSERT_FLOAT_HASH_CALL[INSERT_FLOAT_CALL_OFF], 0xE8);
     }
 
     #[test]

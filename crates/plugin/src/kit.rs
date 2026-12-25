@@ -73,22 +73,17 @@ pub struct KitPiece {
     pub pack: u32,
 }
 
-// Male cycling kit pieces (MIT Kerosene MetaPed hashes).
-pub const MALE_KIT_PIECES: [KitPiece; 4] = [
+// Male cycling kit pieces (default pack 0x44E2_1C90: live-verified Cycle Helmet 2 + SP catalog BMX top + gloves).
+pub const MALE_KIT_PIECES: [KitPiece; 3] = [
     KitPiece {
         name: "Cycle Helmet 2",
         item: 0xA045_E3CF,
         pack: 0x44E2_1C90,
     },
     KitPiece {
-        name: "Sports T-Shirt 1",
-        item: 0xCCFC_A662,
+        name: "Tuff BMX T-Shirt",
+        item: 0xEB8B_177F,
         pack: 0x44E2_1C90,
-    },
-    KitPiece {
-        name: "Sports Shorts 1",
-        item: 0x8108_C6E5,
-        pack: 0x0CA9_532A,
     },
     KitPiece {
         name: "Casual Gloves 3",
@@ -125,30 +120,16 @@ pub fn kit_keys_for_ped(
     is_male: bool,
     key_byte8: u8,
     key_byte9: u8,
-) -> [(&'static str, [u8; 12]); 4] {
-    let pieces = if is_male {
+) -> Vec<(&'static str, [u8; 12])> {
+    let pieces: &[KitPiece] = if is_male {
         &MALE_KIT_PIECES
     } else {
         &FEMALE_KIT_PIECES
     };
-    [
-        (
-            pieces[0].name,
-            build_metaped_key(pieces[0].item, pieces[0].pack, key_byte8, key_byte9),
-        ),
-        (
-            pieces[1].name,
-            build_metaped_key(pieces[1].item, pieces[1].pack, key_byte8, key_byte9),
-        ),
-        (
-            pieces[2].name,
-            build_metaped_key(pieces[2].item, pieces[2].pack, key_byte8, key_byte9),
-        ),
-        (
-            pieces[3].name,
-            build_metaped_key(pieces[3].item, pieces[3].pack, key_byte8, key_byte9),
-        ),
-    ]
+    pieces
+        .iter()
+        .map(|p| (p.name, build_metaped_key(p.item, p.pack, key_byte8, key_byte9)))
+        .collect()
 }
 
 #[inline]
@@ -589,20 +570,17 @@ mod tests {
     #[test]
     fn metaped_key_packing_uses_1021_trailer() {
         let male = kit_keys_for_ped(true, DEFAULT_KEY_BYTE8, DEFAULT_KEY_BYTE9);
+        assert_eq!(male.len(), 3);
         assert_eq!(
             male[0].1,
             [0xCF, 0xE3, 0x45, 0xA0, 0x90, 0x1C, 0xE2, 0x44, 0x01, 0x04, 0x0F, 0xFF]
         );
         assert_eq!(
             male[1].1,
-            [0x62, 0xA6, 0xFC, 0xCC, 0x90, 0x1C, 0xE2, 0x44, 0x01, 0x04, 0x0F, 0xFF]
+            [0x7F, 0x17, 0x8B, 0xEB, 0x90, 0x1C, 0xE2, 0x44, 0x01, 0x04, 0x0F, 0xFF]
         );
         assert_eq!(
             male[2].1,
-            [0xE5, 0xC6, 0x08, 0x81, 0x2A, 0x53, 0xA9, 0x0C, 0x01, 0x04, 0x0F, 0xFF]
-        );
-        assert_eq!(
-            male[3].1,
             [0xD1, 0xFC, 0xBB, 0x90, 0x90, 0x1C, 0xE2, 0x44, 0x01, 0x04, 0x0F, 0xFF]
         );
 
