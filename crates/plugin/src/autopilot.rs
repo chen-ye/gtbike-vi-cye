@@ -351,8 +351,10 @@ pub fn compute_speed_control(inp: &SpeedControlInput) -> SpeedControlDecision {
             }
         });
         (brk, None)
-    } else if (inp.cadence_rpm > 0.0 || inp.power_w > 5.0) && applied_speed > 0.1 {
+    } else if inp.cadence_rpm > 5.0 && applied_speed > 0.1 {
         (None, Some(0.4))
+    } else if inp.cadence_rpm <= 5.0 && applied_speed > 0.1 {
+        (None, Some(0.0))
     } else {
         (None, None)
     };
@@ -1202,6 +1204,25 @@ mod tests {
         let dec = compute_speed_control(&inp);
         assert!(dec.pedal_brake.unwrap() > 0.5);
         assert!(dec.pedal_gas.is_none());
+
+        // Flywheel spindown (power > 5 W but cadence <= 5 RPM) explicitly releases ACT_GAS to 0.0.
+        inp.power_w = 25.0;
+        inp.cadence_rpm = 0.0;
+        inp.target_speed_mps = 6.0;
+        inp.actual_speed_mps = 6.0;
+        let dec = compute_speed_control(&inp);
+        assert!(dec.pedal_brake.is_none());
+        assert_eq!(dec.pedal_gas, Some(0.0));
+
+        // Deadzone edge: 5.0 RPM releases gas, 5.1 RPM applies 0.4, stopped bike sends None.
+        inp.power_w = 0.0;
+        inp.cadence_rpm = 5.0;
+        assert_eq!(compute_speed_control(&inp).pedal_gas, Some(0.0));
+        inp.cadence_rpm = 5.1;
+        assert_eq!(compute_speed_control(&inp).pedal_gas, Some(0.4));
+        inp.cadence_rpm = 0.0;
+        inp.target_speed_mps = 0.05;
+        assert_eq!(compute_speed_control(&inp).pedal_gas, None);
 
         // Route snap cache freshness guard.
         let t0 = Instant::now();

@@ -417,7 +417,6 @@ fn main() {
             0.0
         };
         let cadence_rpm = cmd_fresh.map_or(0.0, |c| c.cadence_rpm);
-        probes.tick(now, me, veh, on_bike, cadence_rpm, &mut world_env);
         world_env.tick_surface(now, veh, on_bike);
 
         let roll_deg = if on_bike {
@@ -547,6 +546,10 @@ fn main() {
             roll_deg,
             smoothed_accel,
         });
+
+        // Run probes after autopilot so cadence coasting's vehiclePedal(VH_PEDAL_GAS, 0.0, 60)
+        // is never overwritten by autopilot on the same frame.
+        probes.tick(now, me, veh, on_bike, cadence_rpm, &mut world_env);
 
         // 6. Concept B — WAHUU physical bike computer 2D HUD (records 1 Hz history even when hidden)
         let hud_visible_context =

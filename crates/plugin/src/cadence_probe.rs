@@ -14,8 +14,8 @@
 //! - `Off` (default — zero code patching, zero per-frame work)
 //! - `Observe` (4 Hz read-only pre-write telemetry on overlay + `ViceHook.log`, zero patching)
 //! - `DumpMove` (1-shot 2 s capture of ped+bike 6-phase `fwMoveNetworkPlayer` + child sub-network 5-buffer parameter sets; with `--features cadence-hooks`, also sniffs `0x04E4DFB2` float signals)
-//! - `HookCoast` (sets `bb_bool[0x0000_0003_43F8_EDCE] = 1` via `BbSetBool` `0x00264AC0` for clean zero-patch coasting; with `--features cadence-hooks`, also intercepts `0x0127BFE3`)
-//! - `HookLiveCadence` (zero-patch `rpm <= 5.0` -> `bb_bool[0x0000_0003_43F8_EDCE] = 1`, `rpm > 5.0` -> `bb_bool = 0` + `0x00320C60(ped_id, 0xFD3C3275, rate)`; with `--features cadence-hooks`, also installs flush & state hooks)
+//! - `HookCoast` (zero-patch: `vehiclePedal(VH_PEDAL_GAS, 0.0, 60)` + `bb_bool[0x0000_0003_43F8_EDCE] = 1` + `ActionDirtyComp + 0x62 = 1` pulse when `latch != 0` for instant at-speed coasting with zero braking; with `--features cadence-hooks`, also intercepts `0x0127BFE3`)
+//! - `HookLiveCadence` (zero-patch: `rpm <= 5.0` coasts via `VH_PEDAL_GAS = 0.0` + `bb_bool = 1` + `ActionDirtyComp + 0x62` pulse; `rpm > 5.0` clears `bb_bool = 0`, mutes the live `BikePedalRateRunner->count = 0` via SEH-safe bucket walk so `0x051DB2E0` stops overwriting `0xFD3C3275`, and writes `rate = clamp(rpm / 75.0, 0.25, 2.2)` via `0x00320C60`; with `--features cadence-hooks`, also installs flush & state hooks)
 //!
 //! **Feature gate:** RWX trampoline/detour patching (`VirtualAlloc`, `VirtualProtect`,
 //! `VirtualFree`, `FlushInstructionCache`, `GetCurrentProcess`) is compiled only with
@@ -26,7 +26,7 @@
 #[cfg(all(windows, not(test)))]
 use core::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-#[cfg(feature = "cadence-hooks")]
+#[cfg(all(windows, not(test)))]
 use std::sync::atomic::AtomicU8;
 #[cfg(all(windows, not(test), feature = "cadence-hooks"))]
 use std::sync::Mutex;
@@ -51,14 +51,13 @@ pub const BB_KEY_PEDAL_STATE_LATCHED: u32 = 0x779D_E490; // i32, zero-extended i
 pub const BB_KEY_COAST_BOOL: u64 = 0x0000_0003_43F8_EDCE;
 #[cfg(all(windows, not(test)))]
 pub const BB_SET_BOOL_FLAGS_COAST: u16 = 3;
-#[cfg(any(test, feature = "cadence-hooks"))]
 pub const RVA_BIKE_PEDAL_RATE_VTABLE: usize = 0x065C_7310;
 
 pub const VEHICLE_TYPE_BICYCLE: u8 = 8; // at CVehicle + 0xFA
 pub const VEH_OFF_TYPE: usize = 0xFA;
 pub const ENTITY_OFF_ID: usize = 0x9C; // u32, both CPed and CVehicle
 pub const PED_BB_COMP_OFF_BB: usize = 0x40; // CBlackboard* = comp + 0x40
-#[cfg(feature = "cadence-hooks")]
+#[cfg(all(windows, not(test)))]
 pub const ACTION_DIRTY_OFF_FLAG: usize = 0x62; // u8 dirty flag on ActionDirtyComp
 pub const VEH_CTRL_OFF_PEDAL_STATE: usize = 0xE8; // i32
 pub const VEH_CTRL_OFF_PEDAL_EFFORT: usize = 0xEC; // f32
@@ -138,8 +137,24 @@ const MOVE_DUMP_DURATION: Duration = Duration::from_secs(2);
 
 pub const LIVE_CADENCE_DEADZONE_RPM: f32 = 5.0;
 pub const LIVE_CADENCE_REF_RPM: f32 = 75.0;
-pub const LIVE_CADENCE_MIN_RATE: f32 = 0.15;
+pub const LIVE_CADENCE_MIN_RATE: f32 = 0.25;
 pub const LIVE_CADENCE_MAX_RATE: f32 = 2.2;
+
+// --- Verified 1.0.2.1 signal-runner bucket list layout ---
+pub const RVA_RUNNER_MGR_CAT_SIG: usize = 0x0032_05D2;
+pub const RVA_RUNNER_CAT_REM_SIG: usize = 0x020C_46AC;
+pub const RVA_RUNNER_MGR_PTR: usize = 0x09FE_EFC8;
+pub const RVA_RUNNER_CAT_ID: usize = 0x09A9_E970;
+pub const RUNNER_MGR_OFF_BUCKETS: usize = 0xB8;
+pub const RUNNER_BUCKET_MASK: u32 = 0x1_FFFF;
+pub const RUNNER_BUCKET_STRIDE: usize = 16;
+pub const RUNNER_CAT_ENTRY_STRIDE: usize = 0x18;
+pub const RUNNER_CAT_OFF_ID: usize = 0x10;
+pub const RUNNER_CONT_OFF_COUNT: usize = 0x34;
+pub const RUNNER_CONT_OFF_ARRAY: usize = 0x38;
+pub const RUNNER_OFF_COUNT: usize = 0x0C;
+pub const RUNNER_OFF_ENTRIES: usize = 0x10;
+pub const RUNNER_MAX_WALK: u32 = 64;
 
 const OBSERVE_INTERVAL: Duration = Duration::from_millis(250); // 4 Hz
 #[cfg(all(windows, not(test), feature = "cadence-hooks"))]
@@ -259,6 +274,18 @@ pub const SIG_ACTION_DIRTY_COMP: [u8; 28] = [
     0xFF, 0xFF, 0x01, 0x00, 0x0F, 0xAF, 0x0D, 0xF1, 0x7C, 0xD8, 0x05, 0x48,
 ];
 
+/// `[UNIQUE]` `0x003205D2` (`count = 1`): loads `RVA_RUNNER_MGR_PTR` (`0x09FE_EFC8`) and `RVA_RUNNER_CAT_ID` (`0x09A9_E970`).
+pub const SIG_RUNNER_MGR_CAT: [u8; 24] = [
+    0x48, 0x8B, 0x05, 0xEF, 0xE9, 0xCC, 0x09, 0x44, 0x8B, 0x0D, 0x90, 0xE3, 0x77, 0x09, 0x49, 0x89,
+    0xF0, 0x48, 0x8B, 0x49, 0x10, 0x8B, 0x91, 0x9C,
+];
+
+/// `[UNIQUE]` `0x020C46AC` (`count = 1`): runner removal path loading `RVA_RUNNER_MGR_PTR` and `RVA_RUNNER_CAT_ID`.
+pub const SIG_RUNNER_CAT_REM: [u8; 24] = [
+    0x48, 0x8B, 0x05, 0x15, 0xA9, 0xF2, 0x07, 0x44, 0x8B, 0x0D, 0xB6, 0xA2, 0x9D, 0x07, 0x49, 0x89,
+    0xF0, 0x48, 0x8B, 0x49, 0x10, 0x8B, 0x91, 0x9C,
+];
+
 pub const RVA_MOVE_MGR: usize = 0x04D9_FA40;
 pub const SIG_MOVE_MGR: [u8; 24] = [
     0x48, 0x83, 0xEC, 0x28, 0xE8, 0x17, 0x00, 0x00, 0x00, 0x48, 0x85, 0xC0, 0x74, 0x09, 0x48, 0x8B,
@@ -299,7 +326,7 @@ type BbSetBoolFn = unsafe extern "C" fn(*mut u8, u64, *const u8, u16);
 type SignalFlushFn = unsafe extern "C" fn(*mut u8, *mut u8);
 #[cfg(feature = "cadence-hooks")]
 type BikeStateSetFn = unsafe extern "C" fn(*mut u8, u32, i32);
-#[cfg(feature = "cadence-hooks")]
+#[cfg(all(windows, not(test)))]
 type ActionDirtyCompFn = unsafe extern "C" fn(u32) -> *mut u8;
 #[cfg(all(windows, not(test)))]
 type MoveMgrFn = unsafe extern "C" fn(u32) -> *mut u8;
@@ -359,6 +386,11 @@ static COAST_BOOL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static COAST_BOOL_BASE: AtomicUsize = AtomicUsize::new(0);
 #[cfg(all(windows, not(test)))]
 static COAST_BOOL_PED_ID: AtomicU32 = AtomicU32::new(0);
+static RUNNER_MUTED: AtomicBool = AtomicBool::new(false);
+#[cfg(all(windows, not(test)))]
+static RUNNER_MUTED_BASE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(all(windows, not(test)))]
+static RUNNER_MUTED_PED_ID: AtomicU32 = AtomicU32::new(0);
 /// `0` means no rate override; otherwise `f32::to_bits()`.
 static ACTIVE_RATE_BITS: AtomicU32 = AtomicU32::new(0);
 /// `STATE_OVERRIDE_NONE` (`i32::MIN`) means no stance override.
@@ -957,7 +989,7 @@ fn verify_all_signatures(base: usize) -> Result<(), &'static str> {
     if base == 0 {
         return Err("game base is 0");
     }
-    let checks: [(&'static str, bool); 18] = [
+    let checks: [(&'static str, bool); 20] = [
         ("entity_ref", check_sig(base, RVA_ENTITY_REF, &SIG_ENTITY_REF)),
         ("veh_ref", check_sig(base, RVA_VEH_REF, &SIG_VEH_REF)),
         ("ped_blackboard", check_sig(base, RVA_PED_BLACKBOARD, &SIG_PED_BLACKBOARD)),
@@ -999,6 +1031,14 @@ fn verify_all_signatures(base: usize) -> Result<(), &'static str> {
         (
             "action_dirty_comp",
             check_sig(base, RVA_ACTION_DIRTY_COMP, &SIG_ACTION_DIRTY_COMP),
+        ),
+        (
+            "runner_mgr_cat",
+            check_sig(base, RVA_RUNNER_MGR_CAT_SIG, &SIG_RUNNER_MGR_CAT),
+        ),
+        (
+            "runner_cat_rem",
+            check_sig(base, RVA_RUNNER_CAT_REM_SIG, &SIG_RUNNER_CAT_REM),
         ),
         ("move_mgr", check_sig(base, RVA_MOVE_MGR, &SIG_MOVE_MGR)),
         ("get_move_slot", check_sig(base, RVA_GET_MOVE_SLOT, &SIG_GET_MOVE_SLOT)),
@@ -1091,7 +1131,7 @@ fn clear_global_coast_bool() -> bool {
 
 /// Atomically set `*(u8*)(ActionDirtyComp(ped_id) + 0x62) = 1` (matching `xchg byte ptr [rax+0x62], 1`)
 /// so ActionTree immediately re-evaluates the coast/pedal transition.
-#[cfg(feature = "cadence-hooks")]
+#[cfg(all(windows, not(test)))]
 fn pulse_action_dirty(base: usize, ped_id: u32) -> bool {
     if base == 0 || ped_id == 0 {
         return false;
@@ -1111,6 +1151,223 @@ fn pulse_action_dirty(base: usize, ped_id: u32) -> bool {
     }
     ACTION_DIRTY_PULSES.fetch_add(1, Ordering::Relaxed);
     true
+}
+
+#[cfg(any(not(windows), test))]
+fn pulse_action_dirty(_base: usize, _ped_id: u32) -> bool {
+    false
+}
+
+/// Pure SEH-safe walk locating the player's live `BikePedalRateRunner*` (`vtable == 0x065C_7310`,
+/// `entries[0] == 0xFD3C_3275`). Never caches pointers across ticks; validates every intermediate
+/// address with `is_sane_user_ptr` and `checked_add` so it cannot fault.
+pub fn find_bike_pedal_rate_runner_with(
+    base: usize,
+    ped_id: u32,
+    mut read: impl FnMut(usize, &mut [u8]) -> bool,
+) -> Option<usize> {
+    if base == 0 || ped_id == 0 {
+        return None;
+    }
+    let mgr_ptr_addr = base.checked_add(RVA_RUNNER_MGR_PTR)?;
+    let mgr = read_usize_with(mgr_ptr_addr, &mut read)?;
+    if !is_sane_user_ptr(mgr) {
+        return None;
+    }
+    let buckets_addr = mgr.checked_add(RUNNER_MGR_OFF_BUCKETS)?;
+    let buckets = read_usize_with(buckets_addr, &mut read)?;
+    if !is_sane_user_ptr(buckets) {
+        return None;
+    }
+    let cat_id_addr = base.checked_add(RVA_RUNNER_CAT_ID)?;
+    let cat_id = read_u32_with(cat_id_addr, &mut read)?;
+
+    let bucket_idx = (ped_id & RUNNER_BUCKET_MASK) as usize;
+    let bucket = buckets.checked_add(bucket_idx.checked_mul(RUNNER_BUCKET_STRIDE)?)?;
+    if !is_sane_user_ptr(bucket) {
+        return None;
+    }
+    let cat_count = read_u32_with(bucket.checked_add(0x04)?, &mut read)?.min(RUNNER_MAX_WALK);
+    if cat_count == 0 {
+        return None;
+    }
+    let cat_entries = read_usize_with(bucket.checked_add(0x08)?, &mut read)?;
+    if !is_sane_user_ptr(cat_entries) {
+        return None;
+    }
+    let expected_vtable = base.checked_add(RVA_BIKE_PEDAL_RATE_VTABLE)?;
+
+    for i in 0..cat_count as usize {
+        let Some(entry) = cat_entries.checked_add(i.checked_mul(RUNNER_CAT_ENTRY_STRIDE)?) else {
+            break;
+        };
+        if !is_sane_user_ptr(entry) {
+            continue;
+        }
+        let Some(entry_cat) = entry
+            .checked_add(RUNNER_CAT_OFF_ID)
+            .and_then(|a| read_u32_with(a, &mut read))
+        else {
+            continue;
+        };
+        if entry_cat != cat_id {
+            continue;
+        }
+        let Some(cont_count) = entry
+            .checked_add(0x04)
+            .and_then(|a| read_u32_with(a, &mut read))
+        else {
+            continue;
+        };
+        let cont_count = cont_count.min(RUNNER_MAX_WALK) as usize;
+        if cont_count == 0 {
+            continue;
+        }
+        let Some(containers) = entry
+            .checked_add(0x08)
+            .and_then(|a| read_usize_with(a, &mut read))
+        else {
+            continue;
+        };
+        if !is_sane_user_ptr(containers) {
+            continue;
+        }
+
+        for j in 0..cont_count {
+            let Some(cont_slot) = containers.checked_add(j.checked_mul(8)?) else {
+                break;
+            };
+            let Some(container) = read_usize_with(cont_slot, &mut read) else {
+                continue;
+            };
+            if !is_sane_user_ptr(container) {
+                continue;
+            }
+            let Some(run_count) = container
+                .checked_add(RUNNER_CONT_OFF_COUNT)
+                .and_then(|a| read_u32_with(a, &mut read))
+            else {
+                continue;
+            };
+            let run_count = run_count.min(RUNNER_MAX_WALK) as usize;
+            if run_count == 0 {
+                continue;
+            }
+            let Some(runners) = container
+                .checked_add(RUNNER_CONT_OFF_ARRAY)
+                .and_then(|a| read_usize_with(a, &mut read))
+            else {
+                continue;
+            };
+            if !is_sane_user_ptr(runners) {
+                continue;
+            }
+
+            for k in 0..run_count {
+                let Some(run_slot) = runners.checked_add(k.checked_mul(8)?) else {
+                    break;
+                };
+                let Some(runner) = read_usize_with(run_slot, &mut read) else {
+                    continue;
+                };
+                if !is_sane_user_ptr(runner) {
+                    continue;
+                }
+                if read_usize_with(runner, &mut read) != Some(expected_vtable) {
+                    continue;
+                }
+                let Some(entries) = runner
+                    .checked_add(RUNNER_OFF_ENTRIES)
+                    .and_then(|a| read_usize_with(a, &mut read))
+                else {
+                    continue;
+                };
+                if !is_sane_user_ptr(entries) {
+                    continue;
+                }
+                if read_u32_with(entries, &mut read) == Some(BB_KEY_BIKE_PEDAL_RATE) {
+                    return Some(runner);
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(all(windows, not(test)))]
+fn find_bike_pedal_rate_runner(base: usize, ped_id: u32) -> Option<usize> {
+    find_bike_pedal_rate_runner_with(base, ped_id, mem_read_slice)
+}
+
+#[cfg(all(windows, not(test)))]
+fn set_runner_count_live(base: usize, ped_id: u32, expected: Option<u32>, value: u32) -> bool {
+    let Some(runner) = find_bike_pedal_rate_runner(base, ped_id) else {
+        return false;
+    };
+    let Some(count_addr) = runner.checked_add(RUNNER_OFF_COUNT) else {
+        return false;
+    };
+    if !is_sane_user_ptr(count_addr) || (count_addr & 3) != 0 {
+        return false;
+    }
+    let Some(cur) = mem_read_u32(count_addr) else {
+        return false;
+    };
+    if let Some(want) = expected {
+        if cur != want {
+            return false;
+        }
+    }
+    if cur != value {
+        unsafe {
+            let count = &*(count_addr as *const AtomicU32);
+            count.store(value, Ordering::Release);
+        }
+    }
+    true
+}
+
+#[cfg(any(not(windows), test))]
+fn set_runner_count_live(_base: usize, _ped_id: u32, _expected: Option<u32>, _value: u32) -> bool {
+    false
+}
+
+#[cfg(all(windows, not(test)))]
+fn read_runner_count(base: usize, ped_id: u32) -> Option<u32> {
+    let runner = find_bike_pedal_rate_runner(base, ped_id)?;
+    let count_addr = runner.checked_add(RUNNER_OFF_COUNT)?;
+    if !is_sane_user_ptr(count_addr) {
+        return None;
+    }
+    mem_read_u32(count_addr)
+}
+
+#[cfg(any(not(windows), test))]
+fn read_runner_count(_base: usize, _ped_id: u32) -> Option<u32> {
+    None
+}
+
+fn read_ped_bb_latched(base: usize, ped_id: u32) -> Option<i32> {
+    let bb = get_ped_bb(base, ped_id)?;
+    let try_i: BbTryGetIntFn = unsafe { core::mem::transmute(base + RVA_BB_TRY_GET_INT) };
+    let mut latched_val = 0i32;
+    (unsafe { try_i(bb, BB_KEY_PEDAL_STATE_LATCHED as u64, &mut latched_val) } != 0)
+        .then_some(latched_val)
+}
+
+fn restore_global_runner_count() -> bool {
+    if !RUNNER_MUTED.swap(false, Ordering::AcqRel) {
+        return false;
+    }
+    #[cfg(all(windows, not(test)))]
+    {
+        let base = RUNNER_MUTED_BASE.swap(0, Ordering::AcqRel);
+        let ped_id = RUNNER_MUTED_PED_ID.swap(0, Ordering::AcqRel);
+        if base != 0 && ped_id != 0 {
+            return set_runner_count_live(base, ped_id, Some(0), 1);
+        }
+    }
+    false
 }
 
 #[cfg(all(windows, not(test), feature = "cadence-hooks"))]
@@ -1775,12 +2032,18 @@ fn ensure_hooks_installed(base: usize) -> Result<(), &'static str> {
 pub fn restore_on_unload() {
     clear_override_atomics();
     let cleared = clear_global_coast_bool();
+    let restored_runner = restore_global_runner_count();
     #[cfg(not(test))]
-    if cleared {
-        vicehook::log("GTBikeVI [CADENCE]: cleared coast bool on unload");
+    {
+        if cleared {
+            vicehook::log("GTBikeVI [CADENCE]: cleared coast bool on unload");
+        }
+        if restored_runner {
+            vicehook::log("GTBikeVI [CADENCE]: restored BikePedalRateRunner->count = 1 on unload");
+        }
     }
     #[cfg(test)]
-    let _ = cleared;
+    let _ = (cleared, restored_runner);
     #[cfg(all(windows, not(test), feature = "cadence-hooks"))]
     {
         let installed = match HOOK_STATE.lock() {
@@ -1830,6 +2093,7 @@ struct CadenceSample {
     bb_state: Option<i32>,
     bb_latched: Option<i32>,
     bb_coast_bool: Option<u8>,
+    runner_count: Option<u32>,
     ctrl_state: Option<i32>,
     effort: Option<f32>,
     f0: Option<u8>,
@@ -1940,6 +2204,9 @@ fn sample_blackboard_and_ctrl(
             s.bb_coast_bool = Some(u8::from(coast_val != 0));
         }
     }
+    if ped_id != 0 {
+        s.runner_count = read_runner_count(base, ped_id);
+    }
 
     if veh_id != 0 {
         let get_ctrl: VehControlFn = unsafe { core::mem::transmute(base + RVA_VEH_CONTROL) };
@@ -1977,6 +2244,13 @@ fn fmt_opt_u8(v: Option<u8>) -> String {
     }
 }
 
+fn fmt_opt_u32(v: Option<u32>) -> String {
+    match v {
+        Some(x) => format!("{x}"),
+        None => "-".to_string(),
+    }
+}
+
 fn format_param_value(val: ParamValue) -> String {
     match val {
         ParamValue::Float(v) => format!("{v:.4}"),
@@ -2000,12 +2274,13 @@ fn format_param_value(val: ParamValue) -> String {
 
 fn format_overlay_line(mode: CadenceProbeMode, s: &CadenceSample) -> String {
     let base = format!(
-        "CAD [{}] bb_r={} bb_s={} l={} cb={} cs={} eff={} f={}/{} vt={} rpm={:.0}",
+        "CAD [{}] bb_r={} bb_s={} l={} cb={} rm={} cs={} eff={} f={}/{} vt={} rpm={:.0}",
         mode.label(),
         fmt_opt_f32(s.bb_rate),
         fmt_opt_i32(s.bb_state),
         fmt_opt_i32(s.bb_latched),
         fmt_opt_u8(s.bb_coast_bool),
+        fmt_opt_u32(s.runner_count),
         fmt_opt_i32(s.ctrl_state),
         fmt_opt_f32(s.effort),
         fmt_opt_u8(s.f0),
@@ -2031,7 +2306,7 @@ fn format_overlay_line(mode: CadenceProbeMode, s: &CadenceSample) -> String {
 fn format_log_line(mode: CadenceProbeMode, s: &CadenceSample) -> String {
     let is_bike = u8::from(s.veh_type == Some(VEHICLE_TYPE_BICYCLE));
     format!(
-        "GTBikeVI [CADENCE] mode={} ped=0x{:X} veh=0x{:X} vt={}(bike={is_bike}) bb_rate={} bb_state={} latch={} cb={} ctrl_state={} effort={} f0/f1={}/{} rpm={:.1} fh={} ctx=0x{:X} cm={} sh={} st={}->{} dp={} if={}/{}",
+        "GTBikeVI [CADENCE] mode={} ped=0x{:X} veh=0x{:X} vt={}(bike={is_bike}) bb_rate={} bb_state={} latch={} cb={} rm={} ctrl_state={} effort={} f0/f1={}/{} rpm={:.1} fh={} ctx=0x{:X} cm={} sh={} st={}->{} dp={} if={}/{}",
         mode.label(),
         s.ped_id,
         s.veh_id,
@@ -2040,6 +2315,7 @@ fn format_log_line(mode: CadenceProbeMode, s: &CadenceSample) -> String {
         fmt_opt_i32(s.bb_state),
         fmt_opt_i32(s.bb_latched),
         fmt_opt_u8(s.bb_coast_bool),
+        fmt_opt_u32(s.runner_count),
         fmt_opt_i32(s.ctrl_state),
         fmt_opt_f32(s.effort),
         fmt_opt_u8(s.f0),
@@ -2159,6 +2435,8 @@ pub struct CadenceProbe {
     last_forced_state: Option<(i32, i32)>,
     coast_bool_active: bool,
     last_coast_ped_id: u32,
+    runner_muted: bool,
+    last_runner_ped_id: u32,
 }
 
 impl Default for CadenceProbe {
@@ -2179,6 +2457,42 @@ impl CadenceProbe {
             last_forced_state: None,
             coast_bool_active: false,
             last_coast_ped_id: 0,
+            runner_muted: false,
+            last_runner_ped_id: 0,
+        }
+    }
+
+    fn restore_runner_count(&mut self, base: usize) {
+        if self.runner_muted {
+            if base != 0 && self.last_runner_ped_id != 0 {
+                let _ = set_runner_count_live(base, self.last_runner_ped_id, Some(0), 1);
+            }
+            self.runner_muted = false;
+            self.last_runner_ped_id = 0;
+        }
+        RUNNER_MUTED.store(false, Ordering::Release);
+        #[cfg(all(windows, not(test)))]
+        {
+            RUNNER_MUTED_BASE.store(0, Ordering::Release);
+            RUNNER_MUTED_PED_ID.store(0, Ordering::Release);
+        }
+    }
+
+    fn mute_runner_count(&mut self, base: usize, ped_id: u32) {
+        if self.runner_muted && self.last_runner_ped_id != 0 && self.last_runner_ped_id != ped_id {
+            let _ = set_runner_count_live(base, self.last_runner_ped_id, Some(0), 1);
+            self.runner_muted = false;
+            self.last_runner_ped_id = 0;
+        }
+        if set_runner_count_live(base, ped_id, None, 0) {
+            self.runner_muted = true;
+            self.last_runner_ped_id = ped_id;
+            #[cfg(all(windows, not(test)))]
+            {
+                RUNNER_MUTED_BASE.store(base, Ordering::Release);
+                RUNNER_MUTED_PED_ID.store(ped_id, Ordering::Release);
+            }
+            RUNNER_MUTED.store(true, Ordering::Release);
         }
     }
 
@@ -2227,7 +2541,7 @@ impl CadenceProbe {
         let res = verify_all_signatures(base).map(|()| base);
         match res {
             Ok(b) => vicehook::log(&format!(
-                "GTBikeVI [CADENCE]: all 18 GTA VI 1.0.2.1 signatures verified (base=0x{b:X})"
+                "GTBikeVI [CADENCE]: all 20 GTA VI 1.0.2.1 signatures verified (base=0x{b:X})"
             )),
             Err(name) => vicehook::log(&format!(
                 "GTBikeVI [CADENCE]: signature check FAILED at '{name}' (base=0x{base:X})"
@@ -2243,6 +2557,7 @@ impl CadenceProbe {
             _ => 0,
         };
         self.clear_coast_bool(verified_base);
+        self.restore_runner_count(verified_base);
         self.mode = self.mode.next();
         self.last_sample_at = None;
         self.hook_error = None;
@@ -2515,10 +2830,12 @@ impl CadenceProbe {
         match self.mode {
             CadenceProbeMode::Off | CadenceProbeMode::Observe => {
                 self.clear_coast_bool(base);
+                self.restore_runner_count(base);
                 clear_override_atomics();
             }
             CadenceProbeMode::DumpMove => {
                 self.clear_coast_bool(base);
+                self.restore_runner_count(base);
                 ACTIVE_RATE_BITS.store(0, Ordering::Release);
                 STATE_OVERRIDE.store(STATE_OVERRIDE_NONE, Ordering::Release);
                 self.tick_dump_move(base, now, refs, on_bike);
@@ -2568,14 +2885,28 @@ impl CadenceProbe {
                             }
                         }
 
-                        // Zero-patch coast gate: set `bb_bool[0x0000_0003_43F8_EDCE] = 1` when
-                        // coasting so `0x0127B980` and ActionTree run the clean 2 -> 0 transition
-                        // naturally without spamming `0x009F03F0` or touching `0x779DE490`.
+                        // Zero-patch coasting & live RPM control:
+                        // - Coasting: release ACT_GAS to 0.0 (zero Path-B braking), keep
+                        //   `bb_bool[0x0000_0003_43F8_EDCE] = 1` as belt-and-suspenders, restore
+                        //   `BikePedalRateRunner->count = 1` if muted, and pulse
+                        //   `ActionDirtyComp + 0x62 = 1` until latch settles at 0.
+                        // - Pedaling: clear `bb_bool = 0`, mute the live
+                        //   `BikePedalRateRunner->count = 0` (dtor-safe, re-walked every tick),
+                        //   and write `0xFD3C3275` via `0x00320C60`.
                         if desired_state == BIKE_STATE_COAST {
+                            self.restore_runner_count(base);
+                            #[cfg(all(windows, not(test)))]
+                            unsafe {
+                                sys::vehiclePedal(veh, crate::autopilot::VH_PEDAL_GAS, 0.0, 60);
+                            }
                             self.set_coast_bool(base, refs.ped_id, true);
+                            if read_ped_bb_latched(base, refs.ped_id) != Some(BIKE_STATE_COAST) {
+                                pulse_action_dirty(base, refs.ped_id);
+                            }
                         } else {
                             self.clear_coast_bool(base);
-                            #[cfg(all(windows, not(test), not(feature = "cadence-hooks")))]
+                            self.mute_runner_count(base, refs.ped_id);
+                            #[cfg(all(windows, not(test)))]
                             if let Some(rate) = rate_opt {
                                 let setter: SignalSetWrapperFn =
                                     unsafe { core::mem::transmute(base + RVA_SIGNAL_SET_WRAPPER) };
@@ -2584,9 +2915,11 @@ impl CadenceProbe {
                         }
                     } else {
                         self.clear_coast_bool(base);
+                        self.restore_runner_count(base);
                     }
                 } else {
                     self.clear_coast_bool(base);
+                    self.restore_runner_count(base);
                     self.last_forced_state = None;
                     clear_override_atomics();
                 }
@@ -2639,25 +2972,35 @@ mod tests {
                 }
             );
         }
-        // Very low pedaling above 5.0 RPM clamps up to 0.15
+        // Very low pedaling above 5.0 RPM clamps up to 0.25
         let tiny = compute_live_cadence_override(6.0);
         assert_eq!(tiny.state, 2);
-        assert_eq!(tiny.rate, Some(0.15));
+        assert_eq!(tiny.rate, Some(0.25));
+
+        // 30 RPM -> 30 / 75 = 0.40
+        let slow = compute_live_cadence_override(30.0);
+        assert_eq!(slow.state, BIKE_STATE_PEDAL);
+        assert!((slow.rate.unwrap() - 0.4).abs() < 1e-6);
 
         // 55 RPM -> 55 / 75 = 0.7333...
         let low = compute_live_cadence_override(55.0);
         assert_eq!(low.state, BIKE_STATE_PEDAL);
         assert!((low.rate.unwrap() - (55.0 / 75.0)).abs() < 1e-6);
 
-        // 85 RPM -> 85 / 75 = 1.1333...
-        let cruise = compute_live_cadence_override(85.0);
-        assert_eq!(cruise.state, BIKE_STATE_PEDAL);
-        assert!((cruise.rate.unwrap() - (85.0 / 75.0)).abs() < 1e-6);
+        // 75 RPM -> 1.00
+        let ref_rpm = compute_live_cadence_override(75.0);
+        assert_eq!(ref_rpm.state, BIKE_STATE_PEDAL);
+        assert!((ref_rpm.rate.unwrap() - 1.0).abs() < 1e-6);
 
-        // 120 RPM -> 120 / 75 = 1.6
+        // 120 RPM -> 120 / 75 = 1.60
         let sprint = compute_live_cadence_override(120.0);
         assert_eq!(sprint.state, BIKE_STATE_PEDAL);
         assert!((sprint.rate.unwrap() - 1.6).abs() < 1e-6);
+
+        // 150 RPM -> 2.00
+        let high = compute_live_cadence_override(150.0);
+        assert_eq!(high.state, BIKE_STATE_PEDAL);
+        assert!((high.rate.unwrap() - 2.0).abs() < 1e-6);
 
         // Extreme RPM clamps to 2.2
         let max = compute_live_cadence_override(200.0);
@@ -3430,9 +3773,35 @@ mod tests {
         assert_eq!(SIG_BIKE_STATE_SET.len(), 28);
         assert_eq!(SIG_BIKE_STATE_CALLSITE.len(), 24);
         assert_eq!(SIG_ACTION_DIRTY_COMP.len(), 28);
+        assert_eq!(SIG_RUNNER_MGR_CAT.len(), 24);
+        assert_eq!(SIG_RUNNER_CAT_REM.len(), 24);
         assert_eq!(SIG_MOVE_MGR.len(), 24);
         assert_eq!(SIG_GET_MOVE_SLOT.len(), 28);
         assert_eq!(SIG_INSERT_FLOAT_HASH_CALL.len(), 24);
+
+        // Verify SIG_RUNNER_MGR_CAT embeds RVA_RUNNER_MGR_PTR and RVA_RUNNER_CAT_ID (rip + disp32)
+        let mgr_disp = i32::from_le_bytes(SIG_RUNNER_MGR_CAT[3..7].try_into().unwrap());
+        assert_eq!(
+            (RVA_RUNNER_MGR_CAT_SIG + 7) as i128 + mgr_disp as i128,
+            RVA_RUNNER_MGR_PTR as i128
+        );
+        let cat_disp = i32::from_le_bytes(SIG_RUNNER_MGR_CAT[10..14].try_into().unwrap());
+        assert_eq!(
+            (RVA_RUNNER_MGR_CAT_SIG + 14) as i128 + cat_disp as i128,
+            RVA_RUNNER_CAT_ID as i128
+        );
+
+        // Verify SIG_RUNNER_CAT_REM independently resolves the same globals
+        let mgr_disp2 = i32::from_le_bytes(SIG_RUNNER_CAT_REM[3..7].try_into().unwrap());
+        assert_eq!(
+            (RVA_RUNNER_CAT_REM_SIG + 7) as i128 + mgr_disp2 as i128,
+            RVA_RUNNER_MGR_PTR as i128
+        );
+        let cat_disp2 = i32::from_le_bytes(SIG_RUNNER_CAT_REM[10..14].try_into().unwrap());
+        assert_eq!(
+            (RVA_RUNNER_CAT_REM_SIG + 14) as i128 + cat_disp2 as i128,
+            RVA_RUNNER_CAT_ID as i128
+        );
 
         // Verify constructor embeds BB_KEY_BIKE_PEDAL_RATE and RVA_BIKE_PEDAL_RATE_VTABLE
         assert_eq!(
@@ -3473,6 +3842,7 @@ mod tests {
             bb_state: Some(2),
             bb_latched: Some(2),
             bb_coast_bool: Some(1),
+            runner_count: Some(0),
             ctrl_state: Some(0),
             effort: Some(0.5),
             f0: Some(1),
@@ -3483,8 +3853,206 @@ mod tests {
         let log = format_log_line(CadenceProbeMode::HookCoast, &s);
         assert!(log.contains("latch=2"));
         assert!(log.contains("cb=1"));
+        assert!(log.contains("rm=0"));
         let ovr = format_overlay_line(CadenceProbeMode::HookCoast, &s);
         assert!(ovr.contains("l=2"));
         assert!(ovr.contains("cb=1"));
+        assert!(ovr.contains("rm=0"));
+    }
+
+    #[test]
+    fn find_bike_pedal_rate_runner_walks_and_guards() {
+        const BASE: usize = 0x0000_7FF6_0000_0000;
+        const MGR: usize = 0x0000_0001_0000_0000;
+        const BUCKETS: usize = 0x0000_0001_1000_0000;
+        const CAT_ID: u32 = 0x0000_002A;
+        const PED_ID: u32 = 0x0002_0003; // masked with 0x1FFFF -> bucket 3
+        const BUCKET_ADDR: usize = BUCKETS + 3 * RUNNER_BUCKET_STRIDE;
+        const CAT_ENTRIES: usize = 0x0000_0001_2000_0000;
+        const CONTAINERS: usize = 0x0000_0001_3000_0000;
+        const CONT_OK: usize = 0x0000_0001_4000_0000;
+        const RUNNERS: usize = 0x0000_0001_5000_0000;
+        const RUN_BAD_VT: usize = 0x0000_0001_6000_0000;
+        const RUN_BAD_HASH: usize = 0x0000_0001_6000_0100;
+        const RUN_OK: usize = 0x0000_0001_6000_0200;
+        const ENTRIES_BAD: usize = 0x0000_0001_7000_0000;
+        const ENTRIES_OK: usize = 0x0000_0001_7000_0100;
+
+        let set_u32 = |buf: &mut [u8], off: usize, v: u32| {
+            buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+        };
+        let set_u64 = |buf: &mut [u8], off: usize, v: u64| {
+            buf[off..off + 8].copy_from_slice(&v.to_le_bytes());
+        };
+
+        let mut mgr_ptr = [0u8; 8];
+        set_u64(&mut mgr_ptr, 0, MGR as u64);
+        let mut cat_id_bytes = [0u8; 4];
+        set_u32(&mut cat_id_bytes, 0, CAT_ID);
+        let mut mgr = [0u8; 0xC0];
+        set_u64(&mut mgr, RUNNER_MGR_OFF_BUCKETS, BUCKETS as u64);
+
+        let mut bucket = [0u8; 16];
+        set_u32(&mut bucket, 0x04, 2);
+        set_u64(&mut bucket, 0x08, CAT_ENTRIES as u64);
+
+        let mut cat_entries = [0u8; 0x30];
+        // entry 0: wrong cat_id -> skipped
+        set_u32(&mut cat_entries, 0x04, 1);
+        set_u64(&mut cat_entries, 0x08, CONTAINERS as u64);
+        set_u32(&mut cat_entries, RUNNER_CAT_OFF_ID, CAT_ID + 1);
+        // entry 1: matching cat_id
+        set_u32(&mut cat_entries, 0x18 + 0x04, 1);
+        set_u64(&mut cat_entries, 0x18 + 0x08, CONTAINERS as u64);
+        set_u32(&mut cat_entries, 0x18 + RUNNER_CAT_OFF_ID, CAT_ID);
+
+        let mut containers = [0u8; 8];
+        set_u64(&mut containers, 0, CONT_OK as u64);
+
+        let mut cont_ok = [0u8; 0x40];
+        set_u32(&mut cont_ok, RUNNER_CONT_OFF_COUNT, 3);
+        set_u64(&mut cont_ok, RUNNER_CONT_OFF_ARRAY, RUNNERS as u64);
+
+        let mut runners = [0u8; 24];
+        set_u64(&mut runners, 0, RUN_BAD_VT as u64);
+        set_u64(&mut runners, 8, RUN_BAD_HASH as u64);
+        set_u64(&mut runners, 16, RUN_OK as u64);
+
+        let expected_vt = (BASE + RVA_BIKE_PEDAL_RATE_VTABLE) as u64;
+        let mut run_bad_vt = [0u8; 0x18];
+        set_u64(&mut run_bad_vt, 0, expected_vt + 8);
+        set_u64(&mut run_bad_vt, RUNNER_OFF_ENTRIES, ENTRIES_OK as u64);
+
+        let mut run_bad_hash = [0u8; 0x18];
+        set_u64(&mut run_bad_hash, 0, expected_vt);
+        set_u64(&mut run_bad_hash, RUNNER_OFF_ENTRIES, ENTRIES_BAD as u64);
+
+        let mut run_ok = [0u8; 0x18];
+        set_u64(&mut run_ok, 0, expected_vt);
+        set_u32(&mut run_ok, RUNNER_OFF_COUNT, 1);
+        set_u64(&mut run_ok, RUNNER_OFF_ENTRIES, ENTRIES_OK as u64);
+
+        let mut entries_bad = [0u8; 4];
+        set_u32(&mut entries_bad, 0, 0xDEAD_BEEF);
+        let mut entries_ok = [0u8; 4];
+        set_u32(&mut entries_ok, 0, BB_KEY_BIKE_PEDAL_RATE);
+
+        let make_regions =
+            |b: &[u8], c: &[u8], r0: &[u8], r2: &[u8], e1: &[u8]| -> Vec<(usize, Vec<u8>)> {
+                vec![
+                    (BASE + RVA_RUNNER_MGR_PTR, mgr_ptr.to_vec()),
+                    (BASE + RVA_RUNNER_CAT_ID, cat_id_bytes.to_vec()),
+                    (MGR, mgr.to_vec()),
+                    (BUCKET_ADDR, b.to_vec()),
+                    (CAT_ENTRIES, c.to_vec()),
+                    (CONTAINERS, containers.to_vec()),
+                    (CONT_OK, cont_ok.to_vec()),
+                    (RUNNERS, runners.to_vec()),
+                    (RUN_BAD_VT, r0.to_vec()),
+                    (RUN_BAD_HASH, run_bad_hash.to_vec()),
+                    (RUN_OK, r2.to_vec()),
+                    (ENTRIES_BAD, entries_bad.to_vec()),
+                    (ENTRIES_OK, e1.to_vec()),
+                ]
+            };
+
+        let read_vec = |regions: &[(usize, Vec<u8>)], addr: usize, out: &mut [u8]| -> bool {
+            for (start, data) in regions {
+                if let Some(rel) = addr.checked_sub(*start) {
+                    if rel + out.len() <= data.len() {
+                        out.copy_from_slice(&data[rel..rel + out.len()]);
+                        return true;
+                    }
+                }
+            }
+            false
+        };
+
+        // Valid chain skips bad vtable and bad entries[0] hash to find RUN_OK.
+        let regions = make_regions(&bucket, &cat_entries, &run_bad_vt, &run_ok, &entries_ok);
+        assert_eq!(
+            find_bike_pedal_rate_runner_with(BASE, PED_ID, |a, o| read_vec(&regions, a, o)),
+            Some(RUN_OK)
+        );
+
+        // Zero base or zero ped_id returns None.
+        assert_eq!(
+            find_bike_pedal_rate_runner_with(0, PED_ID, |a, o| read_vec(&regions, a, o)),
+            None
+        );
+        assert_eq!(
+            find_bike_pedal_rate_runner_with(BASE, 0, |a, o| read_vec(&regions, a, o)),
+            None
+        );
+
+        // Wrong entries[0] hash on RUN_OK returns None.
+        let mut wrong_entries = [0u8; 4];
+        set_u32(&mut wrong_entries, 0, 0x1234_5678);
+        let regions_bad_hash =
+            make_regions(&bucket, &cat_entries, &run_bad_vt, &run_ok, &wrong_entries);
+        assert_eq!(
+            find_bike_pedal_rate_runner_with(BASE, PED_ID, |a, o| read_vec(&regions_bad_hash, a, o)),
+            None
+        );
+
+        // Empty bucket returns None.
+        let mut empty_bucket = [0u8; 16];
+        set_u32(&mut empty_bucket, 0x04, 0);
+        set_u64(&mut empty_bucket, 0x08, CAT_ENTRIES as u64);
+        let regions_empty =
+            make_regions(&empty_bucket, &cat_entries, &run_bad_vt, &run_ok, &entries_ok);
+        assert_eq!(
+            find_bike_pedal_rate_runner_with(BASE, PED_ID, |a, o| read_vec(&regions_empty, a, o)),
+            None
+        );
+
+        // Oversized count is clamped to RUNNER_MAX_WALK (still finds RUN_OK safely without OOB panic).
+        let mut huge_bucket = [0u8; 16];
+        set_u32(&mut huge_bucket, 0x04, 999_999);
+        set_u64(&mut huge_bucket, 0x08, CAT_ENTRIES as u64);
+        let regions_huge =
+            make_regions(&huge_bucket, &cat_entries, &run_bad_vt, &run_ok, &entries_ok);
+        assert_eq!(
+            find_bike_pedal_rate_runner_with(BASE, PED_ID, |a, o| read_vec(&regions_huge, a, o)),
+            Some(RUN_OK)
+        );
+
+        // Non-sane pointers return None cleanly.
+        let mut bad_mgr_ptr = [0u8; 8];
+        set_u64(&mut bad_mgr_ptr, 0, 0x0042);
+        assert_eq!(
+            find_bike_pedal_rate_runner_with(BASE, PED_ID, |a, o| {
+                if a == BASE + RVA_RUNNER_MGR_PTR && o.len() == 8 {
+                    o.copy_from_slice(&bad_mgr_ptr);
+                    true
+                } else {
+                    false
+                }
+            }),
+            None
+        );
+        let mut bad_cat_ptr_bucket = [0u8; 16];
+        set_u32(&mut bad_cat_ptr_bucket, 0x04, 1);
+        set_u64(&mut bad_cat_ptr_bucket, 0x08, 0xFFFF_FFFF_FFFF_F000);
+        let regions_bad_ptr = make_regions(
+            &bad_cat_ptr_bucket,
+            &cat_entries,
+            &run_bad_vt,
+            &run_ok,
+            &entries_ok,
+        );
+        assert_eq!(
+            find_bike_pedal_rate_runner_with(BASE, PED_ID, |a, o| read_vec(&regions_bad_ptr, a, o)),
+            None
+        );
+
+        // Wrong vtable on all runners returns None.
+        let mut bad_run_ok = run_ok;
+        set_u64(&mut bad_run_ok, 0, expected_vt + 0x10);
+        let regions_bad_vt = make_regions(&bucket, &cat_entries, &run_bad_vt, &bad_run_ok, &entries_ok);
+        assert_eq!(
+            find_bike_pedal_rate_runner_with(BASE, PED_ID, |a, o| read_vec(&regions_bad_vt, a, o)),
+            None
+        );
     }
 }
