@@ -7,9 +7,9 @@ import {
   SVG_WORLD_DEFAULT,
   extractSvgRegionLabels,
   gtaHeadingToBearing,
-  landmarkCategoryColor,
   ringsToSvgPath,
 } from './map-common.js';
+import { landmarkIconId, renderPoiIconParts } from './map-icons.js';
 import {
   ANCHOR_CLUSTER_THRESHOLD,
   ROAD_LAYER_SPECS,
@@ -141,6 +141,7 @@ export function buildSvgRoadPaths(roadsData, theme) {
  *   trail: RoutePoint[];
  *   svgRubberBand: RoutePoint[];
  *   svgLineHover: { x: number; y: number } | null;
+ *   hoverRouteSample?: { x: number; y: number } | null;
  *   reverseRoute: boolean;
  *   focusedAnchorIdx: number | null;
  *   interaction: MapInteraction;
@@ -175,6 +176,7 @@ export function renderSvgFallbackMap(params) {
     trail,
     svgRubberBand,
     svgLineHover,
+    hoverRouteSample = null,
     reverseRoute,
     focusedAnchorIdx,
     interaction,
@@ -232,7 +234,7 @@ export function renderSvgFallbackMap(params) {
   const waterStroke = isDay ? '#96b4c8' : '#182b40';
   const placeFill = isDay ? 'rgba(51, 65, 85, 0.78)' : 'rgba(203, 213, 225, 0.74)';
   const placeHalo = isDay ? 'rgba(244, 241, 234, 0.9)' : 'rgba(10, 14, 20, 0.9)';
-  const landmarkStroke = isDay ? '#f4f1ea' : '#0a0e14';
+  const poiScale = (pinR * 1.55) / 24;
 
   return html`
     <div
@@ -387,6 +389,23 @@ export function renderSvgFallbackMap(params) {
                   stroke-linecap="round"
                   stroke-linejoin="round"
                 />
+                ${
+                  !isEdit
+                    ? svg`
+                        <polyline
+                          class="svg-active-route-hit"
+                          points=${activePts}
+                          fill="none"
+                          stroke="transparent"
+                          stroke-width=${(scaleFactor * 16).toFixed(1)}
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          @pointermove=${params.onRouteHover}
+                          @pointerleave=${params.onRouteLeave}
+                        />
+                      `
+                    : null
+                }
               `
             : null
         }
@@ -459,6 +478,33 @@ export function renderSvgFallbackMap(params) {
                   stroke-width=${(scaleFactor * 2.2).toFixed(1)}
                   style="pointer-events: none;"
                 />
+              `
+            : null
+        }
+
+        ${
+          hoverRouteSample
+            ? svg`
+                <g
+                  class="route-hover-cursor"
+                  data-testid="svg-route-hover-cursor"
+                  style="pointer-events: none;"
+                >
+                  <circle
+                    cx=${hoverRouteSample.x.toFixed(1)}
+                    cy=${(-hoverRouteSample.y).toFixed(1)}
+                    r=${(pinR * 0.85).toFixed(1)}
+                    fill=${isDay ? 'rgba(15, 23, 42, 0.25)' : 'rgba(56, 189, 248, 0.28)'}
+                  />
+                  <circle
+                    cx=${hoverRouteSample.x.toFixed(1)}
+                    cy=${(-hoverRouteSample.y).toFixed(1)}
+                    r=${(pinR * 0.5).toFixed(1)}
+                    fill=${isDay ? '#0284c7' : '#38bdf8'}
+                    stroke=${isDay ? '#0f172a' : '#f8fafc'}
+                    stroke-width=${(scaleFactor * 2).toFixed(1)}
+                  />
+                </g>
               `
             : null
         }
@@ -536,8 +582,9 @@ export function renderSvgFallbackMap(params) {
           visibleLandmarks.length > 0
             ? svg`
                 <g class="svg-landmarks-layer" data-testid="svg-landmarks-layer">
-                  ${visibleLandmarks.map(
-                    (lm) => svg`
+                  ${visibleLandmarks.map((lm) => {
+                    const iconId = landmarkIconId(lm.category);
+                    return svg`
                       ${
                         selectedLandmarkId === lm.id
                           ? svg`
@@ -546,8 +593,8 @@ export function renderSvgFallbackMap(params) {
                                 data-testid="svg-landmark-selected-ring"
                                 cx=${lm.x.toFixed(1)}
                                 cy=${(-lm.y).toFixed(1)}
-                                r=${(pinR * 0.96).toFixed(1)}
-                                fill="none"
+                                r=${(pinR * 1.18).toFixed(1)}
+                                fill=${isDay ? 'rgba(248, 250, 252, 0.32)' : 'rgba(56, 189, 248, 0.2)'}
                                 stroke=${isDay ? '#0f172a' : '#f8fafc'}
                                 stroke-width=${(scaleFactor * 2.4).toFixed(1)}
                                 style="pointer-events: none;"
@@ -555,15 +602,11 @@ export function renderSvgFallbackMap(params) {
                             `
                           : null
                       }
-                      <circle
+                      <g
                         class="svg-landmark-dot"
                         data-testid="svg-landmark-${lm.id}"
-                        cx=${lm.x.toFixed(1)}
-                        cy=${(-lm.y).toFixed(1)}
-                        r=${(pinR * 0.56).toFixed(1)}
-                        fill=${landmarkCategoryColor(lm.category)}
-                        stroke=${landmarkStroke}
-                        stroke-width=${(scaleFactor * 1.8).toFixed(1)}
+                        data-poi-icon=${iconId}
+                        transform="translate(${lm.x.toFixed(1)}, ${(-lm.y).toFixed(1)}) scale(${poiScale.toFixed(3)}) translate(-12, -12)"
                         style="cursor: pointer;"
                         @pointerdown=${(/** @type {PointerEvent} */ e) => {
                           e.stopPropagation();
@@ -580,9 +623,10 @@ export function renderSvgFallbackMap(params) {
                         }}
                       >
                         <title>${lm.name}</title>
-                      </circle>
-                    `,
-                  )}
+                        ${renderPoiIconParts(iconId)}
+                      </g>
+                    `;
+                  })}
                 </g>
               `
             : null

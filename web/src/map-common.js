@@ -1,5 +1,8 @@
 import * as maplibregl from 'maplibre-gl';
 import { Protocol } from 'pmtiles';
+import { landmarkIconId } from './map-icons.js';
+
+export { landmarkIconId };
 
 export const MAP_BASE_ZOOM = 8;
 export const MAP_ORIGIN = [127, 127];
@@ -239,12 +242,32 @@ export const LANDMARK_CATEGORY_LABELS = Object.freeze({
   native_minigolf_venues: 'Minigolf',
 });
 
-/** 4 consolidated visual color buckets for curated scenic landmarks. */
+/** 4 consolidated visual color & icon buckets for curated scenic landmarks. */
 export const LANDMARK_COLOR_KEY = Object.freeze([
-  { key: 'scenic', label: 'Scenic', color: '#38bdf8' },
-  { key: 'curiosity', label: 'Curiosities', color: '#34d399' },
-  { key: 'culture', label: 'Arts & Culture', color: '#c084fc' },
-  { key: 'recreation', label: 'Recreation', color: '#f59e0b' },
+  {
+    key: 'scenic',
+    label: 'Scenic',
+    color: '#38bdf8',
+    icon: /** @type {import('./map-icons.js').PoiIconId} */ ('poi-landmark'),
+  },
+  {
+    key: 'curiosity',
+    label: 'Curiosities',
+    color: '#34d399',
+    icon: /** @type {import('./map-icons.js').PoiIconId} */ ('poi-curiosity'),
+  },
+  {
+    key: 'culture',
+    label: 'Arts & Culture',
+    color: '#c084fc',
+    icon: /** @type {import('./map-icons.js').PoiIconId} */ ('poi-mural'),
+  },
+  {
+    key: 'recreation',
+    label: 'Recreation',
+    color: '#f59e0b',
+    icon: /** @type {import('./map-icons.js').PoiIconId} */ ('poi-golf'),
+  },
 ]);
 
 /** @type {Readonly<Record<string, string>>} */
@@ -387,7 +410,9 @@ export function buildLandmarksGeoJson(landmarks) {
       properties: {
         id: lm.id,
         name: lm.name,
+        mapLabel: lm.name.length > 36 ? '' : lm.name,
         category: lm.category,
+        icon: landmarkIconId(lm.category),
         x: lm.x,
         y: lm.y,
         z: Number.isFinite(lm.z) ? lm.z : 0,

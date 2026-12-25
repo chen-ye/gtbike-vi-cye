@@ -7,6 +7,7 @@
 
 import { LitElement, html } from 'lit';
 import { BridgeClient } from './client.js';
+import { parseHashViewName } from './map-url-state.js';
 import { RideSessionStore } from './ride-store.js';
 import './ride-view.js';
 import './routes-view.js';
@@ -43,7 +44,7 @@ function isDesktopWebView() {
 
 /** @returns {NavTab} */
 function parseHashTab() {
-  const raw = window.location.hash.replace(/^#\/?/, '').toLowerCase();
+  const raw = parseHashViewName(window.location.hash);
   if (raw === 'routes') return 'routes';
   if (raw === 'settings' || raw === 'sensors') return 'settings';
   return 'ride';
@@ -69,6 +70,8 @@ export class GtbApp extends LitElement {
   #desktopMode = false;
   /** @type {boolean} */
   #setupDismissed = false;
+  /** @type {string} */
+  #lastRoutesHash = '#routes';
   /** @type {() => void} */
   #onBeforeUnload;
   /** @type {() => void} */
@@ -95,6 +98,9 @@ export class GtbApp extends LitElement {
     };
     /** @type {NavTab} */
     this.activeTab = parseHashTab();
+    if (this.activeTab === 'routes') {
+      this.#rememberRoutesHash();
+    }
     this.routesMounted = this.activeTab === 'routes';
     this.isDualPane = false;
     /** @type {SetupFlow} */
@@ -182,6 +188,7 @@ export class GtbApp extends LitElement {
       const tab = parseHashTab();
       this.activeTab = tab;
       if (tab === 'routes') {
+        this.#rememberRoutesHash();
         this.routesMounted = true;
       }
     };
@@ -259,6 +266,15 @@ export class GtbApp extends LitElement {
     super.disconnectedCallback();
   }
 
+  #rememberRoutesHash() {
+    const hash = window.location.hash;
+    if (parseHashViewName(hash) === 'routes') {
+      this.#lastRoutesHash = hash.startsWith('#routes')
+        ? hash
+        : `#routes${hash.includes('?') ? hash.slice(hash.indexOf('?')) : ''}`;
+    }
+  }
+
   /**
    * Navigates via URL hash state (bookmarkable, reload-safe, isolated per tab; no localStorage).
    * @param {NavTab} tab
@@ -267,7 +283,10 @@ export class GtbApp extends LitElement {
    */
   #navigate(tab, ev, scrollSelector) {
     if (ev) ev.preventDefault();
-    const targetHash = `#${tab}`;
+    if (this.activeTab === 'routes' && tab !== 'routes') {
+      this.#rememberRoutesHash();
+    }
+    const targetHash = tab === 'routes' ? this.#lastRoutesHash : `#${tab}`;
     if (window.location.hash !== targetHash) {
       window.location.hash = targetHash;
     }

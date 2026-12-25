@@ -11,8 +11,8 @@ use serde::Deserialize;
 use super::geometry::edge_length_m;
 use super::types::{
     edge_key, grid_cell, undirected_edge_key, GraphEdge, GraphNode, NodeFlags, OnewayDir,
-    RoadClass, UndirectedEdge, NO_GPS_PENALTY, REVERSE_ONEWAY_PENALTY, ROAD_CLASS_DIRT,
-    ROAD_CLASS_HIGHWAY, ROAD_CLASS_PAVED, ROAD_CLASS_RAIL, ROAD_CLASS_TUNNEL, ROAD_CLASS_WATER,
+    RoadClass, UndirectedEdge, NO_GPS_PENALTY, ROAD_CLASS_DIRT, ROAD_CLASS_HIGHWAY,
+    ROAD_CLASS_PAVED, ROAD_CLASS_RAIL, ROAD_CLASS_TUNNEL, ROAD_CLASS_WATER,
 };
 
 #[derive(Deserialize)]
@@ -222,12 +222,17 @@ impl RoadGraph {
                 }
                 let len = edge_length_m(&nodes, &shapes, u, v);
                 let cost = if no_gps { len * NO_GPS_PENALTY } else { len };
-                adj[u_idx].push(GraphEdge { to: v, cost });
+                adj[u_idx].push(GraphEdge {
+                    to: v,
+                    cost,
+                    is_reverse_oneway: false,
+                });
             }
         }
 
         // Second pass: add reverse wrong-way edges for bicycles where the opposite direction
         // does not exist in the raw graph, recording one-way orientation per undirected pair.
+        // Wrong-way penalty is applied dynamically via `RoutingOptions::oneway_penalty` in A*.
         let mut raw_oneway_edges: HashMap<u64, OnewayDir> = HashMap::new();
         for (u_idx, &(_, _, _, ref enc_edges)) in raw_nodes.iter().enumerate() {
             let u = u_idx as u32;
@@ -246,13 +251,11 @@ impl RoadGraph {
                     raw_oneway_edges.insert(undirected_edge_key(lo, hi), dir);
                     let no_gps = (enc & 1) != 0;
                     let len = edge_length_m(&nodes, &shapes, v, u);
-                    let mut mult = REVERSE_ONEWAY_PENALTY;
-                    if no_gps {
-                        mult *= NO_GPS_PENALTY;
-                    }
+                    let cost = if no_gps { len * NO_GPS_PENALTY } else { len };
                     adj[v as usize].push(GraphEdge {
                         to: u,
-                        cost: len * mult,
+                        cost,
+                        is_reverse_oneway: true,
                     });
                 }
             }

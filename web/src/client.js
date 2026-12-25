@@ -131,6 +131,20 @@
  */
 
 /**
+ * @typedef {'balanced' | 'prefer_paved' | 'prefer_dirt'} SurfacePreference
+ */
+
+/**
+ * @typedef {Object} RoutingOptions
+ * @property {SurfacePreference} surface_preference
+ * @property {number} highway_penalty
+ * @property {number} oneway_penalty
+ * @property {number} alley_penalty
+ * @property {number} backtrack_penalty
+ * @property {number} uturn_penalty_m
+ */
+
+/**
  * @typedef {Object} RouteSummary
  * @property {string} id
  * @property {string} name
@@ -162,6 +176,7 @@
  * @property {number[]} profile_samples
  * @property {RouteSurface | null} [surface]
  * @property {SurfaceSpan[]} [surface_spans]
+ * @property {RoutingOptions} [routing]
  * @property {number} created_at_unix_s
  * @property {number} updated_at_unix_s
  */
@@ -179,6 +194,7 @@
  * @property {number[]} [leg_geom_offsets]
  * @property {number[]} [unsnapped_legs]
  * @property {boolean} [snapped_to_graph]
+ * @property {RoutingOptions} [routing]
  */
 
 /**
@@ -746,13 +762,18 @@ export class BridgeClient extends EventTarget {
   /**
    * @param {RouteAnchor[]} anchors
    * @param {boolean} loopRoute
+   * @param {RoutingOptions} [routing]
    * @returns {Promise<SnappedRoute>}
    */
-  snapRoute(anchors, loopRoute) {
+  snapRoute(anchors, loopRoute, routing) {
     return this.#requestJson('/api/routes/snap', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ anchors, loop_route: loopRoute }),
+      body: JSON.stringify({
+        anchors,
+        loop_route: loopRoute,
+        ...(routing ? { routing } : {}),
+      }),
     });
   }
 
@@ -768,12 +789,16 @@ export class BridgeClient extends EventTarget {
    *   geometry?: RoutePoint[];
    *   surface?: RouteSurface | null;
    *   surface_spans?: SurfaceSpan[];
+   *   routing?: RoutingOptions;
    * }} payload
    * @returns {Promise<RouteDefinition>}
    */
   saveRoute(payload) {
-    return this.#requestJson('/api/routes', {
-      method: 'POST',
+    const id = typeof payload.id === 'string' && payload.id.trim() ? payload.id.trim() : '';
+    const url = id ? `/api/routes/${encodeURIComponent(id)}` : '/api/routes';
+    const method = id ? 'PUT' : 'POST';
+    return this.#requestJson(url, {
+      method,
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(payload),
     });

@@ -14,8 +14,8 @@ use axum::Json;
 use gtbikevi_physics::{
     build_profile_samples, compute_path_stats, decimate_to_waypoints, export_route_gpx,
     parse_gpx_points, simplify_rdp, RoadOverlayLines, RouteAnchor, RouteDefinition, RoutePoint,
-    RouteWaypoint, SurfaceBreakdown, SurfaceSpan, DEFAULT_PROFILE_SAMPLES, DEFAULT_WP_HEADING_DEG,
-    DEFAULT_WP_MAX_SPACING_M, DEFAULT_WP_MIN_SPACING_M,
+    RouteWaypoint, RoutingOptions, SurfaceBreakdown, SurfaceSpan, DEFAULT_PROFILE_SAMPLES,
+    DEFAULT_WP_HEADING_DEG, DEFAULT_WP_MAX_SPACING_M, DEFAULT_WP_MIN_SPACING_M,
 };
 use serde::{Deserialize, Serialize};
 
@@ -23,7 +23,7 @@ use crate::config::{ControlPatch, ControlState};
 use crate::map_sync::{HIGHWAY_SHIELDS_FILE, LANDMARKS_FILE, REGIONS_FILE};
 use crate::plugin_deploy::{self, PluginDeployStatus};
 use crate::routes::{
-    anchors_from_geometry, downsample_trail, snap_route_with_graph, ActiveRouteSummary,
+    anchors_from_geometry, downsample_trail, snap_route_with_graph_and_options, ActiveRouteSummary,
     MapGraphState, RouteSummary,
 };
 use crate::storage;
@@ -615,6 +615,8 @@ pub(super) struct SnapRouteBody {
     anchors: Vec<RouteAnchor>,
     #[serde(default)]
     loop_route: bool,
+    #[serde(default)]
+    routing: RoutingOptions,
 }
 
 pub(super) async fn post_snap_route(
@@ -627,8 +629,9 @@ pub(super) async fn post_snap_route(
     };
     let anchors = body.anchors;
     let loop_route = body.loop_route;
+    let routing = body.routing.sanitized();
     let snapped = tokio::task::spawn_blocking(move || {
-        snap_route_with_graph(graph, &anchors, loop_route)
+        snap_route_with_graph_and_options(graph, &anchors, loop_route, routing)
     })
     .await;
     match snapped {
@@ -667,6 +670,17 @@ pub(super) struct SaveRouteBody {
     surface: Option<SurfaceBreakdown>,
     #[serde(default)]
     surface_spans: Option<Vec<SurfaceSpan>>,
+    #[serde(default)]
+    routing: RoutingOptions,
+}
+
+pub(super) async fn put_save_route(
+    State(state): State<WebState>,
+    AxumPath(id): AxumPath<String>,
+    Json(mut body): Json<SaveRouteBody>,
+) -> impl IntoResponse {
+    body.id = Some(id);
+    post_save_route(State(state), Json(body)).await
 }
 
 pub(super) async fn post_save_route(
@@ -674,6 +688,7 @@ pub(super) async fn post_save_route(
     Json(body): Json<SaveRouteBody>,
 ) -> impl IntoResponse {
     let name = body.name.trim().to_string();
+    let routing = body.routing.sanitized();
     if name.is_empty() {
         return (
             StatusCode::BAD_REQUEST,
@@ -735,7 +750,7 @@ pub(super) async fn post_save_route(
         let anchors = body.anchors;
         let loop_route = body.loop_route;
         let snapped = match tokio::task::spawn_blocking(move || {
-            snap_route_with_graph(graph, &anchors, loop_route)
+            snap_route_with_graph_and_options(graph, &anchors, loop_route, routing)
         })
         .await
         {
@@ -806,6 +821,7 @@ pub(super) async fn post_save_route(
         profile_samples,
         surface,
         surface_spans,
+        routing,
         created_at_unix_s: existing_created_at.unwrap_or(now),
         updated_at_unix_s: now,
     };

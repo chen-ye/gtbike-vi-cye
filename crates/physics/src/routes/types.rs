@@ -14,20 +14,21 @@ pub(super) const SERVICE_ALLEY_BIAS_M: f32 = 15.0;
 pub(super) const VITERBI_K_SHORT: usize = 6;
 pub(super) const VITERBI_K_LONG: usize = 3;
 pub(super) const VITERBI_LONG_ROUTE_ANCHORS: usize = 24;
-// Strongly penalize wrong-way edges to align with GTA VI `native_ai` legal-direction routing
-// while still allowing short connectors when an anchor lands on a one-way ramp.
-pub(super) const REVERSE_ONEWAY_PENALTY: f32 = 4.5;
 pub(super) const NO_GPS_PENALTY: f32 = 3.0;
-// Penalize retracing edges traversed by the immediately preceding leg while keeping multipliers
-// >= 1.0 so the 2D Euclidean A* heuristic remains admissible.
-pub(super) const BACKTRACK_EDGE_PENALTY: f32 = 2.2;
-// Gentle penalty applied to edges from earlier legs on loop closing legs only.
-pub(super) const EARLIER_LEG_BACKTRACK_PENALTY: f32 = 1.35;
-// Penalize parking lots, garages, and alleys (when edge is not dirt) so urban routes stay on streets.
-pub(super) const SERVICE_ALLEY_PENALTY: f32 = 2.2;
 // Penalize immediate >120° U-turns leaving a leg's start node when a short alternative exists.
 pub(super) const UTURN_DOT_THRESHOLD: f32 = -0.5;
-pub(super) const UTURN_PENALTY_M: f32 = 80.0;
+pub(super) const PREFER_PAVED_DIRT_PENALTY: f32 = 2.8;
+pub(super) const PREFER_DIRT_PAVED_PENALTY: f32 = 2.6;
+pub const DEFAULT_HIGHWAY_PENALTY: f64 = 1.0;
+// Strongly penalize wrong-way edges to align with GTA VI `native_ai` legal-direction routing
+// while still allowing short connectors when an anchor lands on a one-way ramp.
+pub const DEFAULT_ONEWAY_PENALTY: f64 = 4.5;
+// Penalize parking lots, garages, and alleys (when edge is not dirt) so urban routes stay on streets.
+pub const DEFAULT_ALLEY_PENALTY: f64 = 2.2;
+// Penalize retracing edges traversed by the immediately preceding leg while keeping multipliers
+// >= 1.0 so the 2D Euclidean A* heuristic remains admissible.
+pub const DEFAULT_BACKTRACK_PENALTY: f64 = 2.2;
+pub const DEFAULT_UTURN_PENALTY_M: f64 = 80.0;
 pub(super) const DEFAULT_WAYPOINT_RADIUS_M: f32 = 20.0;
 pub(super) const DEFAULT_TURN_RADIUS_M: f32 = 16.0;
 pub const DEFAULT_WP_MIN_SPACING_M: f64 = 120.0;
@@ -278,6 +279,81 @@ pub struct RouteWaypoint {
     pub radius_m: f32,
 }
 
+/// Surface bias applied by the A* pathfinder while preserving strict heuristic admissibility.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SurfacePreference {
+    #[default]
+    Balanced,
+    PreferPaved,
+    PreferDirt,
+}
+
+/// Configurable, admissible pathfinder penalties stored on routes and accepted by `/api/routes/snap`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutingOptions {
+    pub surface_preference: SurfacePreference,
+    pub highway_penalty: f64,
+    pub oneway_penalty: f64,
+    pub alley_penalty: f64,
+    pub backtrack_penalty: f64,
+    pub uturn_penalty_m: f64,
+}
+
+impl Default for RoutingOptions {
+    fn default() -> Self {
+        Self {
+            surface_preference: SurfacePreference::Balanced,
+            highway_penalty: DEFAULT_HIGHWAY_PENALTY,
+            oneway_penalty: DEFAULT_ONEWAY_PENALTY,
+            alley_penalty: DEFAULT_ALLEY_PENALTY,
+            backtrack_penalty: DEFAULT_BACKTRACK_PENALTY,
+            uturn_penalty_m: DEFAULT_UTURN_PENALTY_M,
+        }
+    }
+}
+
+fn sanitize_range(value: f64, default: f64, min: f64, max: f64) -> f64 {
+    if value.is_finite() {
+        value.clamp(min, max)
+    } else {
+        default
+    }
+}
+
+impl RoutingOptions {
+    /// Replace non-finite values with defaults and clamp multipliers into `1.0..=10.0`
+    /// (and `uturn_penalty_m` into `0.0..=500.0`) so the 2D Euclidean A* heuristic remains
+    /// strictly admissible.
+    pub fn sanitized(self) -> Self {
+        Self {
+            surface_preference: self.surface_preference,
+            highway_penalty: sanitize_range(self.highway_penalty, DEFAULT_HIGHWAY_PENALTY, 1.0, 10.0),
+            oneway_penalty: sanitize_range(self.oneway_penalty, DEFAULT_ONEWAY_PENALTY, 1.0, 10.0),
+            alley_penalty: sanitize_range(self.alley_penalty, DEFAULT_ALLEY_PENALTY, 1.0, 10.0),
+            backtrack_penalty: sanitize_range(
+                self.backtrack_penalty,
+                DEFAULT_BACKTRACK_PENALTY,
+                1.0,
+                10.0,
+            ),
+            uturn_penalty_m: sanitize_range(
+                self.uturn_penalty_m,
+                DEFAULT_UTURN_PENALTY_M,
+                0.0,
+                500.0,
+            ),
+        }
+    }
+
+    pub fn is_default(&self) -> bool {
+        let s = self.sanitized();
+        let d = Self::default();
+        s == d
+    }
+}
+
 /// Complete persisted route definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteDefinition {
@@ -296,6 +372,8 @@ pub struct RouteDefinition {
     pub surface: SurfaceBreakdown,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub surface_spans: Vec<SurfaceSpan>,
+    #[serde(default)]
+    pub routing: RoutingOptions,
     pub created_at_unix_s: u64,
     pub updated_at_unix_s: u64,
 }
@@ -319,6 +397,8 @@ pub struct SnappedRoute {
     pub snapped_to_graph: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsnapped_legs: Vec<usize>,
+    #[serde(default)]
+    pub routing: RoutingOptions,
 }
 
 /// Candidate graph node generated from edge-polyline projection for multi-candidate snapping.
@@ -360,6 +440,7 @@ pub(super) struct GraphNode {
 pub(super) struct GraphEdge {
     pub to: u32,
     pub cost: f32,
+    pub is_reverse_oneway: bool,
 }
 
 #[derive(Debug, Clone, Copy)]

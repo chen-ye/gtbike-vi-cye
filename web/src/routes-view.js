@@ -4,11 +4,17 @@ import {
   MAP_ATTRIBUTION_TEXT,
   canUseWebGL,
   gameToLngLat,
-  landmarkCategoryColor,
   landmarkCategoryLabel,
   lngLatToGame,
   normalizeLandmarkScreenshotUrl,
 } from './map-common.js';
+import { landmarkIconId, renderPoiIconSvg } from './map-icons.js';
+import {
+  formatRoutesHash,
+  mapCameraToSvgView,
+  parseRoutesHashParams,
+  svgViewToMapCamera,
+} from './map-url-state.js';
 import { hasLiveRiderPos } from './ride-store.js';
 import {
   IDLE,
@@ -27,27 +33,36 @@ import {
   updatePan,
 } from './route-interaction.js';
 import {
+  DEFAULT_ROUTING_OPTIONS,
   DRAFT_STORAGE_KEY,
   EMPTY_DRAFT,
+  HIGHWAY_PRESETS,
   anchorGeomIndices,
   appendControlPoint,
   deriveRouteView,
   derivedSnapFromSavedRoute,
   deserializeDraft,
   draftFromSavedRoute,
+  draftGeometryKey,
   draftSnapKey,
   effectiveRoutePoints,
   enterEditMode,
   exitEditMode,
   initialViewMode,
   insertControlPoint,
+  isDefaultRoutingOptions,
   moveControlPoint,
+  normalizeRoutingOptions,
+  projectPointOntoRoute,
   removeControlPoint,
   reorderControlPoint,
+  sampleRouteAtDistance,
   serializeDraft,
   setDraftLoop,
   setDraftName,
   setDraftReverse,
+  setDraftRouting,
+  summarizeRoutingOptions,
   summarizeSurface,
   undoControlPoint,
 } from './route-model.js';
@@ -93,8 +108,10 @@ export { gameToLngLat, lngLatToGame };
  * @typedef {import('./route-model.js').RouteDraft} RouteDraft
  * @typedef {import('./route-model.js').DerivedSnap} DerivedSnap
  * @typedef {import('./route-model.js').DisplayControlPoint} DisplayControlPoint
+ * @typedef {import('./route-model.js').RouteSample} RouteSample
  * @typedef {import('./route-model.js').RouteView} RouteView
  * @typedef {import('./route-model.js').RouteViewMode} RouteViewMode
+ * @typedef {import('./client.js').RoutingOptions} RoutingOptions
  * @typedef {import('./routes-map-svg.js').SvgRoadPath} SvgRoadPath
  * @typedef {import('./routes-maplibre.js').MapEngineState} MapEngineState
  * @typedef {import('./routes-maplibre.js').RoadsOverlayState} RoadsOverlayState
@@ -102,6 +119,8 @@ export { gameToLngLat, lngLatToGame };
 
 const DELETE_CONFIRM_TIMEOUT_MS = 8000;
 const ROUTE_POINTS_COLLAPSE_THRESHOLD = 10;
+const URL_STATE_DEBOUNCE_MS = 200;
+const ROUTING_SNAP_DEBOUNCE_MS = 180;
 
 /** @returns {RouteDraft} */
 function loadPersistedDraft() {
@@ -158,8 +177,10 @@ export class GtbRoutesView extends LitElement {
     mobileSheetCollapsed: { state: true },
     viewMode: { state: true },
     showAllRoutePoints: { state: true },
+    routingOpen: { state: true },
     focusedAnchorIdx: { state: true },
     hoveredAnchorIdx: { state: true },
+    hoverRouteSample: { state: true },
     svgRubberBand: { state: true },
     svgLineHover: { state: true },
     roadsData: { state: true },
@@ -208,6 +229,21 @@ export class GtbRoutesView extends LitElement {
   #deleteTimer = null;
   /** @type {number | null} */
   #mapSyncPollTimer = null;
+  /** @type {number | null} */
+  #urlSyncTimer = null;
+  /** @type {number | null} */
+  #routingSnapTimer = null;
+  /** @type {string | null} */
+  #lastGeomSnapKey = null;
+  /** @type {{ x: number; y: number; z: number } | null} */
+  #initialCamera = null;
+  /** @type {{ x: number; y: number; z: number } | null} */
+  #lastCamera = null;
+  #urlStateHydrated = false;
+  #initialWantRoads = false;
+  #initialWantLandmarks = false;
+  /** @type {() => void} */
+  #onHashChange;
   /** @type {(ev: KeyboardEvent) => void} */
   #onKeyDown;
   /** @type {() => void} */
@@ -262,10 +298,13 @@ export class GtbRoutesView extends LitElement {
     /** @type {RouteViewMode} */
     this.viewMode = 'view';
     this.showAllRoutePoints = false;
+    this.routingOpen = false;
     /** @type {number | null} */
     this.focusedAnchorIdx = null;
     /** @type {number | null} */
     this.hoveredAnchorIdx = null;
+    /** @type {(RouteSample & { source: 'elevation' | 'map' }) | null} */
+    this.hoverRouteSample = null;
     /** @type {RoutePoint[]} */
     this.svgRubberBand = [];
     /** @type {{ x: number; y: number } | null} */
@@ -335,6 +374,18 @@ export class GtbRoutesView extends LitElement {
       onAutoFrameLock: () => {
         this.#hasAutoFramed = true;
       },
+      getInitialCamera: () => this.#initialCamera,
+      onCameraSettled: (cam) => {
+        this.#lastCamera = cam;
+        this.#scheduleUrlStateSync();
+      },
+      onRouteHoverPoint: (gx, gy) => {
+        if (gx === null || gy === null) {
+          this.#clearHoverSampleIfSource('map');
+          return;
+        }
+        this.#setHoverFromWorld(gx, gy);
+      },
       onStyleLoaded: () => {
         this.#mapCtrl.syncRoadsOverlay(this.#roadsVisible(), this.roadsData, this.mapTheme);
         this.#mapCtrl.syncRegionsOverlay(this.regionsData);
@@ -344,6 +395,7 @@ export class GtbRoutesView extends LitElement {
         this.#mapCtrl.syncTrailOverlay(this.trail);
         this.#mapCtrl.syncActiveRouteOverlay(this.#activeOverlayGeometry());
         this.#mapCtrl.syncRouteLayer(this.#routeView);
+        this.#mapCtrl.syncRouteHoverCursor(this.hoverRouteSample);
         if (canSyncMarkers(this.#interaction)) {
           this.#markersDirty = false;
           this.#mapCtrl.syncAnchorMarkers(this.#routeView);
@@ -356,6 +408,11 @@ export class GtbRoutesView extends LitElement {
       },
       onFallbackToSvg: () => this.#activateSvgFallback(),
     });
+
+    this.#onHashChange = () => {
+      if (!this.active) return;
+      this.#applyHashParams(window.location.hash, false);
+    };
 
     this.#onStoreChange = () => {
       this.#pullFromStore();
@@ -387,6 +444,9 @@ export class GtbRoutesView extends LitElement {
     super.connectedCallback();
     window.addEventListener('keydown', this.#onKeyDown);
     window.addEventListener('blur', this.#onWindowBlur);
+    window.addEventListener('hashchange', this.#onHashChange);
+    this.#applyHashParams(window.location.hash, true);
+    this.#urlStateHydrated = true;
     this.#restoreDraft();
     this.#bindStore(this.store);
     this.#prevConnected = Boolean(this.connected);
@@ -396,12 +456,158 @@ export class GtbRoutesView extends LitElement {
   disconnectedCallback() {
     window.removeEventListener('keydown', this.#onKeyDown);
     window.removeEventListener('blur', this.#onWindowBlur);
+    window.removeEventListener('hashchange', this.#onHashChange);
+    this.#clearUrlSyncTimer();
+    this.#clearRoutingSnapTimer();
     this.#bindStore(null);
     this.#cancelInteraction();
     this.#disarmDelete();
     this.#stopMapSyncPoll();
     this.#mapCtrl.destroy();
     super.disconnectedCallback();
+  }
+
+  /**
+   * @param {string} hash
+   * @param {boolean} isInitial
+   */
+  #applyHashParams(hash, isInitial) {
+    const parsed = parseRoutesHashParams(hash);
+    if (!parsed) return;
+
+    if (parsed.theme !== this.mapTheme) {
+      this.mapTheme = parsed.theme;
+      if (!isInitial && this.#mapCtrl.mounted) {
+        this.#mapCtrl.setStyle(parsed.theme, this.mapConfig?.tile_versions);
+      }
+    }
+
+    if (parsed.roads) {
+      if (this.roadsData) {
+        this.roadsState = 'ready';
+      } else if (isInitial) {
+        this.#initialWantRoads = true;
+      } else {
+        void this.#loadRoads();
+      }
+    } else if (!isInitial && this.#roadsVisible()) {
+      this.roadsState = 'hidden';
+    }
+
+    if (parsed.landmarks) {
+      if (this.landmarksData) {
+        this.landmarksState = 'ready';
+      } else if (isInitial) {
+        this.#initialWantLandmarks = true;
+      } else {
+        void this.#loadLandmarks();
+      }
+    } else if (!isInitial && this.#landmarksVisible()) {
+      this.landmarksState = 'hidden';
+      this.selectedLandmark = null;
+    }
+
+    if (
+      typeof parsed.x === 'number' &&
+      typeof parsed.y === 'number' &&
+      typeof parsed.z === 'number'
+    ) {
+      const cam = { x: parsed.x, y: parsed.y, z: parsed.z };
+      this.#hasAutoFramed = true;
+      this.#lastCamera = cam;
+      if (isInitial) {
+        this.#initialCamera = cam;
+        this.svgView = mapCameraToSvgView(cam.x, cam.y, cam.z);
+      } else if (this.#mapCtrl.mounted) {
+        this.#mapCtrl.jumpToCamera(cam.x, cam.y, cam.z);
+      } else {
+        this.svgView = mapCameraToSvgView(cam.x, cam.y, cam.z);
+      }
+    }
+  }
+
+  #clearUrlSyncTimer() {
+    if (this.#urlSyncTimer !== null) {
+      window.clearTimeout(this.#urlSyncTimer);
+      this.#urlSyncTimer = null;
+    }
+  }
+
+  #clearRoutingSnapTimer() {
+    if (this.#routingSnapTimer !== null) {
+      window.clearTimeout(this.#routingSnapTimer);
+      this.#routingSnapTimer = null;
+    }
+  }
+
+  #flushUrlStateSync() {
+    this.#clearUrlSyncTimer();
+    if (!this.active || !this.#urlStateHydrated) return;
+    if (parseRoutesHashParams(window.location.hash) === null) return;
+    const cam = this.#lastCamera;
+    const nextHash = formatRoutesHash({
+      ...(cam ? { x: cam.x, y: cam.y, z: cam.z } : {}),
+      theme: this.mapTheme,
+      roads: this.#roadsVisible() || this.#initialWantRoads,
+      landmarks: this.#landmarksVisible() || this.#initialWantLandmarks,
+    });
+    if (window.location.hash !== nextHash) {
+      window.history.replaceState(
+        null,
+        '',
+        `${window.location.pathname}${window.location.search}${nextHash}`,
+      );
+    }
+  }
+
+  #scheduleUrlStateSync(immediate = false) {
+    if (!this.active || !this.#urlStateHydrated) return;
+    this.#clearUrlSyncTimer();
+    if (immediate) {
+      this.#flushUrlStateSync();
+      return;
+    }
+    this.#urlSyncTimer = window.setTimeout(() => {
+      this.#urlSyncTimer = null;
+      this.#flushUrlStateSync();
+    }, URL_STATE_DEBOUNCE_MS);
+  }
+
+  #displayedRouteGeometry() {
+    const draftGeom = this.#routeView.geometry;
+    if (
+      this.viewMode === 'edit' &&
+      this.#routeView.displayPoints.length >= 2 &&
+      draftGeom.length >= 2
+    ) {
+      return draftGeom;
+    }
+    return this.#activeOverlayGeometry();
+  }
+
+  /** @param {number | null} distM */
+  #setHoverFromDistance(distM) {
+    if (distM === null) {
+      this.#clearHoverSampleIfSource('elevation');
+      return;
+    }
+    const geom = this.#displayedRouteGeometry();
+    const sample = sampleRouteAtDistance(geom, distM, false);
+    this.hoverRouteSample = sample ? { ...sample, source: 'elevation' } : null;
+  }
+
+  /** @param {number} gx @param {number} gy @param {number} [maxDistM] */
+  #setHoverFromWorld(gx, gy, maxDistM = Number.POSITIVE_INFINITY) {
+    const geom = this.#displayedRouteGeometry();
+    const sample = projectPointOntoRoute(geom, gx, gy, false, maxDistM);
+    this.hoverRouteSample = sample ? { ...sample, source: 'map' } : null;
+  }
+
+  /** @param {'elevation' | 'map'} source */
+  #clearHoverSampleIfSource(source) {
+    if (this.hoverRouteSample?.source === source) {
+      this.hoverRouteSample = null;
+    }
   }
 
   /** @param {RideSessionStore | null} nextStore */
@@ -482,6 +688,8 @@ export class GtbRoutesView extends LitElement {
     }
 
     if (this.draft.controlPoints.length === 0) {
+      this.#clearRoutingSnapTimer();
+      this.#lastGeomSnapKey = null;
       if (
         this.#lastSnapKey !== null ||
         this.#failedSnapKey !== null ||
@@ -502,9 +710,28 @@ export class GtbRoutesView extends LitElement {
       key !== this.#lastSnapKey &&
       key !== this.#failedSnapKey
     ) {
+      const geomKey = draftGeometryKey(this.draft);
+      const routingOnlyChange =
+        this.#lastGeomSnapKey !== null &&
+        geomKey === this.#lastGeomSnapKey &&
+        this.draft.controlPoints.length >= 2;
+      this.#lastGeomSnapKey = geomKey;
       this.#lastSnapKey = key;
-      this.#pendingSnap = { key, draft: this.draft };
-      this.snapping = true;
+      if (routingOnlyChange) {
+        this.#clearRoutingSnapTimer();
+        const snapDraft = this.draft;
+        this.snapping = true;
+        this.#routingSnapTimer = window.setTimeout(() => {
+          this.#routingSnapTimer = null;
+          if (draftSnapKey(this.draft) === key && this.connected && this.client) {
+            void this.#syncDerivedSnap(key, snapDraft);
+          }
+        }, ROUTING_SNAP_DEBOUNCE_MS);
+      } else {
+        this.#clearRoutingSnapTimer();
+        this.#pendingSnap = { key, draft: this.draft };
+        this.snapping = true;
+      }
     }
 
     // Memoize RouteView ONCE per update cycle instead of recomputing throughout render().
@@ -570,6 +797,9 @@ export class GtbRoutesView extends LitElement {
       if (changed.has('hoveredAnchorIdx')) {
         this.#mapCtrl.syncHoveredAnchorDot();
       }
+      if (changed.has('hoverRouteSample')) {
+        this.#mapCtrl.syncRouteHoverCursor(this.hoverRouteSample);
+      }
       if (changed.has('activeRouteDef')) {
         this.#mapCtrl.syncActiveRouteOverlay(this.#activeOverlayGeometry());
         this.#maybeAutoFrame();
@@ -598,6 +828,13 @@ export class GtbRoutesView extends LitElement {
     } else if (changed.has('activeRouteDef') || changed.has('trail')) {
       this.#maybeAutoFrame();
     }
+    if (changed.has('svgView') && this.engineState === 'svg-fallback') {
+      this.#lastCamera = svgViewToMapCamera(this.svgView);
+      this.#scheduleUrlStateSync();
+    }
+    if (changed.has('mapTheme') || changed.has('roadsState') || changed.has('landmarksState')) {
+      this.#scheduleUrlStateSync(true);
+    }
   }
 
   async #loadInitialData() {
@@ -625,6 +862,14 @@ export class GtbRoutesView extends LitElement {
     }
     if (this.engineState === 'svg-fallback' && this.mapConfig?.has_basemap) {
       void this.#loadBasemap();
+    }
+    if (this.#initialWantRoads && !this.#roadsVisible()) {
+      this.#initialWantRoads = false;
+      void this.#loadRoads();
+    }
+    if (this.#initialWantLandmarks && !this.#landmarksVisible()) {
+      this.#initialWantLandmarks = false;
+      void this.#loadLandmarks();
     }
     void this.#loadMapMetadataOverlays();
     this.#maybeAutoFrame();
@@ -1051,7 +1296,7 @@ export class GtbRoutesView extends LitElement {
         ? {
             top: 64,
             bottom: 148,
-            left: this.builderCollapsed ? 64 : 352,
+            left: this.viewMode === 'edit' && !this.builderCollapsed ? 352 : 64,
             right: this.savedCollapsed ? 64 : 332,
           }
         : { top: 88, bottom: 28, left: 28, right: 28 };
@@ -1152,6 +1397,7 @@ export class GtbRoutesView extends LitElement {
     this.mobileTab = 'builder';
     this.mobileSheetCollapsed = false;
     this.feedback = null;
+    this.hoverRouteSample = null;
   }
 
   #exitEditMode() {
@@ -1162,6 +1408,8 @@ export class GtbRoutesView extends LitElement {
 
   #clearBuilder() {
     this.#cancelInteraction();
+    this.#clearRoutingSnapTimer();
+    this.#lastGeomSnapKey = null;
     this.#loadSeq += 1;
     this.#snapSeq += 1;
     this.#lastSnapKey = null;
@@ -1173,6 +1421,7 @@ export class GtbRoutesView extends LitElement {
     this.feedback = null;
     this.focusedAnchorIdx = null;
     this.hoveredAnchorIdx = null;
+    this.hoverRouteSample = null;
     this.showAllRoutePoints = false;
     this.svgRubberBand = [];
     this.svgLineHover = null;
@@ -1191,6 +1440,16 @@ export class GtbRoutesView extends LitElement {
     const next = setDraftReverse(this.draft, reverse);
     if (next === this.draft) return;
     this.#loadSeq += 1;
+    this.hoverRouteSample = null;
+    this.draft = next;
+  }
+
+  /** @param {Partial<RoutingOptions>} patch */
+  #setRoutingOptions(patch) {
+    const next = setDraftRouting(this.draft, patch);
+    if (next === this.draft) return;
+    this.#loadSeq += 1;
+    this.feedback = null;
     this.draft = next;
   }
 
@@ -1207,7 +1466,11 @@ export class GtbRoutesView extends LitElement {
         y: cp.y,
         ...(cp.name ? { name: cp.name } : {}),
       }));
-      const res = await this.client.snapRoute(reqAnchors, draft.loopRoute);
+      const res = await this.client.snapRoute(
+        reqAnchors,
+        draft.loopRoute,
+        normalizeRoutingOptions(draft.routing),
+      );
       if (seq !== this.#snapSeq) return;
       if (this.#failedSnapKey === key) {
         this.#failedSnapKey = null;
@@ -1248,6 +1511,7 @@ export class GtbRoutesView extends LitElement {
         name: trimmed,
         loop_route: this.draft.loopRoute,
         reverse: this.draft.reverseRoute,
+        routing: normalizeRoutingOptions(this.draft.routing),
         anchors: anchorsToSave,
         ...(snapData?.waypoints?.length ? { waypoints: snapData.waypoints } : {}),
         ...(snapData?.geometry?.length ? { geometry: snapData.geometry } : {}),
@@ -1271,12 +1535,14 @@ export class GtbRoutesView extends LitElement {
 
   /** @param {RouteDefinition} route */
   #loadRouteIntoBuilder(route) {
+    this.#clearRoutingSnapTimer();
     this.#loadSeq += 1;
     this.#snapSeq += 1;
     const nextDraft = draftFromSavedRoute(route);
     const seededSnap = derivedSnapFromSavedRoute(nextDraft, route);
     this.#pendingSnap = null;
     this.#failedSnapKey = null;
+    this.#lastGeomSnapKey = draftGeometryKey(nextDraft);
     if (seededSnap) {
       this.#lastSnapKey = seededSnap.key;
       this.derivedSnap = seededSnap;
@@ -1288,6 +1554,7 @@ export class GtbRoutesView extends LitElement {
     this.showAllRoutePoints = false;
     this.focusedAnchorIdx = null;
     this.hoveredAnchorIdx = null;
+    this.hoverRouteSample = null;
     this.viewMode = enterEditMode();
     this.builderCollapsed = false;
     this.mobileTab = 'builder';
@@ -1485,19 +1752,18 @@ export class GtbRoutesView extends LitElement {
 
   /** @param {PointerEvent} ev */
   #onSvgRouteHover(ev) {
-    if (
-      this.viewMode !== 'edit' ||
-      !canShowLineHover(this.#interaction) ||
-      this.draft.controlPoints.length < 2
-    ) {
+    if (!canShowLineHover(this.#interaction)) {
       return;
     }
     const svgEl = this.querySelector('.routes-svg-canvas');
     if (!(svgEl instanceof SVGSVGElement)) return;
     const pt = svgClientToWorld(svgEl, this.svgView, ev.clientX, ev.clientY);
     if (!pt) return;
-    const leg = this.#findClosestLeg(pt[0], pt[1]);
-    this.svgLineHover = leg ? { x: leg.closestX, y: leg.closestY } : null;
+    this.#setHoverFromWorld(pt[0], pt[1]);
+    if (this.viewMode === 'edit' && this.draft.controlPoints.length >= 2) {
+      const leg = this.#findClosestLeg(pt[0], pt[1]);
+      this.svgLineHover = leg ? { x: leg.closestX, y: leg.closestY } : null;
+    }
   }
 
   /** @param {PointerEvent} ev */
@@ -1687,6 +1953,211 @@ export class GtbRoutesView extends LitElement {
     `;
   }
 
+  #renderRoutingControls() {
+    const r = normalizeRoutingOptions(this.draft.routing);
+    const isDefault = isDefaultRoutingOptions(r);
+    const summary = summarizeRoutingOptions(r);
+
+    /** @type {ReadonlyArray<{ key: 'balanced' | 'prefer_paved' | 'prefer_dirt'; label: string }>} */
+    const surfaces = [
+      { key: 'balanced', label: 'Balanced' },
+      { key: 'prefer_paved', label: 'Paved' },
+      { key: 'prefer_dirt', label: 'Dirt' },
+    ];
+
+    /**
+     * @type {ReadonlyArray<{
+     *   field: 'highway_penalty' | 'oneway_penalty' | 'alley_penalty' | 'backtrack_penalty' | 'uturn_penalty_m';
+     *   label: string;
+     *   min: number;
+     *   max: number;
+     *   step: number;
+     *   unit: string;
+     *   digits: number;
+     *   testId: string;
+     * }>}
+     */
+    const sliders = [
+      {
+        field: 'highway_penalty',
+        label: 'Highway penalty',
+        min: 1.0,
+        max: 10.0,
+        step: 0.5,
+        unit: '×',
+        digits: 1,
+        testId: 'slider-routing-highway',
+      },
+      {
+        field: 'oneway_penalty',
+        label: 'One-way penalty',
+        min: 1.0,
+        max: 10.0,
+        step: 0.5,
+        unit: '×',
+        digits: 1,
+        testId: 'slider-routing-oneway',
+      },
+      {
+        field: 'alley_penalty',
+        label: 'Alley penalty',
+        min: 1.0,
+        max: 10.0,
+        step: 0.2,
+        unit: '×',
+        digits: 1,
+        testId: 'slider-routing-alley',
+      },
+      {
+        field: 'backtrack_penalty',
+        label: 'Backtrack penalty',
+        min: 1.0,
+        max: 10.0,
+        step: 0.2,
+        unit: '×',
+        digits: 1,
+        testId: 'slider-routing-backtrack',
+      },
+      {
+        field: 'uturn_penalty_m',
+        label: 'U-turn penalty',
+        min: 0,
+        max: 500,
+        step: 10,
+        unit: ' m',
+        digits: 0,
+        testId: 'slider-routing-uturn',
+      },
+    ];
+
+    return html`
+      <div class="routing-section" data-testid="routing-section">
+        <button
+          type="button"
+          class="routing-toggle-btn"
+          data-testid="btn-toggle-routing"
+          aria-expanded=${String(this.routingOpen)}
+          @click=${() => {
+            this.routingOpen = !this.routingOpen;
+          }}
+        >
+          <span class="routing-toggle-label">Routing</span>
+          <span class="routing-toggle-right">
+            <span
+              class="routing-summary-badge ${isDefault ? '' : 'is-custom'}"
+              data-testid="routing-summary-badge"
+            >
+              ${summary}
+            </span>
+            ${renderChevronIcon(!this.routingOpen)}
+          </span>
+        </button>
+
+        ${
+          this.routingOpen
+            ? html`
+                <div class="routing-body" data-testid="routing-panel">
+                  <div class="routing-group">
+                    <span class="lcd-label">SURFACE</span>
+                    <div
+                      class="seg-control is-full"
+                      role="group"
+                      aria-label="Routing surface preference"
+                      data-testid="seg-routing-surface"
+                    >
+                      ${surfaces.map(
+                        (s) => html`
+                          <button
+                            type="button"
+                            class="seg-btn"
+                            aria-pressed=${String(r.surface_preference === s.key)}
+                            @click=${() => this.#setRoutingOptions({ surface_preference: s.key })}
+                          >
+                            ${s.label}
+                          </button>
+                        `,
+                      )}
+                    </div>
+                  </div>
+
+                  <div class="routing-group">
+                    <span class="lcd-label">HIGHWAYS</span>
+                    <div
+                      class="seg-control is-full"
+                      role="group"
+                      aria-label="Highway avoidance preset"
+                      data-testid="seg-routing-highways"
+                    >
+                      ${HIGHWAY_PRESETS.map(
+                        (preset) => html`
+                          <button
+                            type="button"
+                            class="seg-btn"
+                            aria-pressed=${String(Math.abs(r.highway_penalty - preset.value) < 0.01)}
+                            @click=${() =>
+                              this.#setRoutingOptions({ highway_penalty: preset.value })}
+                          >
+                            ${preset.label}
+                          </button>
+                        `,
+                      )}
+                    </div>
+                  </div>
+
+                  <div class="routing-sliders">
+                    ${sliders.map((s) => {
+                      const val = r[s.field];
+                      return html`
+                        <div class="routing-slider-row">
+                          <div class="routing-slider-head">
+                            <label for=${s.testId}>${s.label}</label>
+                            <span class="routing-slider-val">${val.toFixed(s.digits)}${s.unit}</span>
+                          </div>
+                          <input
+                            id=${s.testId}
+                            type="range"
+                            class="routing-slider"
+                            data-testid=${s.testId}
+                            min=${String(s.min)}
+                            max=${String(s.max)}
+                            step=${String(s.step)}
+                            .value=${String(val)}
+                            @input=${(/** @type {Event} */ e) => {
+                              const parsed = Number(
+                                /** @type {HTMLInputElement} */ (e.currentTarget).value,
+                              );
+                              if (Number.isFinite(parsed)) {
+                                this.#setRoutingOptions({ [s.field]: parsed });
+                              }
+                            }}
+                          />
+                        </div>
+                      `;
+                    })}
+                  </div>
+
+                  ${
+                    !isDefault
+                      ? html`
+                          <button
+                            type="button"
+                            class="keycap compact routing-reset-btn"
+                            data-testid="btn-routing-reset"
+                            @click=${() => this.#setRoutingOptions({ ...DEFAULT_ROUTING_OPTIONS })}
+                          >
+                            Reset Defaults
+                          </button>
+                        `
+                      : null
+                  }
+                </div>
+              `
+            : null
+        }
+      </div>
+    `;
+  }
+
   /** @param {RouteView} view */
   #renderRoutePointsList(view) {
     const effList = effectiveRoutePoints(view, this.draft.reverseRoute);
@@ -1846,7 +2317,7 @@ export class GtbRoutesView extends LitElement {
     const imgUrl = normalizeLandmarkScreenshotUrl(landmark.screenshot);
     const showImg = Boolean(imgUrl) && this.landmarkImgFailedId !== landmark.id;
     const catLabel = landmarkCategoryLabel(landmark.category);
-    const catColor = landmarkCategoryColor(landmark.category);
+    const iconId = landmarkIconId(landmark.category);
 
     return html`
       <aside
@@ -1861,7 +2332,7 @@ export class GtbRoutesView extends LitElement {
       >
         <div class="landmark-popover-head">
           <span class="landmark-popover-cat">
-            <span class="landmark-cat-dot" style="background: ${catColor};" aria-hidden="true"></span>
+            ${renderPoiIconSvg(iconId, 16)}
             ${catLabel}
           </span>
           <button
@@ -1917,7 +2388,7 @@ export class GtbRoutesView extends LitElement {
         ${LANDMARK_COLOR_KEY.map(
           (item) => html`
             <div class="roads-legend-item" data-landmark-key=${item.key}>
-              <span class="landmark-cat-dot" style="background: ${item.color};" aria-hidden="true"></span>
+              ${renderPoiIconSvg(item.icon, 16)}
               <span class="roads-legend-label">${item.label}</span>
             </div>
           `,
@@ -2084,6 +2555,7 @@ export class GtbRoutesView extends LitElement {
                   trail: this.trail,
                   svgRubberBand: this.svgRubberBand,
                   svgLineHover: this.svgLineHover,
+                  hoverRouteSample: this.hoverRouteSample,
                   reverseRoute: this.draft.reverseRoute,
                   focusedAnchorIdx: this.focusedAnchorIdx,
                   interaction: this.#interaction,
@@ -2097,6 +2569,7 @@ export class GtbRoutesView extends LitElement {
                   onRouteHover: (ev) => this.#onSvgRouteHover(ev),
                   onRouteLeave: () => {
                     if (this.#interaction.kind !== 'shaping-leg') this.svgLineHover = null;
+                    this.#clearHoverSampleIfSource('map');
                   },
                   onRoutePointerDown: (ev) => this.#onSvgRoutePointerDown(ev),
                   onAnchorPointerDown: (idx, ev) => this.#onSvgAnchorPointerDown(idx, ev),
@@ -2579,6 +3052,8 @@ export class GtbRoutesView extends LitElement {
                   : null
               }
 
+              ${this.#renderRoutingControls()}
+
               ${this.#renderRoutePointsList(view)}
 
               ${
@@ -2809,6 +3284,8 @@ export class GtbRoutesView extends LitElement {
           activeGeom,
           graphLoaded: Boolean(this.mapConfig?.graph_loaded),
           isImperial,
+          hoverSample: this.hoverRouteSample,
+          onHoverDistance: (distM) => this.#setHoverFromDistance(distM),
         })}
       </div>
     `;

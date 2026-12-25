@@ -10,15 +10,22 @@ use super::geometry::{
 use super::graph::RoadGraph;
 use super::types::{
     undirected_edge_key, AStarScratch, AStarState, EdgeSnapCandidate, EndpointOption, LegRoute,
-    RouteAnchor, RoutePoint, SnappedRoute, SurfaceBreakdown, SurfaceSpan, BACKTRACK_EDGE_PENALTY,
-    DEFAULT_PROFILE_SAMPLES, DEFAULT_WP_HEADING_DEG, DEFAULT_WP_MAX_SPACING_M,
-    DEFAULT_WP_MIN_SPACING_M, EARLIER_LEG_BACKTRACK_PENALTY, ENDPOINT_EPS_M, RAIL_EDGE_PENALTY,
-    SERVICE_ALLEY_PENALTY, SNAP_MAX_DIST_M, UTURN_DOT_THRESHOLD, UTURN_PENALTY_M,
+    RoadClass, RouteAnchor, RoutePoint, RoutingOptions, SnappedRoute, SurfaceBreakdown,
+    SurfacePreference, SurfaceSpan, DEFAULT_PROFILE_SAMPLES, DEFAULT_WP_HEADING_DEG,
+    DEFAULT_WP_MAX_SPACING_M, DEFAULT_WP_MIN_SPACING_M, ENDPOINT_EPS_M, PREFER_DIRT_PAVED_PENALTY,
+    PREFER_PAVED_DIRT_PENALTY, RAIL_EDGE_PENALTY, SNAP_MAX_DIST_M, UTURN_DOT_THRESHOLD,
     VITERBI_K_LONG, VITERBI_K_SHORT, VITERBI_LONG_ROUTE_ANCHORS,
 };
 
-/// Unified edge penalty model shared across A* expansion and direct sub-edge costing.
+/// Unified edge penalty model shared across A* expansion, Viterbi DP, and direct sub-edge costing.
 struct EdgeCostModel<'a> {
+    surface_preference: SurfacePreference,
+    highway_penalty: f32,
+    oneway_penalty: f32,
+    alley_penalty: f32,
+    backtrack_penalty: f32,
+    earlier_leg_backtrack_penalty: f32,
+    uturn_penalty_m: f32,
     prev_leg_edges: Option<&'a HashSet<u64>>,
     earlier_leg_edges: Option<&'a HashSet<u64>>,
     start_node: Option<usize>,
@@ -26,22 +33,28 @@ struct EdgeCostModel<'a> {
 }
 
 impl<'a> EdgeCostModel<'a> {
-    const fn none() -> Self {
-        Self {
-            prev_leg_edges: None,
-            earlier_leg_edges: None,
-            start_node: None,
-            prev_arrival_dir: None,
-        }
-    }
-
-    const fn new(
+    fn new(
+        options: RoutingOptions,
         prev_leg_edges: Option<&'a HashSet<u64>>,
         earlier_leg_edges: Option<&'a HashSet<u64>>,
         start_node: Option<usize>,
         prev_arrival_dir: Option<(f32, f32)>,
     ) -> Self {
+        let opts = options.sanitized();
+        let mut highway_penalty = opts.highway_penalty as f32;
+        if opts.surface_preference == SurfacePreference::PreferDirt {
+            highway_penalty = highway_penalty.max(PREFER_DIRT_PAVED_PENALTY);
+        }
+        let backtrack_penalty = opts.backtrack_penalty as f32;
+        let earlier_leg_backtrack_penalty = 1.0 + (backtrack_penalty - 1.0) * 0.3;
         Self {
+            surface_preference: opts.surface_preference,
+            highway_penalty,
+            oneway_penalty: opts.oneway_penalty as f32,
+            alley_penalty: opts.alley_penalty as f32,
+            backtrack_penalty,
+            earlier_leg_backtrack_penalty,
+            uturn_penalty_m: opts.uturn_penalty_m as f32,
             prev_leg_edges,
             earlier_leg_edges,
             start_node,
@@ -49,32 +62,74 @@ impl<'a> EdgeCostModel<'a> {
         }
     }
 
+    fn with_start(&self, start_node: Option<usize>, prev_arrival_dir: Option<(f32, f32)>) -> Self {
+        Self {
+            surface_preference: self.surface_preference,
+            highway_penalty: self.highway_penalty,
+            oneway_penalty: self.oneway_penalty,
+            alley_penalty: self.alley_penalty,
+            backtrack_penalty: self.backtrack_penalty,
+            earlier_leg_backtrack_penalty: self.earlier_leg_backtrack_penalty,
+            uturn_penalty_m: self.uturn_penalty_m,
+            prev_leg_edges: self.prev_leg_edges,
+            earlier_leg_edges: self.earlier_leg_edges,
+            start_node,
+            prev_arrival_dir,
+        }
+    }
+
     #[inline]
-    fn step_multiplier(&self, graph: &RoadGraph, u: u32, v: u32) -> f32 {
+    fn step_multiplier(&self, graph: &RoadGraph, u: u32, v: u32, is_reverse_oneway: bool) -> f32 {
         let mut mult = 1.0f32;
-        if graph.is_rail_node(u as usize) || graph.is_rail_node(v as usize) {
-            mult *= RAIL_EDGE_PENALTY;
+        if is_reverse_oneway {
+            mult *= self.oneway_penalty;
+        }
+        match graph.edge_class_typed(u, v) {
+            RoadClass::Rail => {
+                mult *= RAIL_EDGE_PENALTY;
+            }
+            RoadClass::Paved | RoadClass::Tunnel => {
+                if self.surface_preference == SurfacePreference::PreferDirt {
+                    mult *= PREFER_DIRT_PAVED_PENALTY;
+                }
+            }
+            RoadClass::Dirt => {
+                if self.surface_preference == SurfacePreference::PreferPaved {
+                    mult *= PREFER_PAVED_DIRT_PENALTY;
+                }
+            }
+            RoadClass::Highway => {
+                mult *= self.highway_penalty;
+            }
+            RoadClass::Water => {}
         }
         if graph.is_penalized_service_alley(u, v) {
-            mult *= SERVICE_ALLEY_PENALTY;
+            mult *= self.alley_penalty;
         }
         let ukey = undirected_edge_key(u, v);
         if self.prev_leg_edges.is_some_and(|s| s.contains(&ukey)) {
-            mult *= BACKTRACK_EDGE_PENALTY;
+            mult *= self.backtrack_penalty;
         } else if self.earlier_leg_edges.is_some_and(|s| s.contains(&ukey)) {
-            mult *= EARLIER_LEG_BACKTRACK_PENALTY;
+            mult *= self.earlier_leg_backtrack_penalty;
         }
         mult
     }
 
     #[inline]
-    fn step_cost(&self, graph: &RoadGraph, u: u32, v: u32, base_cost: f32) -> f32 {
-        let mut step_cost = base_cost * self.step_multiplier(graph, u, v);
+    fn step_cost(
+        &self,
+        graph: &RoadGraph,
+        u: u32,
+        v: u32,
+        base_cost: f32,
+        is_reverse_oneway: bool,
+    ) -> f32 {
+        let mut step_cost = base_cost * self.step_multiplier(graph, u, v, is_reverse_oneway);
         if self.start_node == Some(u as usize) {
             if let Some((dx, dy)) = self.prev_arrival_dir {
                 if let Some((ox, oy)) = graph.edge_departure_dir(u, v) {
                     if dx * ox + dy * oy < UTURN_DOT_THRESHOLD {
-                        step_cost += UTURN_PENALTY_M;
+                        step_cost += self.uturn_penalty_m;
                     }
                 }
             }
@@ -86,9 +141,11 @@ impl<'a> EdgeCostModel<'a> {
         let e_start = graph.edge_offsets[from as usize] as usize;
         let e_end = graph.edge_offsets[from as usize + 1] as usize;
         let mut base_cost = f32::INFINITY;
+        let mut is_reverse_oneway = false;
         for &e in &graph.edges[e_start..e_end] {
             if e.to == to {
                 base_cost = e.cost;
+                is_reverse_oneway = e.is_reverse_oneway;
                 break;
             }
         }
@@ -100,7 +157,7 @@ impl<'a> EdgeCostModel<'a> {
         } else {
             1.0
         };
-        base_mult * self.step_multiplier(graph, from, to)
+        base_mult * self.step_multiplier(graph, from, to, is_reverse_oneway)
     }
 }
 
@@ -199,9 +256,21 @@ impl RoadGraph {
         anchors: &[RouteAnchor],
         loop_route: bool,
     ) -> Result<SnappedRoute, String> {
+        self.snap_route_with_options(anchors, loop_route, RoutingOptions::default())
+    }
+
+    /// Snap anchors onto the road graph using true mid-edge polyline splitting with multi-candidate
+    /// Viterbi DP and configurable, admissible [`RoutingOptions`] (all multipliers sanitized >= 1.0).
+    pub fn snap_route_with_options(
+        &self,
+        anchors: &[RouteAnchor],
+        loop_route: bool,
+        options: RoutingOptions,
+    ) -> Result<SnappedRoute, String> {
         if anchors.is_empty() {
             return Err("at least one anchor is required".to_string());
         }
+        let options = options.sanitized();
 
         let k_limit = if anchors.len() <= VITERBI_LONG_ROUTE_ANCHORS {
             VITERBI_K_SHORT
@@ -229,14 +298,20 @@ impl RoadGraph {
                         })
                         .unwrap_or_default()
                 } else {
-                    self.snap_edge_candidates(a.x, a.y, SNAP_MAX_DIST_M, k_limit)
+                    self.snap_edge_candidates_with_options(
+                        a.x,
+                        a.y,
+                        SNAP_MAX_DIST_M,
+                        k_limit,
+                        &options,
+                    )
                 }
             })
             .collect();
 
         let mut scratch = AStarScratch::new(self.nodes.len());
         let chosen_cands =
-            self.select_viterbi_edge_chain(anchors, &cand_sets, loop_route, &mut scratch);
+            self.select_viterbi_edge_chain(anchors, &cand_sets, loop_route, options, &mut scratch);
 
         let snapped_anchors: Vec<RouteAnchor> = anchors
             .iter()
@@ -291,7 +366,7 @@ impl RoadGraph {
                         None
                     };
                     let cost_model =
-                        EdgeCostModel::new(prev_opt, earlier_opt, None, prev_arrival_dir);
+                        EdgeCostModel::new(options, prev_opt, earlier_opt, None, prev_arrival_dir);
 
                     if let Some(leg_route) =
                         self.route_edge_pair(&mut scratch, &cand_a, &cand_b, &cost_model)
@@ -518,6 +593,7 @@ impl RoadGraph {
             leg_geom_offsets,
             snapped_to_graph,
             unsnapped_legs,
+            routing: options,
         })
     }
 
@@ -553,7 +629,7 @@ impl RoadGraph {
             let slice = self.slice_edge_polyline(a.u, a.v, a.dist_from_u, b.dist_from_u);
             if let (Some((ox, oy)), _) = slice_endpoints_dir(&slice) {
                 if dx * ox + dy * oy < UTURN_DOT_THRESHOLD {
-                    cost += UTURN_PENALTY_M;
+                    cost += cost_model.uturn_penalty_m;
                 }
             }
         }
@@ -619,7 +695,7 @@ impl RoadGraph {
                 let (dep_dir, arr_dir) = slice_endpoints_dir(&exit_slice);
                 if let (Some((dx, dy)), Some((ox, oy))) = (cost_model.prev_arrival_dir, dep_dir) {
                     if dx * ox + dy * oy < UTURN_DOT_THRESHOLD {
-                        c += UTURN_PENALTY_M;
+                        c += cost_model.uturn_penalty_m;
                     }
                 }
                 (c, arr_dir)
@@ -629,12 +705,7 @@ impl RoadGraph {
                 continue;
             }
 
-            let mid_cost_model = EdgeCostModel::new(
-                cost_model.prev_leg_edges,
-                cost_model.earlier_leg_edges,
-                Some(exit.node),
-                inner_arr_dir,
-            );
+            let mid_cost_model = cost_model.with_start(Some(exit.node), inner_arr_dir);
 
             for &enter in &enters[..enter_len] {
                 // Skip trivial out-and-back onto the exact same edge (already covered by Direct).
@@ -667,7 +738,7 @@ impl RoadGraph {
                         let (dep_dir, _) = slice_endpoints_dir(&enter_slice);
                         if let (Some((dx, dy)), Some((ox, oy))) = (inner_arr_dir, dep_dir) {
                             if dx * ox + dy * oy < UTURN_DOT_THRESHOLD {
-                                c += UTURN_PENALTY_M;
+                                c += cost_model.uturn_penalty_m;
                             }
                         }
                     }
@@ -703,13 +774,14 @@ impl RoadGraph {
         &self,
         src_cands: &[EdgeSnapCandidate],
         dst_cands: &[EdgeSnapCandidate],
+        options: RoutingOptions,
         scratch: &mut AStarScratch,
     ) -> Option<Vec<Vec<Option<f32>>>> {
         if src_cands.is_empty() || dst_cands.is_empty() {
             return None;
         }
 
-        let cost_model = EdgeCostModel::none();
+        let cost_model = EdgeCostModel::new(options, None, None, None, None);
 
         // Deduplicate unique exit nodes across all source edge candidates and unique enter nodes
         // across all destination edge candidates so each endpoint runs multi-target A* at most once.
@@ -836,6 +908,7 @@ impl RoadGraph {
         anchors: &[RouteAnchor],
         cand_sets: &[Vec<EdgeSnapCandidate>],
         loop_route: bool,
+        options: RoutingOptions,
         scratch: &mut AStarScratch,
     ) -> Vec<Option<EdgeSnapCandidate>> {
         let m = anchors.len();
@@ -853,12 +926,13 @@ impl RoadGraph {
             leg_costs.push(self.compute_edge_leg_cost_matrix(
                 &cand_sets[k],
                 &cand_sets[k + 1],
+                options,
                 scratch,
             ));
         }
 
         let close_costs: Option<Vec<Vec<Option<f32>>>> = if loop_route {
-            self.compute_edge_leg_cost_matrix(&cand_sets[m - 1], &cand_sets[0], scratch)
+            self.compute_edge_leg_cost_matrix(&cand_sets[m - 1], &cand_sets[0], options, scratch)
         } else {
             None
         };
@@ -1008,7 +1082,8 @@ impl RoadGraph {
             let e_end = self.edge_offsets[u + 1] as usize;
             for &edge in &self.edges[e_start..e_end] {
                 let v = edge.to as usize;
-                let step_cost = cost_model.step_cost(self, u as u32, edge.to, edge.cost);
+                let step_cost =
+                    cost_model.step_cost(self, u as u32, edge.to, edge.cost, edge.is_reverse_oneway);
                 let tentative_g = cur.g + step_cost;
                 if tentative_g < scratch.get_g(v) {
                     scratch.set_g(v, tentative_g, u as u32);
@@ -1044,7 +1119,13 @@ impl RoadGraph {
         prev_arrival_dir: Option<(f32, f32)>,
     ) -> Option<Vec<usize>> {
         let mut scratch = AStarScratch::new(self.nodes.len());
-        let cost_model = EdgeCostModel::new(visited_undirected, None, Some(start), prev_arrival_dir);
+        let cost_model = EdgeCostModel::new(
+            RoutingOptions::default(),
+            visited_undirected,
+            None,
+            Some(start),
+            prev_arrival_dir,
+        );
         self.astar_reconstruct_cost(&mut scratch, start, goal, &cost_model)
             .map(|(path, _)| path)
     }
@@ -1105,7 +1186,8 @@ impl RoadGraph {
             let e_end = self.edge_offsets[u + 1] as usize;
             for &edge in &self.edges[e_start..e_end] {
                 let v = edge.to as usize;
-                let step_cost = cost_model.step_cost(self, u as u32, edge.to, edge.cost);
+                let step_cost =
+                    cost_model.step_cost(self, u as u32, edge.to, edge.cost, edge.is_reverse_oneway);
                 let tentative_g = cur.g + step_cost;
                 if tentative_g < scratch.get_g(v) {
                     scratch.set_g(v, tentative_g, u as u32);
@@ -1780,6 +1862,290 @@ mod tests {
             (snapped.total_distance_m - 1700.0).abs() < 1.0,
             "expected ~1700 m legal turnaround, got {:.2} m",
             snapped.total_distance_m
+        );
+    }
+
+    #[test]
+    fn routing_options_sanitized_enforces_admissibility_and_defaults() {
+        let def = RoutingOptions::default();
+        assert!(def.is_default());
+        assert_eq!(def.surface_preference, SurfacePreference::Balanced);
+        assert_eq!(def.highway_penalty, 1.0);
+        assert_eq!(def.oneway_penalty, 4.5);
+        assert_eq!(def.alley_penalty, 2.2);
+        assert_eq!(def.backtrack_penalty, 2.2);
+        assert_eq!(def.uturn_penalty_m, 80.0);
+
+        let dirty = RoutingOptions {
+            surface_preference: SurfacePreference::PreferDirt,
+            highway_penalty: f64::NAN,
+            oneway_penalty: 0.2,
+            alley_penalty: -3.0,
+            backtrack_penalty: 99.0,
+            uturn_penalty_m: -15.0,
+        }
+        .sanitized();
+        assert!(!dirty.is_default());
+        assert_eq!(dirty.surface_preference, SurfacePreference::PreferDirt);
+        assert_eq!(dirty.highway_penalty, 1.0);
+        assert_eq!(dirty.oneway_penalty, 1.0);
+        assert_eq!(dirty.alley_penalty, 1.0);
+        assert_eq!(dirty.backtrack_penalty, 10.0);
+        assert_eq!(dirty.uturn_penalty_m, 0.0);
+
+        let high = RoutingOptions {
+            surface_preference: SurfacePreference::Balanced,
+            highway_penalty: f64::INFINITY,
+            oneway_penalty: f64::NEG_INFINITY,
+            alley_penalty: 0.99,
+            backtrack_penalty: 0.5,
+            uturn_penalty_m: 999.0,
+        }
+        .sanitized();
+        assert_eq!(high.highway_penalty, 1.0);
+        assert_eq!(high.oneway_penalty, 4.5);
+        assert_eq!(high.alley_penalty, 1.0);
+        assert_eq!(high.backtrack_penalty, 1.0);
+        assert_eq!(high.uturn_penalty_m, 500.0);
+    }
+
+    #[test]
+    fn route_definition_without_routing_deserializes_to_default() {
+        let legacy_json = r#"{
+            "id": "legacy-route",
+            "name": "Legacy",
+            "description": "Old saved route",
+            "loop_route": false,
+            "reverse": false,
+            "anchors": [{"x": 0.0, "y": 0.0, "z": 0.0, "name": null}],
+            "waypoints": [],
+            "geometry": [],
+            "total_distance_m": 0.0,
+            "elev_gain_m": 0.0,
+            "profile_samples": [],
+            "created_at_unix_s": 1,
+            "updated_at_unix_s": 2
+        }"#;
+        let parsed: super::super::types::RouteDefinition =
+            serde_json::from_str(legacy_json).expect("legacy RouteDefinition must deserialize");
+        assert_eq!(parsed.routing, RoutingOptions::default());
+        assert!(parsed.routing.is_default());
+    }
+
+    #[test]
+    fn surface_preference_paved_and_dirt_routing() {
+        // Direct dirt shortcut (nodes 0-1-2 = 200 m, node 1 is dirt)
+        // Parallel paved road (nodes 0-3-4-2 = ~300 m, all paved)
+        // Under PreferPaved: dirt shortcut costs 200 * 2.8 = 560 > 300 -> picks paved!
+        let nodes_paved = vec![
+            (0.0, 0.0, 0.0, vec![1 << 1, 3 << 1]),
+            (100.0, 0.0, 0.0, vec![0 << 1, 2 << 1]),
+            (200.0, 0.0, 0.0, vec![1 << 1, 4 << 1]),
+            (50.0, 75.0, 0.0, vec![0 << 1, 4 << 1]),
+            (150.0, 75.0, 0.0, vec![3 << 1, 2 << 1]),
+        ];
+        let g_paved = RoadGraph::from_raw_nodes(nodes_paved, vec![])
+            .unwrap()
+            .with_node_classes(vec![
+                ROAD_CLASS_PAVED,
+                ROAD_CLASS_DIRT,
+                ROAD_CLASS_PAVED,
+                ROAD_CLASS_PAVED,
+                ROAD_CLASS_PAVED,
+            ]);
+        let anchors = [
+            RouteAnchor { x: 0.0, y: 0.0, z: None, name: None },
+            RouteAnchor { x: 200.0, y: 0.0, z: None, name: None },
+        ];
+        let balanced = g_paved
+            .snap_route_with_options(&anchors, false, RoutingOptions::default())
+            .unwrap();
+        assert!(balanced.surface.dirt_m > 150.0, "balanced should take shorter dirt");
+
+        let prefer_paved = g_paved
+            .snap_route_with_options(
+                &anchors,
+                false,
+                RoutingOptions {
+                    surface_preference: SurfacePreference::PreferPaved,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(prefer_paved.surface.dirt_m, 0.0);
+        assert!(prefer_paved.surface.paved_m > 250.0);
+        assert!(prefer_paved.geometry.iter().any(|p| p.y > 50.0));
+
+        // Direct paved road (nodes 0-1-2 = 200 m, paved)
+        // Longer dirt trail (nodes 0-3-4-2 = ~300 m, nodes 3 & 4 are dirt)
+        // Under PreferDirt: paved costs 200 * 2.6 = 520 > 300 -> picks dirt!
+        let g_dirt = RoadGraph::from_raw_nodes(
+            vec![
+                (0.0, 0.0, 0.0, vec![1 << 1, 3 << 1]),
+                (100.0, 0.0, 0.0, vec![0 << 1, 2 << 1]),
+                (200.0, 0.0, 0.0, vec![1 << 1, 4 << 1]),
+                (50.0, -75.0, 0.0, vec![0 << 1, 4 << 1]),
+                (150.0, -75.0, 0.0, vec![3 << 1, 2 << 1]),
+            ],
+            vec![],
+        )
+        .unwrap()
+        .with_node_classes(vec![
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_DIRT,
+            ROAD_CLASS_DIRT,
+        ]);
+        let prefer_dirt = g_dirt
+            .snap_route_with_options(
+                &anchors,
+                false,
+                RoutingOptions {
+                    surface_preference: SurfacePreference::PreferDirt,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(prefer_dirt.surface.dirt_m > 250.0);
+        assert_eq!(prefer_dirt.surface.paved_m, 0.0);
+        assert!(prefer_dirt.geometry.iter().any(|p| p.y < -50.0));
+    }
+
+    #[test]
+    fn highway_penalty_detours_onto_parallel_paved_street() {
+        // Highway path: 0 -> 1 -> 2 -> 3 (300 m; 1-2 is highway because both endpoints are highway)
+        // Parallel paved street: 0 -> 4 -> 5 -> 3 (~500 m)
+        // highway_penalty=4.0: 100*4 = 400 + 200 = 600 > 500 -> picks paved street!
+        let nodes = vec![
+            (0.0, 0.0, 0.0, vec![1 << 1, 4 << 1]),
+            (100.0, 0.0, 0.0, vec![0 << 1, 2 << 1]),
+            (200.0, 0.0, 0.0, vec![1 << 1, 3 << 1]),
+            (300.0, 0.0, 0.0, vec![2 << 1, 5 << 1]),
+            (100.0, 100.0, 0.0, vec![0 << 1, 5 << 1]),
+            (200.0, 100.0, 0.0, vec![4 << 1, 3 << 1]),
+        ];
+        let g = RoadGraph::from_raw_nodes(nodes, vec![])
+            .unwrap()
+            .with_node_classes(vec![
+                ROAD_CLASS_PAVED,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_PAVED,
+                ROAD_CLASS_PAVED,
+                ROAD_CLASS_PAVED,
+            ]);
+        let anchors = [
+            RouteAnchor { x: 0.0, y: 0.0, z: None, name: None },
+            RouteAnchor { x: 300.0, y: 0.0, z: None, name: None },
+        ];
+
+        let default_route = g
+            .snap_route_with_options(&anchors, false, RoutingOptions::default())
+            .unwrap();
+        assert!((default_route.surface.highway_m - 100.0).abs() < 1e-2);
+
+        let avoid_hw = g
+            .snap_route_with_options(
+                &anchors,
+                false,
+                RoutingOptions {
+                    highway_penalty: 4.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(avoid_hw.surface.highway_m, 0.0);
+        assert!(avoid_hw.geometry.iter().any(|p| p.y > 50.0));
+
+        // PreferDirt also raises highway multiplier to >= 2.6 even if highway_penalty is 1.0.
+        let nodes_hw_dirt = vec![
+            (0.0, 0.0, 0.0, vec![1 << 1, 4 << 1]),
+            (100.0, 0.0, 0.0, vec![0 << 1, 2 << 1]),
+            (200.0, 0.0, 0.0, vec![1 << 1, 3 << 1]),
+            (300.0, 0.0, 0.0, vec![2 << 1, 5 << 1]),
+            (100.0, 80.0, 0.0, vec![0 << 1, 5 << 1]),
+            (200.0, 80.0, 0.0, vec![4 << 1, 3 << 1]),
+        ];
+        let g_hw_dirt = RoadGraph::from_raw_nodes(nodes_hw_dirt, vec![])
+            .unwrap()
+            .with_node_classes(vec![
+                ROAD_CLASS_DIRT,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_DIRT,
+                ROAD_CLASS_DIRT,
+                ROAD_CLASS_DIRT,
+            ]);
+        let prefer_dirt = g_hw_dirt
+            .snap_route_with_options(
+                &anchors,
+                false,
+                RoutingOptions {
+                    surface_preference: SurfacePreference::PreferDirt,
+                    highway_penalty: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(prefer_dirt.surface.highway_m, 0.0);
+        assert!(prefer_dirt.surface.dirt_m > 300.0);
+    }
+
+    #[test]
+    fn oneway_penalty_controls_wrong_way_vs_legal_detour() {
+        // Short wrong-way edge: raw direction is 1 -> 0 (100 m), so going 0 -> 1 is wrong-way.
+        // Legal detour: 0 -> 2 -> 3 -> 1 (~600 m).
+        let nodes = vec![
+            (0.0, 0.0, 0.0, vec![2 << 1]),
+            (100.0, 0.0, 0.0, vec![0 << 1]),
+            (0.0, 250.0, 0.0, vec![3 << 1]),
+            (100.0, 250.0, 0.0, vec![1 << 1]),
+        ];
+        let g = RoadGraph::from_raw_nodes(nodes, vec![]).unwrap();
+        let anchors = [
+            RouteAnchor { x: 0.0, y: 0.0, z: None, name: None },
+            RouteAnchor { x: 100.0, y: 0.0, z: None, name: None },
+        ];
+
+        // oneway_penalty = 1.0 allows the 100 m wrong-way connector directly.
+        let allow_wrong_way = g
+            .snap_route_with_options(
+                &anchors,
+                false,
+                RoutingOptions {
+                    oneway_penalty: 1.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            (allow_wrong_way.total_distance_m - 100.0).abs() < 1e-2,
+            "expected direct 100 m wrong-way connector, got {:.2} m",
+            allow_wrong_way.total_distance_m
+        );
+        assert!(!allow_wrong_way.geometry.iter().any(|p| p.y > 10.0));
+
+        // oneway_penalty = 8.0 costs 800 > 600 -> detours legally via y = 250.
+        let strict_legal = g
+            .snap_route_with_options(
+                &anchors,
+                false,
+                RoutingOptions {
+                    oneway_penalty: 8.0,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            strict_legal.geometry.iter().any(|p| p.y > 200.0),
+            "expected legal detour around y=250, got {:?}",
+            strict_legal.geometry
+        );
+        assert!(
+            (strict_legal.total_distance_m - 600.0).abs() < 1e-2,
+            "expected ~600 m legal detour, got {:.2} m",
+            strict_legal.total_distance_m
         );
     }
 }

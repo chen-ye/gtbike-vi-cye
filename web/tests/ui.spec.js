@@ -2272,10 +2272,20 @@ test('Routes regions, shields attribution, Landmarks toggle lazy-fetch, popover,
   await expect.poll(() => landmarksFetches).toBe(1);
   await expect(page.getByTestId('svg-landmarks-layer')).toBeVisible();
 
-  // Clicking a landmark dot opens the popover with normalized CDN image & selected ring.
-  await page.getByTestId('svg-landmark-lm-pier').click();
+  // Clicking a landmark POI badge opens the popover with matching icon, normalized CDN image & selected ring.
+  const pierBadge = page.getByTestId('svg-landmark-lm-pier');
+  await expect(pierBadge).toHaveAttribute('data-poi-icon', 'poi-landmark');
+  await expect(page.getByTestId('svg-landmark-lm-mural')).toHaveAttribute(
+    'data-poi-icon',
+    'poi-mural',
+  );
+  await pierBadge.click();
   const popover = page.getByTestId('landmark-popover');
   await expect(popover).toBeVisible();
+  await expect(popover.locator('.landmark-poi-icon')).toHaveAttribute(
+    'data-poi-icon',
+    'poi-landmark',
+  );
   await expect(page.getByTestId('svg-landmark-selected-ring')).toBeVisible();
   await expect(page.getByTestId('landmark-popover-img')).toHaveAttribute(
     'src',
@@ -2285,9 +2295,10 @@ test('Routes regions, shields attribution, Landmarks toggle lazy-fetch, popover,
   await expect(popover).toContainText('Landmark');
   await expect(page.locator('.svg-anchor-handle')).toHaveCount(0);
 
-  // Consolidated 4-bucket landmarks color key shows when Landmarks is ON.
+  // Consolidated 4-bucket landmarks icon legend shows when Landmarks is ON.
   const lmLegend = page.getByTestId('landmarks-legend');
   await expect(lmLegend).toBeVisible();
+  await expect(lmLegend.locator('.landmark-poi-icon')).toHaveCount(4);
   await expect(lmLegend).toContainText('Scenic');
   await expect(lmLegend).toContainText('Curiosities');
   await expect(lmLegend).toContainText('Arts & Culture');
@@ -2436,4 +2447,465 @@ test('settings Equip Cycling Kit and Start at Windows login toggles', async ({ p
   );
 
   expect(errors).toEqual([]);
+});
+
+test('MapLibre anchor & hover markers preserve maplibregl-marker positioning across updates and POI icons register cleanly', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    // @ts-ignore
+    window.__forceSvgMap = true;
+  });
+
+  await page.route('https://map-tiles.b-cdn.net/**', async (route) => {
+    await route.abort();
+  });
+
+  await page.goto('/#routes');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+
+  const result = await page.evaluate(async () => {
+    const { RoutesMapLibreController } = /** @type {typeof import('../src/routes-maplibre.js')} */ (
+      await import(new URL('/src/routes-maplibre.js', window.location.origin).href)
+    );
+    const { buildLandmarksGeoJson } = /** @type {typeof import('../src/map-common.js')} */ (
+      await import(new URL('/src/map-common.js', window.location.origin).href)
+    );
+    const { ALL_POI_ICON_DEFS, landmarkIconId, registerMapPoiIcons } =
+      /** @type {typeof import('../src/map-icons.js')} */ (
+        await import(new URL('/src/map-icons.js', window.location.origin).href)
+      );
+
+    // 1. Verify all 9 landmark categories map to valid icon definitions and rasterize at 48x48 (2x DPR).
+    /** @type {Map<string, { width: number; height: number; pixelRatio: number }>} */
+    const registered = new Map();
+    const fakeMap = {
+      /** @param {string} id */
+      hasImage(id) {
+        return registered.has(id);
+      },
+      /** @param {string} id @param {ImageData} img @param {{ pixelRatio?: number }} [opts] */
+      addImage(id, img, opts) {
+        registered.set(id, {
+          width: img.width,
+          height: img.height,
+          pixelRatio: opts?.pixelRatio ?? 1,
+        });
+      },
+    };
+    registerMapPoiIcons(/** @type {any} */ (fakeMap));
+    const sampleGeo = buildLandmarksGeoJson([
+      { id: '1', name: 'A', category: 'native_waink_landmarks', x: 0, y: 0, z: 0 },
+      { id: '2', name: 'B', category: 'challenge_skyscrapers', x: 1, y: 1, z: 0 },
+      { id: '3', name: 'C', category: 'native_waink_curiosities', x: 2, y: 2, z: 0 },
+      { id: '4', name: 'D', category: 'native_meditations', x: 3, y: 3, z: 0 },
+      { id: '5', name: 'E', category: 'native_waink_sculptures', x: 4, y: 4, z: 0 },
+      { id: '6', name: 'F', category: 'native_1010_murals', x: 5, y: 5, z: 0 },
+      { id: '7', name: 'G', category: 'native_book_swaps', x: 6, y: 6, z: 0 },
+      { id: '8', name: 'H', category: 'native_golf_courses', x: 7, y: 7, z: 0 },
+      { id: '9', name: 'I', category: 'native_minigolf_venues', x: 8, y: 8, z: 0 },
+    ]);
+    const featureIcons = sampleGeo.features.map((f) => f.properties?.icon);
+
+    // 2. Verify real MapLibre Marker elements keep maplibregl-marker + position: absolute on update/focus.
+    const host = document.createElement('div');
+    host.style.cssText = 'position:relative;width:400px;height:400px;';
+    document.body.appendChild(host);
+
+    /** @type {number | null} */
+    let focusedIdx = null;
+    const ctrl = new RoutesMapLibreController({
+      getTheme: () => 'night',
+      getTileVersions: () => undefined,
+      getViewMode: () => 'edit',
+      getRouteView: () => /** @type {any} */ ({ displayPoints: [], geometry: [] }),
+      getControlPointCount: () => 3,
+      getReverseRoute: () => false,
+      getFocusedAnchorIdx: () => focusedIdx,
+      getHoveredAnchorIdx: () => null,
+      getInteraction: () => ({ kind: 'idle' }),
+      setInteraction: () => {},
+      transitionInteraction: () => {},
+      cancelInteraction: () => {},
+      findClosestLeg: () => null,
+      neighborAnchors: () => ({ prev: null, next: null }),
+      rubberBandPts: () => [],
+      onAppendAnchor: () => {},
+      onInsertAnchor: () => false,
+      onMoveAnchor: () => false,
+      onFocusAnchor: () => {},
+      onHoverAnchor: () => {},
+      onSelectLandmark: () => {},
+      onDismissLandmark: () => {},
+      onClearMarkersDirty: () => {},
+      onAutoFrameLock: () => {},
+      onStyleLoaded: () => {},
+      onFallbackToSvg: () => {},
+    });
+
+    ctrl.init(host);
+
+    const view1 = /** @type {any} */ ({
+      displayPoints: [
+        { id: 'p0', x: -3000, y: 500, z: 10 },
+        { id: 'p1', x: -2500, y: 600, z: 10 },
+      ],
+      geometry: [],
+    });
+    ctrl.syncAnchorMarkers(view1);
+    const pinsAfterCreate = Array.from(host.querySelectorAll('.map-anchor-pin'));
+    const pin1 = pinsAfterCreate[1];
+    const beforeClasses = pin1 ? Array.from(pin1.classList) : [];
+
+    // Transition pin 1 from is-end to middle + is-focused (the exact update path that wiped maplibregl-marker).
+    focusedIdx = 1;
+    const view2 = /** @type {any} */ ({
+      displayPoints: [
+        { id: 'p0', x: -3000, y: 500, z: 10 },
+        { id: 'p1', x: -2500, y: 600, z: 10 },
+        { id: 'p2', x: -2000, y: 700, z: 10 },
+      ],
+      geometry: [],
+    });
+    ctrl.syncAnchorMarkers(view2);
+    const pin1ClassesAfter = pin1 ? Array.from(pin1.classList) : [];
+    const pin1PosAfter = pin1 ? getComputedStyle(pin1).position : '';
+
+    // Verify line hover marker also keeps maplibregl-marker + position: absolute when toggling dragging.
+    ctrl.updateLineHoverMarker({ x: -2700, y: 550 }, false);
+    ctrl.updateLineHoverMarker({ x: -2600, y: 580 }, true);
+    const hoverEl = host.querySelector('.map-line-hover-dot');
+    const hoverClasses = hoverEl ? Array.from(hoverEl.classList) : [];
+    const hoverPos = hoverEl ? getComputedStyle(hoverEl).position : '';
+
+    ctrl.destroy();
+    host.remove();
+
+    return {
+      registeredCount: registered.size,
+      expectedCount: ALL_POI_ICON_DEFS.length,
+      registeredDims: Array.from(registered.values()),
+      featureIcons,
+      fallbackIcon: landmarkIconId('unknown_cat'),
+      beforeClasses,
+      pin1ClassesAfter,
+      pin1PosAfter,
+      hoverClasses,
+      hoverPos,
+    };
+  });
+
+  expect(result.registeredCount).toBe(result.expectedCount);
+  expect(result.expectedCount).toBe(8);
+  for (const dim of result.registeredDims) {
+    expect(dim).toEqual({ width: 48, height: 48, pixelRatio: 2 });
+  }
+  expect(result.featureIcons).toEqual([
+    'poi-landmark',
+    'poi-skyscraper',
+    'poi-curiosity',
+    'poi-meditation',
+    'poi-sculpture',
+    'poi-mural',
+    'poi-book',
+    'poi-golf',
+    'poi-golf',
+  ]);
+  expect(result.fallbackIcon).toBe('poi-landmark');
+
+  expect(result.beforeClasses).toContain('maplibregl-marker');
+  expect(result.beforeClasses).toContain('is-end');
+  expect(result.pin1ClassesAfter).toContain('maplibregl-marker');
+  expect(result.pin1ClassesAfter).toContain('maplibregl-marker-anchor-center');
+  expect(result.pin1ClassesAfter).toContain('is-focused');
+  expect(result.pin1ClassesAfter).not.toContain('is-end');
+  expect(result.pin1PosAfter).toBe('absolute');
+
+  expect(result.hoverClasses).toContain('maplibregl-marker');
+  expect(result.hoverClasses).toContain('maplibregl-marker-anchor-center');
+  expect(result.hoverClasses).toContain('is-dragging');
+  expect(result.hoverPos).toBe('absolute');
+});
+
+test('Routes URL hash state persists camera, theme, and overlays across reload without polluting #ride/#settings', async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    // @ts-ignore
+    window.__forceSvgMap = true;
+  });
+
+  await page.route('**/api/map/roads', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        has_meta: true,
+        classes: ['paved', 'highway', 'dirt', 'tunnel', 'rail'],
+        lines: { paved: [[-3000, 0, -2000, 500]], highway: [], dirt: [], tunnel: [], rail: [] },
+      }),
+    });
+  });
+
+  await page.route('**/api/map/landmarks', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify([
+        {
+          id: 'lm-short',
+          name: 'Vice Beach Pier',
+          category: 'native_waink_landmarks',
+          x: -2500,
+          y: 200,
+          z: 5,
+        },
+        {
+          id: 'lm-long',
+          name: 'Head behind the neon laundromat wall to spot the hidden mural next to the dumpster',
+          category: 'native_1010_murals',
+          x: -2200,
+          y: 300,
+          z: 6,
+        },
+      ]),
+    });
+  });
+
+  await page.goto('/#routes?x=-1200&y=450&z=12.5&theme=day&roads=1&landmarks=1');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('routes-svg-map')).toHaveAttribute('data-map-theme', 'day');
+  await expect(page.getByTestId('toggle-roads-layer')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('toggle-landmarks-layer')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('svg-roads-layer')).toBeVisible();
+  await expect(page.getByTestId('svg-landmarks-layer')).toBeVisible();
+
+  // Switching to #ride and #settings keeps those hashes clean, then switching back preserves #routes?...
+  await page.getByTestId('nav-ride').click();
+  await expect.poll(() => page.evaluate(() => window.location.hash)).toBe('#ride');
+  await page.getByTestId('nav-settings').click();
+  await expect.poll(() => page.evaluate(() => window.location.hash)).toBe('#settings');
+  await page.getByTestId('nav-routes').click();
+  await expect
+    .poll(() => page.evaluate(() => window.location.hash))
+    .toContain('#routes?x=-1200&y=450&z=12.5&theme=day&roads=1&landmarks=1');
+
+  // Zoom in -> hash updates after debounce, reload restores theme/overlays/zoom cleanly
+  await page.getByTestId('btn-map-zoom-in').click();
+  await expect
+    .poll(() => page.evaluate(() => window.location.hash))
+    .toMatch(/#routes\?x=-1200&y=450&z=12\.9&theme=day&roads=1&landmarks=1/);
+
+  await page.reload();
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('routes-svg-map')).toHaveAttribute('data-map-theme', 'day');
+  await expect(page.getByTestId('toggle-roads-layer')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('toggle-landmarks-layer')).toHaveAttribute('aria-pressed', 'true');
+
+  // Verify P2-1 mapLabel suppression on >36-char walkthrough landmark names while preserving full popover name.
+  const mapLabels = await page.evaluate(async () => {
+    const { buildLandmarksGeoJson } = /** @type {typeof import('../src/map-common.js')} */ (
+      await import(new URL('/src/map-common.js', window.location.origin).href)
+    );
+    const fc = buildLandmarksGeoJson([
+      {
+        id: 'short',
+        name: 'Vice Beach Pier',
+        category: 'native_waink_landmarks',
+        x: 0,
+        y: 0,
+        z: 0,
+      },
+      {
+        id: 'long',
+        name: 'Head behind the neon laundromat wall to spot the hidden mural next to the dumpster',
+        category: 'native_1010_murals',
+        x: 10,
+        y: 10,
+        z: 0,
+      },
+    ]);
+    return fc.features.map((f) => ({
+      id: f.properties?.id,
+      name: f.properties?.name,
+      mapLabel: f.properties?.mapLabel,
+    }));
+  });
+  expect(mapLabels[0].mapLabel).toBe('Vice Beach Pier');
+  expect(mapLabels[1].mapLabel).toBe('');
+  expect(mapLabels[1].name.length).toBeGreaterThan(36);
+});
+
+test('Routes collapsible Routing controls snap/save options and Elevation Profile <-> Map hover cursor syncs', async ({
+  page,
+}) => {
+  /** @type {Array<Record<string, any>>} */
+  const snapBodies = [];
+  /** @type {Array<Record<string, any>>} */
+  const saveBodies = [];
+  /** @type {Record<string, any> | null} */
+  let storedRoute = null;
+
+  await page.addInitScript(() => {
+    // @ts-ignore
+    window.__forceSvgMap = true;
+  });
+
+  await page.route('**/api/routes/snap', async (route) => {
+    const body = route.request().postDataJSON();
+    snapBodies.push(body);
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        anchors: body.anchors,
+        waypoints: [
+          { x: -3000, y: 500, z: 10, radius_m: 18 },
+          { x: -2000, y: 500, z: 35, radius_m: 18 },
+        ],
+        geometry: [
+          { x: -3000, y: 500, z: 10 },
+          { x: -2500, y: 500, z: 30 },
+          { x: -2000, y: 500, z: 35 },
+        ],
+        total_distance_m: 1001,
+        elev_gain_m: 25,
+        profile_samples: [20, 200, 240],
+        surface: { paved_m: 800, highway_m: 0, dirt_m: 201, tunnel_m: 0, rail_m: 0 },
+        surface_spans: [
+          { start_m: 0, end_m: 800, class: 0 },
+          { start_m: 800, end_m: 1001, class: 2 },
+        ],
+        snapped_to_graph: true,
+        routing: body.routing,
+      }),
+    });
+  });
+
+  await page.route('**/api/routes', async (route) => {
+    if (route.request().method() === 'POST') {
+      const body = route.request().postDataJSON();
+      saveBodies.push(body);
+      storedRoute = {
+        id: 'rt-routing-test',
+        name: body.name,
+        description: '',
+        loop_route: body.loop_route,
+        reverse: body.reverse,
+        anchors: body.anchors,
+        waypoints: body.waypoints ?? [],
+        geometry: body.geometry ?? [],
+        total_distance_m: 1001,
+        elev_gain_m: 25,
+        profile_samples: [20, 200, 240],
+        surface: body.surface,
+        surface_spans: body.surface_spans,
+        routing: body.routing,
+        created_at_unix_s: 1700000000,
+        updated_at_unix_s: 1700000000,
+      };
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(storedRoute),
+      });
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        routes: storedRoute
+          ? [
+              {
+                id: storedRoute.id,
+                name: storedRoute.name,
+                description: '',
+                loop_route: storedRoute.loop_route,
+                reverse: storedRoute.reverse,
+                waypoint_count: storedRoute.waypoints.length,
+                anchor_count: storedRoute.anchors.length,
+                total_distance_m: storedRoute.total_distance_m,
+                elev_gain_m: storedRoute.elev_gain_m,
+                profile_samples: storedRoute.profile_samples,
+                surface: storedRoute.surface,
+                updated_at_unix_s: storedRoute.updated_at_unix_s,
+              },
+            ]
+          : [],
+        active_id: null,
+        graph_loaded: true,
+      }),
+    });
+  });
+
+  await page.route('**/api/routes/rt-routing-test', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(storedRoute),
+    });
+  });
+
+  await page.goto('/#routes');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await page.getByTestId('btn-new-route').click();
+
+  // Routing section starts collapsed with Default badge.
+  await expect(page.getByTestId('routing-panel')).toHaveCount(0);
+  await expect(page.getByTestId('routing-summary-badge')).toHaveText('Default');
+
+  // Click two points on the SVG map to create a draft route.
+  const svgCanvas = page.locator('.routes-svg-canvas');
+  const box = await svgCanvas.boundingBox();
+  expect(box).not.toBeNull();
+  if (!box) return;
+  await page.mouse.click(box.x + box.width * 0.4, box.y + box.height * 0.45);
+  await page.mouse.click(box.x + box.width * 0.6, box.y + box.height * 0.45);
+  await expect(page.getByTestId('route-profile-chart')).toBeVisible();
+
+  // Expand Routing controls, pick Paved + Avoid highways -> debounced re-snap carries routing options.
+  await page.getByTestId('btn-toggle-routing').click();
+  await expect(page.getByTestId('routing-panel')).toBeVisible();
+  await page.getByTestId('seg-routing-surface').getByRole('button', { name: 'Paved' }).click();
+  await page.getByTestId('seg-routing-highways').getByRole('button', { name: 'Avoid' }).click();
+  await expect(page.getByTestId('routing-summary-badge')).toHaveText('Paved · Avoid Hwys');
+
+  await expect
+    .poll(() =>
+      snapBodies.some(
+        (b) =>
+          b.routing?.surface_preference === 'prefer_paved' && b.routing?.highway_penalty === 3.5,
+      ),
+    )
+    .toBe(true);
+
+  // Bidirectional hover sync: hovering Elevation Profile shows crosshair, readout chip, and SVG map cursor.
+  const elevSvg = page.locator('.routes-elevation-svg');
+  const elevBox = await elevSvg.boundingBox();
+  expect(elevBox).not.toBeNull();
+  if (!elevBox) return;
+  await page.mouse.move(elevBox.x + elevBox.width * 0.5, elevBox.y + elevBox.height * 0.5);
+  await expect(page.getByTestId('route-hover-hairline')).toBeVisible();
+  await expect(page.getByTestId('route-hover-readout')).toBeVisible();
+  await expect(page.getByTestId('svg-route-hover-cursor')).toBeVisible();
+
+  // Leaving clears both Elevation Profile crosshair and SVG map cursor.
+  await page.mouse.move(elevBox.x + elevBox.width * 0.5, elevBox.y - 40);
+  await expect(page.getByTestId('route-hover-hairline')).toHaveCount(0);
+  await expect(page.getByTestId('route-hover-readout')).toHaveCount(0);
+  await expect(page.getByTestId('svg-route-hover-cursor')).toHaveCount(0);
+
+  // Save route -> verify outgoing POST /api/routes contains routing options and reload restores them.
+  await page.getByTestId('input-route-name').fill('Quiet Paved Loop');
+  await page.getByTestId('btn-route-save').click();
+  await expect.poll(() => saveBodies.length).toBe(1);
+  expect(saveBodies[0].routing.surface_preference).toBe('prefer_paved');
+  expect(saveBodies[0].routing.highway_penalty).toBe(3.5);
+
+  await page.reload();
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('routing-summary-badge')).toHaveText('Paved · Avoid Hwys');
+  await page.getByTestId('btn-route-load-rt-routing-test').click();
+  await expect(page.getByTestId('routing-summary-badge')).toHaveText('Paved · Avoid Hwys');
 });

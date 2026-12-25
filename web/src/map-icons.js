@@ -1,0 +1,323 @@
+/**
+ * Crisp zero-dependency vector POI badge icons for Leonida scenic landmarks.
+ * Single source of truth for Canvas2D MapLibre symbol registration (`registerMapPoiIcons`)
+ * and inline Lit SVG rendering (`renderPoiIconSvg` / `renderPoiIconSvgNode`).
+ */
+
+import { svg } from 'lit';
+
+/**
+ * @typedef {'poi-landmark' | 'poi-skyscraper' | 'poi-curiosity' | 'poi-meditation' | 'poi-sculpture' | 'poi-mural' | 'poi-book' | 'poi-golf'} PoiIconId
+ * @typedef {{ d: string; fill?: string; stroke?: string; strokeWidth?: number }} PoiIconPath
+ * @typedef {{ id: PoiIconId; accent: string; paths: readonly PoiIconPath[] }} PoiIconDef
+ */
+
+const BADGE_BG = '#111722';
+const BADGE_OUTER = 'rgba(2, 6, 23, 0.72)';
+const GLYPH_INK = '#f8fafc';
+const ICON_VIEWBOX_SIZE = 24;
+const ICON_PIXEL_RATIO = 2;
+const ICON_CANVAS_SIZE = ICON_VIEWBOX_SIZE * ICON_PIXEL_RATIO;
+
+/** @type {Readonly<Record<string, PoiIconId>>} */
+export const LANDMARK_CATEGORY_ICONS = Object.freeze({
+  native_waink_landmarks: 'poi-landmark',
+  challenge_skyscrapers: 'poi-skyscraper',
+  native_waink_curiosities: 'poi-curiosity',
+  native_meditations: 'poi-meditation',
+  native_waink_sculptures: 'poi-sculpture',
+  native_1010_murals: 'poi-mural',
+  native_book_swaps: 'poi-book',
+  native_golf_courses: 'poi-golf',
+  native_minigolf_venues: 'poi-golf',
+});
+
+/** @type {Readonly<Record<PoiIconId, PoiIconDef>>} */
+export const POI_ICON_DEFS = Object.freeze({
+  'poi-landmark': {
+    id: 'poi-landmark',
+    accent: '#38bdf8',
+    paths: [
+      {
+        // Camera body with viewfinder bump
+        d: 'M6.4 9.7h2.1l1.1-1.6h4.8l1.1 1.6h2.1a1.1 1.1 0 0 1 1.1 1.1v4.7a1.1 1.1 0 0 1-1.1 1.1H6.4a1.1 1.1 0 0 1-1.1-1.1v-4.7a1.1 1.1 0 0 1 1.1-1.1z',
+        stroke: GLYPH_INK,
+        strokeWidth: 1.5,
+      },
+      {
+        // Camera lens
+        d: 'M12 10.9a2.1 2.1 0 1 0 0 4.2 2.1 2.1 0 0 0 0-4.2z',
+        fill: '#38bdf8',
+      },
+    ],
+  },
+  'poi-skyscraper': {
+    id: 'poi-skyscraper',
+    accent: '#38bdf8',
+    paths: [
+      {
+        // Tower spire, stepped facade, and ground line
+        d: 'M12 5.4v2M8.8 17.5V9.3L12 7.4l3.2 1.9v8.2M6.8 17.5h10.4',
+        stroke: GLYPH_INK,
+        strokeWidth: 1.55,
+      },
+      {
+        // Lit window slits
+        d: 'M10.7 11v1.5M13.3 11v1.5M10.7 14.1v1.5M13.3 14.1v1.5',
+        stroke: '#38bdf8',
+        strokeWidth: 1.45,
+      },
+    ],
+  },
+  'poi-curiosity': {
+    id: 'poi-curiosity',
+    accent: '#34d399',
+    paths: [
+      {
+        // Compass outer bezel
+        d: 'M12 6.2a5.8 5.8 0 1 0 0 11.6 5.8 5.8 0 0 0 0-11.6z',
+        stroke: GLYPH_INK,
+        strokeWidth: 1.5,
+      },
+      {
+        // Compass directional needle
+        d: 'M14.8 9.2l-1.6 4.1-4 1.5 1.6-4.1z',
+        fill: '#34d399',
+      },
+    ],
+  },
+  'poi-meditation': {
+    id: 'poi-meditation',
+    accent: '#34d399',
+    paths: [
+      {
+        // Center lotus petal
+        d: 'M12 6.6c1.45 2.1 1.75 4.25 1.75 5.9 0 1.45-.72 2.55-1.75 3.15-1.03-.6-1.75-1.7-1.75-3.15 0-1.65.3-3.8 1.75-5.9z',
+        fill: '#34d399',
+      },
+      {
+        // Side lotus petals + zen base line
+        d: 'M9.5 15.5c-1.85-.3-3.15-1.55-3.4-3.65 1.75.2 3.05.95 3.85 2.25M14.5 15.5c1.85-.3 3.15-1.55 3.4-3.65-1.75.2-3.05.95-3.85 2.25M7.4 17.5h9.2',
+        stroke: GLYPH_INK,
+        strokeWidth: 1.5,
+      },
+    ],
+  },
+  'poi-sculpture': {
+    id: 'poi-sculpture',
+    accent: '#c084fc',
+    paths: [
+      {
+        // Faceted sculpture diamond
+        d: 'M12 6.1l3.9 4.2-3.9 4.4-3.9-4.4z',
+        fill: '#c084fc',
+      },
+      {
+        // Plinth pedestal
+        d: 'M9 17.5h6M10.4 15.1h3.2v2.4h-3.2z',
+        stroke: GLYPH_INK,
+        strokeWidth: 1.45,
+      },
+    ],
+  },
+  'poi-mural': {
+    id: 'poi-mural',
+    accent: '#c084fc',
+    paths: [
+      {
+        // Mural canvas frame
+        d: 'M6.8 7.5h10.4a1 1 0 0 1 1 1v7a1 1 0 0 1-1 1H6.8a1 1 0 0 1-1-1v-7a1 1 0 0 1 1-1z',
+        stroke: GLYPH_INK,
+        strokeWidth: 1.5,
+      },
+      {
+        // Painted mountain horizon stroke
+        d: 'M6.5 15.2l3.4-3.1 2.2 2 1.8-1.5 3.4 2.6',
+        stroke: GLYPH_INK,
+        strokeWidth: 1.35,
+      },
+      {
+        // Accent sun spot
+        d: 'M14.7 9.7a1.15 1.15 0 1 0 0 2.3 1.15 1.15 0 0 0 0-2.3z',
+        fill: '#c084fc',
+      },
+    ],
+  },
+  'poi-book': {
+    id: 'poi-book',
+    accent: '#c084fc',
+    paths: [
+      {
+        // Open book pages
+        d: 'M12 8.2c-1.2-.9-3.1-1.2-5.5-.8v8.6c2.4-.4 4.3-.1 5.5.8M12 8.2c1.2-.9 3.1-1.2 5.5-.8v8.6c-2.4-.4-4.3-.1-5.5.8',
+        stroke: GLYPH_INK,
+        strokeWidth: 1.5,
+      },
+      {
+        // Center spine accent
+        d: 'M12 8.2v8.6',
+        stroke: '#c084fc',
+        strokeWidth: 1.6,
+      },
+    ],
+  },
+  'poi-golf': {
+    id: 'poi-golf',
+    accent: '#f59e0b',
+    paths: [
+      {
+        // Triangular pennant flag
+        d: 'M9.5 6.3l7 2.9-7 2.9z',
+        fill: '#f59e0b',
+      },
+      {
+        // Flagpole and putting green arc
+        d: 'M9.5 6.1v10.2M6.7 17.2c1.6-.9 3.4-1.2 5.3-1.2s3.7.3 5.3 1.2',
+        stroke: GLYPH_INK,
+        strokeWidth: 1.55,
+      },
+    ],
+  },
+});
+
+/** @type {readonly PoiIconDef[]} */
+export const ALL_POI_ICON_DEFS = Object.freeze(Object.values(POI_ICON_DEFS));
+
+/**
+ * Resolve the MapLibre / SVG POI icon ID for a landmark category.
+ * @param {string | undefined | null} category
+ * @returns {PoiIconId}
+ */
+export function landmarkIconId(category) {
+  if (!category) return 'poi-landmark';
+  return LANDMARK_CATEGORY_ICONS[category] ?? 'poi-landmark';
+}
+
+/**
+ * Draw a rounded rectangle path onto a Canvas2D context (no `roundRect` dependency surprises).
+ * @param {CanvasRenderingContext2D} ctx
+ * @param {number} x
+ * @param {number} y
+ * @param {number} w
+ * @param {number} h
+ * @param {number} r
+ */
+function traceRoundedRect(ctx, x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.lineTo(x + w - r, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + r);
+  ctx.lineTo(x + w, y + h - r);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - r, y + h);
+  ctx.lineTo(x + r, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - r);
+  ctx.lineTo(x, y + r);
+  ctx.quadraticCurveTo(x, y, x + r, y);
+  ctx.closePath();
+}
+
+/**
+ * Synchronously rasterize a POI icon definition onto a 48×48 offscreen Canvas (pixelRatio 2).
+ * @param {PoiIconDef} def
+ * @returns {ImageData | null}
+ */
+function rasterizePoiIcon(def) {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = ICON_CANVAS_SIZE;
+  canvas.height = ICON_CANVAS_SIZE;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.clearRect(0, 0, ICON_CANVAS_SIZE, ICON_CANVAS_SIZE);
+  ctx.scale(ICON_PIXEL_RATIO, ICON_PIXEL_RATIO);
+
+  // Subtle dark outer halo ensures sharp separation on bright Day roads and water.
+  traceRoundedRect(ctx, 1, 1, 22, 22, 6.8);
+  ctx.fillStyle = BADGE_OUTER;
+  ctx.fill();
+
+  // Matte dark badge with crisp category-colored accent ring.
+  traceRoundedRect(ctx, 2, 2, 20, 20, 6);
+  ctx.fillStyle = BADGE_BG;
+  ctx.fill();
+  ctx.lineWidth = 1.75;
+  ctx.strokeStyle = def.accent;
+  ctx.stroke();
+
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  for (const p of def.paths) {
+    const path = new Path2D(p.d);
+    if (p.fill) {
+      ctx.fillStyle = p.fill;
+      ctx.fill(path);
+    }
+    if (p.stroke) {
+      ctx.strokeStyle = p.stroke;
+      ctx.lineWidth = p.strokeWidth ?? 1.5;
+      ctx.stroke(path);
+    }
+  }
+
+  return ctx.getImageData(0, 0, ICON_CANVAS_SIZE, ICON_CANVAS_SIZE);
+}
+
+/**
+ * Register all POI badge icons on a MapLibre `Map` instance at 2× pixel ratio.
+ * Safe to invoke on every `style.load` event; skips IDs already present on the style.
+ * @param {import('maplibre-gl').Map} map
+ */
+export function registerMapPoiIcons(map) {
+  for (const def of ALL_POI_ICON_DEFS) {
+    if (map.hasImage(def.id)) continue;
+    const img = rasterizePoiIcon(def);
+    if (!img) continue;
+    map.addImage(def.id, img, { pixelRatio: ICON_PIXEL_RATIO });
+  }
+}
+
+/**
+ * Render the raw badge + glyph SVG primitives for a POI icon inside a `0 0 24 24` box.
+ * Shared by standalone legend/popover icons and the interactive SVG fallback map.
+ * @param {PoiIconId} iconId
+ */
+export function renderPoiIconParts(iconId) {
+  const def = POI_ICON_DEFS[iconId] ?? POI_ICON_DEFS['poi-landmark'];
+  return svg`
+    <rect x="1" y="1" width="22" height="22" rx="6.8" fill=${BADGE_OUTER} />
+    <rect x="2" y="2" width="20" height="20" rx="6" fill=${BADGE_BG} stroke=${def.accent} stroke-width="1.75" />
+    ${def.paths.map(
+      (p) => svg`
+        <path
+          d=${p.d}
+          fill=${p.fill ?? 'none'}
+          stroke=${p.stroke ?? 'none'}
+          stroke-width=${p.stroke ? (p.strokeWidth ?? 1.5) : 0}
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        />
+      `,
+    )}
+  `;
+}
+
+/**
+ * Render a standalone Lit SVG POI icon badge for legends and popovers.
+ * @param {PoiIconId} iconId
+ * @param {number} [size]
+ */
+export function renderPoiIconSvg(iconId, size = 16) {
+  return svg`
+    <svg
+      class="landmark-poi-icon"
+      data-poi-icon=${iconId}
+      viewBox="0 0 24 24"
+      width=${size}
+      height=${size}
+      aria-hidden="true"
+    >
+      ${renderPoiIconParts(iconId)}
+    </svg>
+  `;
+}

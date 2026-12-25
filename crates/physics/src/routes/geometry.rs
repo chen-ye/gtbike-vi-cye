@@ -927,6 +927,7 @@ mod tests {
                 SurfaceSpan { start_m: 120.0, end_m: 200.0, class: ROAD_CLASS_HIGHWAY },
                 SurfaceSpan { start_m: 200.0, end_m: 300.0, class: ROAD_CLASS_DIRT },
             ],
+            routing: super::super::types::RoutingOptions::default(),
             created_at_unix_s: 1700000000,
             updated_at_unix_s: 1700000001,
         };

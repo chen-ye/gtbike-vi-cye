@@ -7,7 +7,9 @@
  * @typedef {import('./client.js').RouteDefinition} RouteDefinition
  * @typedef {import('./client.js').RoutePoint} RoutePoint
  * @typedef {import('./client.js').RouteSurface} RouteSurface
+ * @typedef {import('./client.js').RoutingOptions} RoutingOptions
  * @typedef {import('./client.js').SnappedRoute} SnappedRoute
+ * @typedef {import('./client.js').SurfacePreference} SurfacePreference
  * @typedef {import('./client.js').SurfaceSpan} SurfaceSpan
  * @typedef {import('./client.js').MapRoadsPayload} MapRoadsPayload
  */
@@ -53,7 +55,23 @@
  *   controlPoints: readonly ControlPoint[];
  *   loopRoute: boolean;
  *   reverseRoute: boolean;
+ *   routing: RoutingOptions;
  * }} RouteDraft
+ */
+
+/**
+ * @typedef {{
+ *   distanceM: number;
+ *   totalDistanceM: number;
+ *   x: number;
+ *   y: number;
+ *   elevM: number;
+ *   gradePct: number;
+ * }} RouteSample
+ */
+
+/**
+ * @typedef {RouteSample & { distToLineM: number }} ProjectedRouteSample
  */
 
 /**
@@ -306,6 +324,148 @@ function roundCoord(v) {
   return Number(v.toFixed(2));
 }
 
+/** @type {Readonly<RoutingOptions>} */
+export const DEFAULT_ROUTING_OPTIONS = Object.freeze({
+  surface_preference: /** @type {SurfacePreference} */ ('balanced'),
+  highway_penalty: 1.0,
+  oneway_penalty: 4.5,
+  alley_penalty: 2.2,
+  backtrack_penalty: 2.2,
+  uturn_penalty_m: 80.0,
+});
+
+export const HIGHWAY_PRESETS = Object.freeze([
+  Object.freeze({ id: 'allow', label: 'Allow', value: 1.0 }),
+  Object.freeze({ id: 'avoid', label: 'Avoid', value: 3.5 }),
+  Object.freeze({ id: 'strong', label: 'Strong', value: 8.0 }),
+]);
+
+/**
+ * @param {unknown} raw
+ * @param {number} fallback
+ * @param {number} min
+ * @param {number} max
+ * @returns {number}
+ */
+function sanitizeRoutingNumber(raw, fallback, min, max) {
+  return typeof raw === 'number' && Number.isFinite(raw)
+    ? Math.max(min, Math.min(max, raw))
+    : fallback;
+}
+
+/**
+ * Normalize an arbitrary payload into a valid, admissible `RoutingOptions` object.
+ * @param {Partial<RoutingOptions> | null | undefined} raw
+ * @returns {RoutingOptions}
+ */
+export function normalizeRoutingOptions(raw) {
+  if (!raw || typeof raw !== 'object') {
+    return { ...DEFAULT_ROUTING_OPTIONS };
+  }
+  const pref = raw.surface_preference;
+  /** @type {SurfacePreference} */
+  const surface_preference = pref === 'prefer_paved' || pref === 'prefer_dirt' ? pref : 'balanced';
+  return {
+    surface_preference,
+    highway_penalty: sanitizeRoutingNumber(
+      raw.highway_penalty,
+      DEFAULT_ROUTING_OPTIONS.highway_penalty,
+      1.0,
+      10.0,
+    ),
+    oneway_penalty: sanitizeRoutingNumber(
+      raw.oneway_penalty,
+      DEFAULT_ROUTING_OPTIONS.oneway_penalty,
+      1.0,
+      10.0,
+    ),
+    alley_penalty: sanitizeRoutingNumber(
+      raw.alley_penalty,
+      DEFAULT_ROUTING_OPTIONS.alley_penalty,
+      1.0,
+      10.0,
+    ),
+    backtrack_penalty: sanitizeRoutingNumber(
+      raw.backtrack_penalty,
+      DEFAULT_ROUTING_OPTIONS.backtrack_penalty,
+      1.0,
+      10.0,
+    ),
+    uturn_penalty_m: sanitizeRoutingNumber(
+      raw.uturn_penalty_m,
+      DEFAULT_ROUTING_OPTIONS.uturn_penalty_m,
+      0.0,
+      500.0,
+    ),
+  };
+}
+
+/**
+ * Compare two `RoutingOptions` objects after normalization.
+ * @param {Partial<RoutingOptions> | null | undefined} a
+ * @param {Partial<RoutingOptions> | null | undefined} b
+ * @returns {boolean}
+ */
+export function routingOptionsEqual(a, b) {
+  const na = normalizeRoutingOptions(a);
+  const nb = normalizeRoutingOptions(b);
+  return (
+    na.surface_preference === nb.surface_preference &&
+    Math.abs(na.highway_penalty - nb.highway_penalty) < 1e-6 &&
+    Math.abs(na.oneway_penalty - nb.oneway_penalty) < 1e-6 &&
+    Math.abs(na.alley_penalty - nb.alley_penalty) < 1e-6 &&
+    Math.abs(na.backtrack_penalty - nb.backtrack_penalty) < 1e-6 &&
+    Math.abs(na.uturn_penalty_m - nb.uturn_penalty_m) < 1e-6
+  );
+}
+
+/**
+ * Return `true` when `opts` matches `DEFAULT_ROUTING_OPTIONS`.
+ * @param {Partial<RoutingOptions> | null | undefined} opts
+ * @returns {boolean}
+ */
+export function isDefaultRoutingOptions(opts) {
+  return routingOptionsEqual(opts, DEFAULT_ROUTING_OPTIONS);
+}
+
+/**
+ * Produce a concise human summary badge for routing options (e.g. `Default`, `Paved · Avoid Hwys`).
+ * @param {Partial<RoutingOptions> | null | undefined} opts
+ * @returns {string}
+ */
+export function summarizeRoutingOptions(opts) {
+  const n = normalizeRoutingOptions(opts);
+  if (isDefaultRoutingOptions(n)) return 'Default';
+
+  /** @type {string[]} */
+  const parts = [];
+  if (n.surface_preference === 'prefer_paved') parts.push('Paved');
+  else if (n.surface_preference === 'prefer_dirt') parts.push('Dirt');
+
+  let hwMatchedPreset = true;
+  if (Math.abs(n.highway_penalty - 1.0) < 1e-6) {
+    hwMatchedPreset = true;
+  } else if (Math.abs(n.highway_penalty - 3.5) < 1e-6) {
+    parts.push('Avoid Hwys');
+  } else if (Math.abs(n.highway_penalty - 8.0) < 1e-6) {
+    parts.push('No Hwys');
+  } else {
+    hwMatchedPreset = false;
+    if (n.highway_penalty >= 7.5) parts.push('No Hwys');
+    else if (n.highway_penalty >= 2.0) parts.push('Avoid Hwys');
+  }
+
+  const otherCustom =
+    !hwMatchedPreset ||
+    Math.abs(n.oneway_penalty - DEFAULT_ROUTING_OPTIONS.oneway_penalty) >= 1e-6 ||
+    Math.abs(n.alley_penalty - DEFAULT_ROUTING_OPTIONS.alley_penalty) >= 1e-6 ||
+    Math.abs(n.backtrack_penalty - DEFAULT_ROUTING_OPTIONS.backtrack_penalty) >= 1e-6 ||
+    Math.abs(n.uturn_penalty_m - DEFAULT_ROUTING_OPTIONS.uturn_penalty_m) >= 1e-6;
+  if (otherCustom) parts.push('Custom');
+
+  return parts.length > 0 ? parts.join(' · ') : 'Custom';
+}
+
 /** @type {RouteDraft} */
 export const EMPTY_DRAFT = Object.freeze({
   editingRouteId: null,
@@ -313,6 +473,7 @@ export const EMPTY_DRAFT = Object.freeze({
   controlPoints: Object.freeze([]),
   loopRoute: false,
   reverseRoute: false,
+  routing: DEFAULT_ROUTING_OPTIONS,
 });
 
 /**
@@ -476,6 +637,18 @@ export function setDraftReverse(draft, reverseRoute) {
 }
 
 /**
+ * Update pathfinder routing options immutably (returns same reference when unchanged).
+ * @param {RouteDraft} draft
+ * @param {Partial<RoutingOptions>} patch
+ * @returns {RouteDraft}
+ */
+export function setDraftRouting(draft, patch) {
+  const next = normalizeRoutingOptions({ ...draft.routing, ...patch });
+  if (routingOptionsEqual(draft.routing, next)) return draft;
+  return { ...draft, routing: next };
+}
+
+/**
  * Seed a fresh `RouteDraft` containing only user-authored source fields from a saved route.
  * @param {RouteDefinition} def
  * @returns {RouteDraft}
@@ -500,6 +673,7 @@ export function draftFromSavedRoute(def) {
     controlPoints,
     loopRoute: Boolean(def.loop_route),
     reverseRoute: Boolean(def.reverse),
+    routing: normalizeRoutingOptions(def.routing),
   };
 }
 
@@ -525,21 +699,41 @@ export function derivedSnapFromSavedRoute(draft, def) {
       ...(Array.isArray(def.surface_spans) && def.surface_spans.length > 0
         ? { surface_spans: def.surface_spans }
         : {}),
+      routing: normalizeRoutingOptions(def.routing),
       snapped_to_graph: true,
     },
   };
 }
 
 /**
+ * Deterministic key describing only the routing options portion of a snap request.
+ * @param {Partial<RoutingOptions> | null | undefined} opts
+ * @returns {string}
+ */
+export function routingSnapKey(opts) {
+  const r = normalizeRoutingOptions(opts);
+  return `${r.surface_preference},${r.highway_penalty.toFixed(2)},${r.oneway_penalty.toFixed(2)},${r.alley_penalty.toFixed(2)},${r.backtrack_penalty.toFixed(2)},${r.uturn_penalty_m.toFixed(1)}`;
+}
+
+/**
+ * Deterministic key describing the geometry portion (coordinates + `loopRoute`) of a snap request.
+ * @param {RouteDraft} draft
+ * @returns {string}
+ */
+export function draftGeometryKey(draft) {
+  const coords = draft.controlPoints.map((p) => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(';');
+  return `${draft.loopRoute ? 'loop' : 'open'}:${coords}`;
+}
+
+/**
  * Deterministic key describing the inputs that affect road snapping:
- * control-point coordinates and `loopRoute`.
+ * control-point coordinates, `loopRoute`, and `routing`.
  * Intentionally excludes `editingRouteId`, `name`, `reverseRoute`, and point labels.
  * @param {RouteDraft} draft
  * @returns {string}
  */
 export function draftSnapKey(draft) {
-  const coords = draft.controlPoints.map((p) => `${p.x.toFixed(2)},${p.y.toFixed(2)}`).join(';');
-  return `${draft.loopRoute ? 'loop' : 'open'}:${coords}`;
+  return `${draftGeometryKey(draft)}|r:${routingSnapKey(draft.routing)}`;
 }
 
 /**
@@ -873,7 +1067,13 @@ export function deriveRouteView(draft, snapped, options = {}) {
  * @returns {string | null}
  */
 export function serializeDraft(draft) {
-  if (draft.controlPoints.length === 0 && !draft.name.trim() && !draft.editingRouteId) {
+  const routing = normalizeRoutingOptions(draft.routing);
+  if (
+    draft.controlPoints.length === 0 &&
+    !draft.name.trim() &&
+    !draft.editingRouteId &&
+    isDefaultRoutingOptions(routing)
+  ) {
     return null;
   }
   return JSON.stringify({
@@ -881,6 +1081,7 @@ export function serializeDraft(draft) {
     name: draft.name,
     loopRoute: Boolean(draft.loopRoute),
     reverseRoute: Boolean(draft.reverseRoute),
+    routing,
     controlPoints: draft.controlPoints.map((cp) => ({
       id: cp.id,
       x: cp.x,
@@ -941,8 +1142,156 @@ export function deserializeDraft(raw) {
       controlPoints,
       loopRoute: Boolean(parsed.loopRoute),
       reverseRoute,
+      routing: normalizeRoutingOptions(parsed.routing),
     };
   } catch {
     return EMPTY_DRAFT;
   }
+}
+
+/**
+ * Compute cumulative 2D distances along `points` in effective ride direction.
+ * @param {readonly RoutePoint[]} points
+ * @param {boolean} reverse
+ * @returns {{ ordered: readonly RoutePoint[]; cum: number[]; total: number } | null}
+ */
+function buildRouteCum2d(points, reverse) {
+  if (!Array.isArray(points) || points.length < 2) return null;
+  const ordered = reverse ? points.slice().reverse() : points;
+  /** @type {number[]} */
+  const cum = [0];
+  let total = 0;
+  for (let i = 1; i < ordered.length; i += 1) {
+    const a = ordered[i - 1];
+    const b = ordered[i];
+    const step = Math.hypot(b.x - a.x, b.y - a.y);
+    if (Number.isFinite(step) && step > 0) total += step;
+    cum.push(total);
+  }
+  return { ordered, cum, total };
+}
+
+/**
+ * Interpolate `(x, y, elevM)` at clamped 2D distance `d` along a precomputed cumulative table.
+ * @param {readonly RoutePoint[]} ordered
+ * @param {readonly number[]} cum
+ * @param {number} total
+ * @param {number} distM
+ * @returns {{ x: number; y: number; elevM: number }}
+ */
+function interpAtDist2d(ordered, cum, total, distM) {
+  if (total <= 0) {
+    const p0 = ordered[0];
+    return { x: p0.x, y: p0.y, elevM: Number.isFinite(p0.z) ? p0.z : 0 };
+  }
+  const d = Math.max(0, Math.min(total, distM));
+  let lo = 0;
+  let hi = cum.length - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (cum[mid] <= d) lo = mid;
+    else hi = mid;
+  }
+  const d0 = cum[lo];
+  const d1 = cum[hi];
+  const span = d1 - d0;
+  const t = span > 1e-6 ? Math.max(0, Math.min(1, (d - d0) / span)) : 0;
+  const a = ordered[lo];
+  const b = ordered[hi];
+  const za = Number.isFinite(a.z) ? a.z : 0;
+  const zb = Number.isFinite(b.z) ? b.z : 0;
+  return {
+    x: a.x + (b.x - a.x) * t,
+    y: a.y + (b.y - a.y) * t,
+    elevM: za + (zb - za) * t,
+  };
+}
+
+/**
+ * Sample a route polyline at 2D distance `distM` in effective ride direction,
+ * returning interpolated `(x, y, elevM)` and a smooth local grade `%` over a ~40 m window.
+ * @param {readonly RoutePoint[]} points
+ * @param {number} distM
+ * @param {boolean} [reverse]
+ * @returns {RouteSample | null}
+ */
+export function sampleRouteAtDistance(points, distM, reverse = false) {
+  const table = buildRouteCum2d(points, reverse);
+  if (!table || !Number.isFinite(distM)) return null;
+  const { ordered, cum, total } = table;
+  const d = total > 0 ? Math.max(0, Math.min(total, distM)) : 0;
+  const pt = interpAtDist2d(ordered, cum, total, d);
+
+  let gradePct = 0;
+  if (total > 1e-3) {
+    const half = 20;
+    const d0 = Math.max(0, d - half);
+    const d1 = Math.min(total, d + half);
+    const span = d1 - d0;
+    if (span > 1e-3) {
+      const z0 = interpAtDist2d(ordered, cum, total, d0).elevM;
+      const z1 = interpAtDist2d(ordered, cum, total, d1).elevM;
+      gradePct = ((z1 - z0) / span) * 100;
+    }
+  }
+
+  return {
+    distanceM: d,
+    totalDistanceM: total,
+    x: pt.x,
+    y: pt.y,
+    elevM: pt.elevM,
+    gradePct,
+  };
+}
+
+/**
+ * Project world coordinates `(wx, wy)` onto the nearest segment of `points`
+ * in effective ride direction, returning `null` if farther than `maxDistM`.
+ * @param {readonly RoutePoint[]} points
+ * @param {number} wx
+ * @param {number} wy
+ * @param {boolean} [reverse]
+ * @param {number} [maxDistM]
+ * @returns {ProjectedRouteSample | null}
+ */
+export function projectPointOntoRoute(
+  points,
+  wx,
+  wy,
+  reverse = false,
+  maxDistM = Number.POSITIVE_INFINITY,
+) {
+  if (!Number.isFinite(wx) || !Number.isFinite(wy)) return null;
+  const table = buildRouteCum2d(points, reverse);
+  if (!table) return null;
+  const { ordered, cum, total } = table;
+
+  let bestD2 = Number.POSITIVE_INFINITY;
+  let bestDistM = 0;
+  for (let i = 0; i < ordered.length - 1; i += 1) {
+    const a = ordered[i];
+    const b = ordered[i + 1];
+    const vx = b.x - a.x;
+    const vy = b.y - a.y;
+    const len2 = vx * vx + vy * vy;
+    const t =
+      len2 > 1e-6 ? Math.max(0, Math.min(1, ((wx - a.x) * vx + (wy - a.y) * vy) / len2)) : 0;
+    const cx = a.x + vx * t;
+    const cy = a.y + vy * t;
+    const dx = wx - cx;
+    const dy = wy - cy;
+    const d2 = dx * dx + dy * dy;
+    if (d2 < bestD2) {
+      bestD2 = d2;
+      const segLen = cum[i + 1] - cum[i];
+      bestDistM = cum[i] + segLen * t;
+    }
+  }
+
+  const distToLineM = Math.sqrt(bestD2);
+  if (distToLineM > maxDistM) return null;
+  const sample = sampleRouteAtDistance(points, bestDistM, reverse);
+  if (!sample) return null;
+  return { ...sample, totalDistanceM: total, distToLineM };
 }

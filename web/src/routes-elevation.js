@@ -4,18 +4,26 @@
  */
 
 import { html, svg } from 'lit';
-import { orientSurfaceSpans, summarizeSurface, surfaceClassById } from './route-model.js';
+import {
+  isDefaultRoutingOptions,
+  orientSurfaceSpans,
+  summarizeRoutingOptions,
+  summarizeSurface,
+  surfaceClassById,
+} from './route-model.js';
 import {
   buildColoredRuns,
   formatDistance,
   formatElevation,
   gradeColor,
+  signed,
 } from './telemetry-format.js';
 
 /**
  * @typedef {import('./client.js').ActiveRouteSummary} ActiveRouteSummary
  * @typedef {import('./client.js').RouteDefinition} RouteDefinition
  * @typedef {import('./client.js').RoutePoint} RoutePoint
+ * @typedef {import('./route-model.js').RouteSample} RouteSample
  * @typedef {import('./route-model.js').RouteView} RouteView
  * @typedef {import('./route-model.js').RouteViewMode} RouteViewMode
  */
@@ -125,6 +133,8 @@ export function renderChevronIcon(collapsed) {
  *   activeGeom: RoutePoint[];
  *   graphLoaded: boolean;
  *   isImperial: boolean;
+ *   hoverSample?: (RouteSample & { source: 'elevation' | 'map' }) | null;
+ *   onHoverDistance?: (distM: number | null) => void;
  * }} params
  */
 export function renderElevationProfile(params) {
@@ -137,6 +147,8 @@ export function renderElevationProfile(params) {
     activeGeom,
     graphLoaded,
     isImperial,
+    hoverSample = null,
+    onHoverDistance,
   } = params;
   const draftGeom = view.geometry;
   const hasDraft = viewMode === 'edit' && view.displayPoints.length >= 2 && draftGeom.length >= 2;
@@ -171,12 +183,15 @@ export function renderElevationProfile(params) {
   /** @type {Array<{ d: number; z: number }>} */
   const rawPts = [];
   let cumD = 0;
+  let total2d = 0;
   rawPts.push({ d: 0, z: geom[0].z });
   for (let i = 1; i < geom.length; i += 1) {
     const a = geom[i - 1];
     const b = geom[i];
     const step = Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z);
     if (Number.isFinite(step)) cumD += step;
+    const step2d = Math.hypot(b.x - a.x, b.y - a.y);
+    if (Number.isFinite(step2d)) total2d += step2d;
     rawPts.push({ d: cumD, z: b.z });
   }
 
@@ -277,6 +292,55 @@ export function renderElevationProfile(params) {
     view.unsnappedLegs.length > 1
       ? `${view.unsnappedLegs.length} off-road segments: straight line`
       : 'Off-road segment: straight line';
+  const showActiveRoutingPill =
+    hasActive && activeRouteDef?.routing && !isDefaultRoutingOptions(activeRouteDef.routing);
+  const activeRoutingSummary = showActiveRoutingPill
+    ? summarizeRoutingOptions(activeRouteDef?.routing)
+    : '';
+
+  const hoverFrac =
+    hoverSample && hoverSample.totalDistanceM > 0
+      ? Math.max(0, Math.min(1, hoverSample.distanceM / hoverSample.totalDistanceM))
+      : null;
+  const hoverX = hoverFrac !== null ? padLeft + hoverFrac * plotW : null;
+  let hoverDotY = yBase;
+  if (hoverFrac !== null && sampled.length >= 2) {
+    const targetD = hoverFrac * totalD;
+    let lo = 0;
+    for (let i = 0; i < sampled.length - 1; i += 1) {
+      if (sampled[i + 1].d >= targetD) {
+        lo = i;
+        break;
+      }
+      lo = i;
+    }
+    const p0 = sampled[lo];
+    const p1 = sampled[Math.min(sampled.length - 1, lo + 1)];
+    const spanD = Math.max(1e-6, p1.d - p0.d);
+    const t = Math.max(0, Math.min(1, (targetD - p0.d) / spanD));
+    const z = p0.z + (p1.z - p0.z) * t;
+    hoverDotY = padTop + plotH * (1 - Math.max(0, Math.min(1, (z - zLo) / zSpan)));
+  }
+
+  /** @param {PointerEvent} ev */
+  const handleHoverPointer = (ev) => {
+    if (!onHoverDistance || total2d <= 0) return;
+    const el = /** @type {SVGSVGElement} */ (ev.currentTarget);
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const relX = ((ev.clientX - rect.left) / rect.width) * W;
+    const frac = Math.max(0, Math.min(1, (relX - padLeft) / plotW));
+    onHoverDistance(frac * total2d);
+  };
+
+  const handleHoverLeave = () => {
+    onHoverDistance?.(null);
+  };
+
+  const hoverLeftPct = hoverX !== null ? (hoverX / W) * 100 : 0;
+  const hoverTopPct = (hoverDotY / H) * 100;
+  const hoverFlipLeft = hoverFrac !== null && hoverFrac > 0.62;
+  const hoverGradeColor = hoverSample ? gradeColor(hoverSample.gradePct) : '';
 
   return html`
     <aside class="routes-card routes-float-profile" aria-label="Route elevation profile">
@@ -284,7 +348,17 @@ export function renderElevationProfile(params) {
         class="chart-well routes-profile-well ${view.retainedPriorSnap ? 'is-snapping' : ''}"
         data-testid="route-profile-chart"
       >
-        <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Pre-ride elevation and grade profile">
+        <svg
+          class="routes-elevation-svg"
+          viewBox="0 0 ${W} ${H}"
+          preserveAspectRatio="none"
+          role="img"
+          aria-label="Pre-ride elevation and grade profile"
+          @pointermove=${handleHoverPointer}
+          @pointerdown=${handleHoverPointer}
+          @pointerleave=${handleHoverLeave}
+          @pointercancel=${handleHoverLeave}
+        >
           ${
             progressX !== null
               ? svg`
@@ -399,6 +473,20 @@ export function renderElevationProfile(params) {
                 `
               : null
           }
+          ${
+            hoverX !== null
+              ? svg`
+                  <rect
+                    class="route-hover-hairline"
+                    data-testid="route-hover-hairline"
+                    x=${(hoverX - 0.75).toFixed(1)}
+                    y=${padTop}
+                    width="1.5"
+                    height=${yBase - padTop}
+                  />
+                `
+              : null
+          }
         </svg>
         ${
           progressX !== null
@@ -409,13 +497,36 @@ export function renderElevationProfile(params) {
               ></span>`
             : null
         }
+        ${
+          hoverX !== null && hoverSample
+            ? html`
+                <span
+                  class="chart-dot route-hover-dot"
+                  data-testid="route-hover-dot"
+                  style="left: ${hoverLeftPct.toFixed(2)}%; top: ${hoverTopPct.toFixed(2)}%; --dot-color: ${hoverGradeColor}"
+                  aria-hidden="true"
+                ></span>
+                <div
+                  class="route-hover-readout ${hoverFlipLeft ? 'is-flip-left' : ''}"
+                  data-testid="route-hover-readout"
+                  style="left: ${hoverLeftPct.toFixed(2)}%;"
+                >
+                  <span>${formatDistance(hoverSample.distanceM, isImperial)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span>${formatElevation(hoverSample.elevM, isImperial)}</span>
+                  <span aria-hidden="true">·</span>
+                  <span style="color: ${hoverGradeColor}">${signed(hoverSample.gradePct, 1)}%</span>
+                </div>
+              `
+            : null
+        }
         <span class="chart-tag chart-tag-tl">${tagLeft}</span>
         <span class="chart-tag chart-tag-tr" data-testid="route-profile-stats">
           ${formatDistance(displayDistM, isImperial)} · +${formatElevation(gainM, isImperial)} · ${wpCount} WP
         </span>
       </div>
       ${
-        surfaceBreakdown.length > 0
+        surfaceBreakdown.length > 0 || showActiveRoutingPill
           ? html`
               <div class="route-surface-summary" data-testid="route-surface-summary">
                 <div class="route-surface-pills">
@@ -431,6 +542,19 @@ export function renderElevationProfile(params) {
                       </span>
                     `,
                   )}
+                  ${
+                    showActiveRoutingPill
+                      ? html`
+                          <span
+                            class="route-routing-pill"
+                            data-testid="active-route-routing-pill"
+                            title="Route pathfinder preference"
+                          >
+                            ${activeRoutingSummary}
+                          </span>
+                        `
+                      : null
+                  }
                 </div>
               </div>
             `

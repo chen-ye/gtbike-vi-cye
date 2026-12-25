@@ -1084,6 +1084,7 @@ mod tests {
             profile_samples: vec![128; 4],
             surface: Default::default(),
             surface_spans: vec![],
+            routing: Default::default(),
             created_at_unix_s: 100,
             updated_at_unix_s: 100,
         };

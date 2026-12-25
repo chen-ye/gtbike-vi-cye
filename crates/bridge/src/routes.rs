@@ -9,9 +9,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use gtbikevi_physics::{
     build_profile_samples, compute_path_stats, decimate_to_waypoints, sample_upcoming_elevation,
-    RoadGraph, RouteAnchor, RouteDefinition, RoutePoint, RouteWaypoint, SurfaceBreakdown,
-    SurfaceSpan, DEFAULT_PROFILE_SAMPLES, DEFAULT_WP_HEADING_DEG, DEFAULT_WP_MAX_SPACING_M,
-    DEFAULT_WP_MIN_SPACING_M,
+    RoadGraph, RouteAnchor, RouteDefinition, RoutePoint, RouteWaypoint, RoutingOptions,
+    SurfaceBreakdown, SurfaceSpan, DEFAULT_PROFILE_SAMPLES, DEFAULT_WP_HEADING_DEG,
+    DEFAULT_WP_MAX_SPACING_M, DEFAULT_WP_MIN_SPACING_M,
 };
 use gtbikevi_protocol::RouteTarget;
 use serde::{Deserialize, Serialize};
@@ -141,6 +141,8 @@ pub struct SnappedRouteResponse {
     pub snapped_to_graph: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsnapped_legs: Vec<usize>,
+    #[serde(default)]
+    pub routing: RoutingOptions,
 }
 
 /// GPX recording file metadata returned by `GET /api/recordings`.
@@ -727,6 +729,7 @@ impl RouteManager {
             profile_samples,
             surface: SurfaceBreakdown::default(),
             surface_spans: Vec::new(),
+            routing: RoutingOptions::default(),
             created_at_unix_s: existing_created_at.unwrap_or(now),
             updated_at_unix_s: now,
         }
@@ -777,16 +780,29 @@ impl RouteManager {
 
 /// Snap anchors using an optional `Arc<RoadGraph>`, or fall back to direct chord geometry.
 /// Designed to run inside `tokio::task::spawn_blocking` so heavy A* searches never stall Tokio.
+#[cfg(test)]
 pub fn snap_route_with_graph(
     graph: Option<Arc<RoadGraph>>,
     anchors: &[RouteAnchor],
     loop_route: bool,
 ) -> Result<SnappedRouteResponse, String> {
+    snap_route_with_graph_and_options(graph, anchors, loop_route, RoutingOptions::default())
+}
+
+/// Snap anchors using an optional `Arc<RoadGraph>` and configurable, admissible [`RoutingOptions`],
+/// or fall back to direct chord geometry when no road graph is loaded.
+pub fn snap_route_with_graph_and_options(
+    graph: Option<Arc<RoadGraph>>,
+    anchors: &[RouteAnchor],
+    loop_route: bool,
+    options: RoutingOptions,
+) -> Result<SnappedRouteResponse, String> {
     if anchors.is_empty() {
         return Err("at least one anchor is required".to_string());
     }
+    let options = options.sanitized();
     if let Some(graph) = graph {
-        let snapped = graph.snap_route(anchors, loop_route)?;
+        let snapped = graph.snap_route_with_options(anchors, loop_route, options)?;
         return Ok(SnappedRouteResponse {
             anchors: snapped.anchors,
             waypoints: snapped.waypoints,
@@ -799,6 +815,7 @@ pub fn snap_route_with_graph(
             leg_geom_offsets: snapped.leg_geom_offsets,
             snapped_to_graph: snapped.snapped_to_graph,
             unsnapped_legs: snapped.unsnapped_legs,
+            routing: snapped.routing,
         });
     }
 
@@ -856,6 +873,7 @@ pub fn snap_route_with_graph(
         leg_geom_offsets,
         snapped_to_graph: false,
         unsnapped_legs,
+        routing: options,
     })
 }
 
@@ -1039,6 +1057,7 @@ mod tests {
             profile_samples: vec![10, 80, 160, 240],
             surface: SurfaceBreakdown::default(),
             surface_spans: Vec::new(),
+            routing: RoutingOptions::default(),
             created_at_unix_s: 100,
             updated_at_unix_s: 200,
         }

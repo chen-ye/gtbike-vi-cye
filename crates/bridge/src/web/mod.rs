@@ -296,12 +296,17 @@ pub fn build_router(
         .route("/api/map/shields", get(routes_api::get_map_shields))
         .route(
             "/api/routes",
-            get(routes_api::get_routes).post(routes_api::post_save_route),
+            get(routes_api::get_routes)
+                .post(routes_api::post_save_route)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
-        .route("/api/routes/snap", post(routes_api::post_snap_route))
+        .route(
+            "/api/routes/snap",
+            post(routes_api::post_snap_route).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
+        )
         .route(
             "/api/routes/import-gpx",
-            post(routes_api::post_import_gpx).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
+            post(routes_api::post_import_gpx).layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route(
             "/api/routes/from-recording",
@@ -311,7 +316,10 @@ pub fn build_router(
         .route("/api/routes/stop", post(routes_api::post_stop_route))
         .route(
             "/api/routes/{id}",
-            get(routes_api::get_route_by_id).delete(routes_api::delete_route_by_id),
+            get(routes_api::get_route_by_id)
+                .put(routes_api::put_save_route)
+                .delete(routes_api::delete_route_by_id)
+                .layer(DefaultBodyLimit::max(16 * 1024 * 1024)),
         )
         .route("/api/routes/{id}/gpx", get(routes_api::get_route_gpx))
         .route("/api/recordings", get(routes_api::get_recordings))
@@ -1001,6 +1009,147 @@ mod tests {
         assert!(!miss_snap.snapped_to_graph);
         assert_eq!(miss_snap.unsnapped_legs, vec![0]);
         assert!(miss_snap.surface.is_empty());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn routes_routing_options_snap_save_put_and_get_roundtrip() {
+        use gtbikevi_physics::{RoadGraph, SurfacePreference, ROAD_CLASS_DIRT, ROAD_CLASS_HIGHWAY};
+
+        let state = make_test_web_state(
+            PathBuf::from("nonexistent-map-dir"),
+            PathBuf::from("nonexistent-out-dir"),
+        );
+        {
+            // Shortest direct path is highway (0-1-2 = 200 m), slightly longer trail is dirt (0-3-4-2 = ~270 m).
+            let g = RoadGraph::from_raw_nodes(
+                vec![
+                    (0.0, 0.0, 0.0, vec![1 << 1, 3 << 1]),
+                    (100.0, 0.0, 0.0, vec![0 << 1, 2 << 1]),
+                    (200.0, 0.0, 0.0, vec![1 << 1, 4 << 1]),
+                    (50.0, 50.0, 0.0, vec![0 << 1, 4 << 1]),
+                    (150.0, 50.0, 0.0, vec![3 << 1, 2 << 1]),
+                ],
+                vec![],
+            )
+            .unwrap()
+            .with_node_classes(vec![
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_DIRT,
+                ROAD_CLASS_DIRT,
+            ]);
+            let mut mgr = state.route_manager.write().await;
+            mgr.set_graph_ready(Arc::new(g));
+        }
+
+        let app = build_router(PathBuf::from("."), None, state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/routes/snap",
+            Some(
+                r#"{
+                    "anchors": [{"x": 0, "y": 0}, {"x": 200, "y": 0}],
+                    "loop_route": false,
+                    "routing": {
+                        "surface_preference": "prefer_dirt",
+                        "highway_penalty": 4.0,
+                        "oneway_penalty": 0.2,
+                        "alley_penalty": 3.0,
+                        "backtrack_penalty": 2.5,
+                        "uturn_penalty_m": 120.0
+                    }
+                }"#,
+            ),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let snapped: SnappedRouteResponse = serde_json::from_str(&body).unwrap();
+        assert!(snapped.snapped_to_graph);
+        assert!(snapped.surface.dirt_m > 200.0);
+        assert_eq!(snapped.routing.surface_preference, SurfacePreference::PreferDirt);
+        assert_eq!(snapped.routing.highway_penalty, 4.0);
+        assert_eq!(snapped.routing.oneway_penalty, 1.0); // sanitized >= 1.0
+        assert_eq!(snapped.routing.alley_penalty, 3.0);
+        assert_eq!(snapped.routing.backtrack_penalty, 2.5);
+        assert_eq!(snapped.routing.uturn_penalty_m, 120.0);
+
+        // Save route with custom routing (and out-of-range value sanitized on save).
+        let (st, body) = http_req(
+            addr,
+            "POST",
+            "/api/routes",
+            Some(
+                r#"{
+                    "name": "Dirt Loop",
+                    "anchors": [{"x": 0, "y": 0}, {"x": 200, "y": 0}],
+                    "loop_route": false,
+                    "routing": {
+                        "surface_preference": "prefer_dirt",
+                        "highway_penalty": 4.0,
+                        "oneway_penalty": 0.5,
+                        "alley_penalty": 2.2,
+                        "backtrack_penalty": 2.2,
+                        "uturn_penalty_m": 900.0
+                    }
+                }"#,
+            ),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let saved: RouteDefinition = serde_json::from_str(&body).unwrap();
+        assert_eq!(saved.id, "dirt-loop");
+        assert!(saved.surface.dirt_m > 200.0);
+        assert_eq!(saved.routing.surface_preference, SurfacePreference::PreferDirt);
+        assert_eq!(saved.routing.oneway_penalty, 1.0);
+        assert_eq!(saved.routing.uturn_penalty_m, 500.0);
+
+        // GET returns persisted sanitized routing.
+        let (st, body) = http_req(addr, "GET", "/api/routes/dirt-loop", None).await;
+        assert_eq!(st, 200);
+        let loaded: RouteDefinition = serde_json::from_str(&body).unwrap();
+        assert_eq!(loaded.routing, saved.routing);
+
+        // PUT updates route routing options and persists them.
+        let (st, body) = http_req(
+            addr,
+            "PUT",
+            "/api/routes/dirt-loop",
+            Some(
+                r#"{
+                    "name": "Dirt Loop",
+                    "anchors": [{"x": 0, "y": 0}, {"x": 200, "y": 0}],
+                    "loop_route": false,
+                    "routing": {
+                        "surface_preference": "prefer_paved",
+                        "highway_penalty": 1.0,
+                        "oneway_penalty": 8.0
+                    }
+                }"#,
+            ),
+        )
+        .await;
+        assert_eq!(st, 200);
+        let updated: RouteDefinition = serde_json::from_str(&body).unwrap();
+        assert_eq!(updated.id, "dirt-loop");
+        assert_eq!(updated.routing.surface_preference, SurfacePreference::PreferPaved);
+        assert_eq!(updated.routing.oneway_penalty, 8.0);
+        assert_eq!(updated.surface.dirt_m, 0.0);
+        assert!(updated.surface.highway_m >= 199.0);
+
+        let (st, body) = http_req(addr, "GET", "/api/routes/dirt-loop", None).await;
+        assert_eq!(st, 200);
+        let reloaded: RouteDefinition = serde_json::from_str(&body).unwrap();
+        assert_eq!(reloaded.routing, updated.routing);
 
         server.abort();
     }

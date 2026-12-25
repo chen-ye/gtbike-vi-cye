@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_ROUTING_OPTIONS,
   EMPTY_DRAFT,
   SURFACE_CLASSES,
   anchorGeomIndices,
@@ -17,14 +18,20 @@ import {
   exitEditMode,
   initialViewMode,
   insertControlPoint,
+  isDefaultRoutingOptions,
   moveControlPoint,
+  normalizeRoutingOptions,
   orientSurfaceSpans,
+  projectPointOntoRoute,
   removeControlPoint,
   reorderControlPoint,
+  sampleRouteAtDistance,
   serializeDraft,
   setDraftLoop,
   setDraftName,
   setDraftReverse,
+  setDraftRouting,
+  summarizeRoutingOptions,
   summarizeSurface,
   undoControlPoint,
 } from '../src/route-model.js';
@@ -677,4 +684,124 @@ test('downsampleTrail uniformly resamples and always preserves start and end poi
   }
   // Does not mutate input array.
   assert.equal(pts.length, 1200);
+});
+
+test('normalizeRoutingOptions, summarizeRoutingOptions, setDraftRouting, and snap key reactivity', () => {
+  assert.equal(isDefaultRoutingOptions(DEFAULT_ROUTING_OPTIONS), true);
+  assert.equal(isDefaultRoutingOptions(normalizeRoutingOptions(null)), true);
+  assert.equal(summarizeRoutingOptions(DEFAULT_ROUTING_OPTIONS), 'Default');
+
+  // Clamping and non-finite sanitation match Rust admissible bounds.
+  const clamped = normalizeRoutingOptions({
+    surface_preference: 'prefer_paved',
+    highway_penalty: 99,
+    oneway_penalty: 0.2,
+    alley_penalty: Number.NaN,
+    backtrack_penalty: 2.2,
+    uturn_penalty_m: -50,
+  });
+  assert.deepEqual(clamped, {
+    surface_preference: 'prefer_paved',
+    highway_penalty: 10,
+    oneway_penalty: 1,
+    alley_penalty: DEFAULT_ROUTING_OPTIONS.alley_penalty,
+    backtrack_penalty: 2.2,
+    uturn_penalty_m: 0,
+  });
+
+  // Preset summaries stay concise.
+  assert.equal(
+    summarizeRoutingOptions({ surface_preference: 'prefer_paved', highway_penalty: 3.5 }),
+    'Paved · Avoid Hwys',
+  );
+  assert.equal(summarizeRoutingOptions({ surface_preference: 'prefer_dirt' }), 'Dirt');
+  assert.equal(summarizeRoutingOptions({ highway_penalty: 8.0 }), 'No Hwys');
+  assert.equal(
+    summarizeRoutingOptions({ surface_preference: 'prefer_dirt', oneway_penalty: 7.0 }),
+    'Dirt · Custom',
+  );
+
+  // setDraftRouting is immutable, no-ops on identical values, and updates draftSnapKey + localStorage payload.
+  let draft = appendControlPoint(EMPTY_DRAFT, 0, 0, 'a');
+  draft = appendControlPoint(draft, 500, 0, 'b');
+  const baseKey = draftSnapKey(draft);
+  assert.equal(setDraftRouting(draft, { surface_preference: 'balanced' }), draft);
+
+  const custom = setDraftRouting(draft, {
+    surface_preference: 'prefer_paved',
+    highway_penalty: 3.5,
+  });
+  assert.ok(custom !== draft);
+  assert.equal(draft.routing.surface_preference, 'balanced');
+  assert.ok(draftSnapKey(custom) !== baseKey);
+
+  const serialized = serializeDraft(custom);
+  assert.ok(serialized);
+  const restored = deserializeDraft(serialized);
+  assert.deepEqual(restored.routing, custom.routing);
+});
+
+test('sampleRouteAtDistance and projectPointOntoRoute handle forward, reversed, clamping, and maxDistM', () => {
+  const pts = [
+    { x: 0, y: 0, z: 10 },
+    { x: 100, y: 0, z: 15 }, // 5% up
+    { x: 200, y: 0, z: 10 }, // 5% down
+  ];
+
+  // Start, mid, end (forward)
+  const s0 = sampleRouteAtDistance(pts, -25, false);
+  assert.ok(s0);
+  assert.equal(s0.distanceM, 0);
+  assert.equal(s0.x, 0);
+  assert.equal(s0.elevM, 10);
+  assert.ok(Math.abs(s0.gradePct - 5) < 0.05);
+
+  const sMid = sampleRouteAtDistance(pts, 50, false);
+  assert.ok(sMid);
+  assert.equal(sMid.distanceM, 50);
+  assert.equal(sMid.x, 50);
+  assert.equal(sMid.elevM, 12.5);
+  assert.ok(Math.abs(sMid.gradePct - 5) < 0.05);
+
+  // Peak (centered 40m window straddles +5% and -5% symmetrically -> ~0% grade)
+  const sPeak = sampleRouteAtDistance(pts, 100, false);
+  assert.ok(sPeak);
+  assert.equal(sPeak.elevM, 15);
+  assert.ok(Math.abs(sPeak.gradePct) < 0.05);
+
+  const sDown = sampleRouteAtDistance(pts, 150, false);
+  assert.ok(sDown);
+  assert.ok(Math.abs(sDown.gradePct - -5) < 0.05);
+
+  const sEnd = sampleRouteAtDistance(pts, 999, false);
+  assert.ok(sEnd);
+  assert.equal(sEnd.distanceM, 200);
+  assert.equal(sEnd.x, 200);
+
+  // Reversed direction flips distance and grade sign
+  const sRev = sampleRouteAtDistance(pts, 50, true);
+  assert.ok(sRev);
+  assert.equal(sRev.x, 150);
+  assert.equal(sRev.elevM, 12.5);
+  assert.ok(Math.abs(sRev.gradePct - 5) < 0.05);
+
+  // Projection (forward + reversed + maxDistM)
+  const pFwd = projectPointOntoRoute(pts, 50, 12, false, 20);
+  assert.ok(pFwd);
+  assert.equal(Math.round(pFwd.distanceM), 50);
+  assert.equal(Math.round(pFwd.x), 50);
+  assert.equal(Math.round(pFwd.y), 0);
+  assert.ok(Math.abs(pFwd.distToLineM - 12) < 0.01);
+
+  assert.equal(projectPointOntoRoute(pts, 50, 25, false, 20), null);
+
+  const pRev = projectPointOntoRoute(pts, 50, 5, true, 20);
+  assert.ok(pRev);
+  assert.equal(Math.round(pRev.distanceM), 150);
+  assert.equal(Math.round(pRev.x), 50);
+
+  // Invalid inputs return null cleanly
+  assert.equal(sampleRouteAtDistance([], 10), null);
+  assert.equal(sampleRouteAtDistance([pts[0]], 0), null);
+  assert.equal(projectPointOntoRoute(pts, Number.NaN, 0), null);
 });

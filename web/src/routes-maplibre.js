@@ -16,7 +16,6 @@ import {
   EMPTY_POINT_FC,
   INITIAL_CENTER,
   INITIAL_ZOOM,
-  LANDMARK_CATEGORY_COLORS,
   MAP_FONT_REGULAR,
   MAP_GLYPHS_URL,
   MAP_MAX_BOUNDS,
@@ -32,6 +31,7 @@ import {
   pointsToLineFc,
   prefersReducedMotion,
 } from './map-common.js';
+import { registerMapPoiIcons } from './map-icons.js';
 import {
   SHAPE_DRAG_THRESHOLD_PX,
   canAppendOnClick,
@@ -115,6 +115,9 @@ import { buildRoadsGeoJson, surfaceClassByKey } from './route-model.js';
  *   onDismissLandmark: () => void;
  *   onClearMarkersDirty: () => void;
  *   onAutoFrameLock: () => void;
+ *   getInitialCamera?: () => { x: number; y: number; z: number } | null;
+ *   onCameraSettled?: (cam: { x: number; y: number; z: number }) => void;
+ *   onRouteHoverPoint?: (gx: number | null, gy: number | null) => void;
  *   onStyleLoaded: () => void;
  *   onFallbackToSvg: () => void;
  * }} RoutesMapLibreCallbacks
@@ -234,33 +237,6 @@ export function resolveTileUrl(theme, tileVersions) {
   return `pmtiles://https://map-tiles.b-cdn.net/assets/gtavi/${file}`;
 }
 
-/** @returns {import('maplibre-gl').DataDrivenPropertyValueSpecification<string>} */
-function landmarkColorExpr() {
-  return [
-    'match',
-    ['get', 'category'],
-    'native_waink_landmarks',
-    LANDMARK_CATEGORY_COLORS.native_waink_landmarks,
-    'native_waink_curiosities',
-    LANDMARK_CATEGORY_COLORS.native_waink_curiosities,
-    'native_waink_sculptures',
-    LANDMARK_CATEGORY_COLORS.native_waink_sculptures,
-    'native_1010_murals',
-    LANDMARK_CATEGORY_COLORS.native_1010_murals,
-    'native_book_swaps',
-    LANDMARK_CATEGORY_COLORS.native_book_swaps,
-    'challenge_skyscrapers',
-    LANDMARK_CATEGORY_COLORS.challenge_skyscrapers,
-    'native_meditations',
-    LANDMARK_CATEGORY_COLORS.native_meditations,
-    'native_golf_courses',
-    LANDMARK_CATEGORY_COLORS.native_golf_courses,
-    'native_minigolf_venues',
-    LANDMARK_CATEGORY_COLORS.native_minigolf_venues,
-    '#38bdf8',
-  ];
-}
-
 /**
  * @param {'night' | 'day'} theme
  * @param {MapTileVersions | undefined} [tileVersions]
@@ -315,6 +291,10 @@ export function buildMapStyle(theme, tileVersions) {
         type: 'geojson',
         data: EMPTY_POINT_FC,
       },
+      'route-hover-cursor': {
+        type: 'geojson',
+        data: EMPTY_POINT_FC,
+      },
     },
     layers: [
       {
@@ -352,22 +332,6 @@ export function buildMapStyle(theme, tileVersions) {
       ...buildRegionSymbolLayers(theme),
       buildShieldSymbolLayer(theme),
       {
-        id: 'landmarks-circles',
-        type: 'circle',
-        source: 'scenic-landmarks',
-        minzoom: 9.5,
-        layout: {
-          visibility: 'none',
-        },
-        paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 9.5, 4.5, 14, 6],
-          'circle-color': landmarkColorExpr(),
-          'circle-opacity': 0.94,
-          'circle-stroke-width': 1.6,
-          'circle-stroke-color': isDay ? '#f4f1ea' : '#0a0e14',
-        },
-      },
-      {
         id: 'landmarks-selected',
         type: 'circle',
         source: 'scenic-landmarks',
@@ -377,10 +341,46 @@ export function buildMapStyle(theme, tileVersions) {
           visibility: 'none',
         },
         paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 9.5, 9, 14, 11],
-          'circle-color': 'rgba(0, 0, 0, 0)',
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 9.5, 14, 12, 17, 14.5, 19.5],
+          'circle-color': isDay ? 'rgba(248, 250, 252, 0.32)' : 'rgba(56, 189, 248, 0.2)',
           'circle-stroke-width': 2.5,
           'circle-stroke-color': isDay ? '#0f172a' : '#f8fafc',
+        },
+      },
+      {
+        id: 'landmarks-layer',
+        type: 'symbol',
+        source: 'scenic-landmarks',
+        minzoom: 9.5,
+        layout: {
+          visibility: 'none',
+          'icon-image': ['get', 'icon'],
+          'icon-size': ['interpolate', ['linear'], ['zoom'], 9.5, 0.72, 12, 0.92, 14.5, 1.05],
+          'icon-padding': 2,
+          'icon-allow-overlap': false,
+          'symbol-sort-key': [
+            'match',
+            ['get', 'category'],
+            'native_waink_landmarks',
+            0,
+            'challenge_skyscrapers',
+            1,
+            'native_waink_curiosities',
+            2,
+            'native_golf_courses',
+            3,
+            'native_meditations',
+            4,
+            'native_waink_sculptures',
+            5,
+            'native_1010_murals',
+            6,
+            'native_book_swaps',
+            7,
+            'native_minigolf_venues',
+            8,
+            9,
+          ],
         },
       },
       {
@@ -390,12 +390,12 @@ export function buildMapStyle(theme, tileVersions) {
         minzoom: 13,
         layout: {
           visibility: 'none',
-          'text-field': ['get', 'name'],
+          'text-field': ['get', 'mapLabel'],
           'text-font': [MAP_FONT_REGULAR],
           'text-size': 11,
           'text-optional': true,
           'text-anchor': 'top',
-          'text-offset': [0, 0.85],
+          'text-offset': [0, 1.35],
           'text-padding': 4,
           'text-max-width': 10,
         },
@@ -436,6 +436,17 @@ export function buildMapStyle(theme, tileVersions) {
           'line-color': '#f59e0b',
           'line-width': 3.5,
           'line-opacity': 0.92,
+        },
+      },
+      {
+        id: 'active-route-hit',
+        type: 'line',
+        source: 'active-route-line',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': '#f59e0b',
+          'line-width': 18,
+          'line-opacity': 0.01,
         },
       },
       {
@@ -521,6 +532,26 @@ export function buildMapStyle(theme, tileVersions) {
           'circle-stroke-color': '#f8fafc',
         },
       },
+      {
+        id: 'route-hover-cursor-halo',
+        type: 'circle',
+        source: 'route-hover-cursor',
+        paint: {
+          'circle-radius': 10,
+          'circle-color': isDay ? 'rgba(15, 23, 42, 0.24)' : 'rgba(56, 189, 248, 0.26)',
+        },
+      },
+      {
+        id: 'route-hover-cursor-dot',
+        type: 'circle',
+        source: 'route-hover-cursor',
+        paint: {
+          'circle-radius': 5,
+          'circle-color': isDay ? '#0284c7' : '#38bdf8',
+          'circle-stroke-width': 2,
+          'circle-stroke-color': isDay ? '#0f172a' : '#f8fafc',
+        },
+      },
     ],
   };
 }
@@ -570,6 +601,7 @@ export class RoutesMapLibreController {
   #onMapLineTouchCancel = null;
   #styleReady = false;
   #tileLoaded = false;
+  #landmarksAllowOverlap = false;
 
   /** @param {RoutesMapLibreCallbacks} callbacks */
   constructor(callbacks) {
@@ -592,11 +624,12 @@ export class RoutesMapLibreController {
       const theme = this.#cb.getTheme();
       const tileVersions = this.#cb.getTileVersions();
       this.#appliedTileUrl = resolveTileUrl(theme, tileVersions);
+      const initialCam = this.#cb.getInitialCamera?.() ?? null;
       const map = new maplibregl.Map({
         container,
         style: buildMapStyle(theme, tileVersions),
-        center: INITIAL_CENTER,
-        zoom: INITIAL_ZOOM,
+        center: initialCam ? gameToLngLat(initialCam.x, initialCam.y) : INITIAL_CENTER,
+        zoom: initialCam ? initialCam.z : INITIAL_ZOOM,
         minZoom: 8,
         maxZoom: 16,
         maxBounds: MAP_MAX_BOUNDS,
@@ -607,7 +640,14 @@ export class RoutesMapLibreController {
 
       map.on('style.load', () => {
         this.#styleReady = true;
+        this.#landmarksAllowOverlap = false;
+        registerMapPoiIcons(map);
+        this.#syncLandmarksOverlap(map);
         this.#cb.onStyleLoaded();
+      });
+
+      map.on('zoom', () => {
+        this.#syncLandmarksOverlap(map);
       });
 
       map.on('dragstart', () => {
@@ -620,6 +660,13 @@ export class RoutesMapLibreController {
           this.#cb.onAutoFrameLock();
           this.#cb.onDismissLandmark();
         }
+      });
+
+      map.on('moveend', () => {
+        if (!this.#cb.onCameraSettled) return;
+        const center = map.getCenter();
+        const [gx, gy] = lngLatToGame(center.lng, center.lat);
+        this.#cb.onCameraSettled({ x: gx, y: gy, z: map.getZoom() });
       });
 
       map.on('load', () => {
@@ -656,32 +703,42 @@ export class RoutesMapLibreController {
     }
   }
 
+  /** @param {import('maplibre-gl').Map} map */
+  #syncLandmarksOverlap(map) {
+    if (!map.getLayer('landmarks-layer')) return;
+    const allow = map.getZoom() >= 12.5;
+    if (allow !== this.#landmarksAllowOverlap) {
+      this.#landmarksAllowOverlap = allow;
+      map.setLayoutProperty('landmarks-layer', 'icon-allow-overlap', allow);
+    }
+  }
+
   /**
    * @param {import('maplibre-gl').Map} map
    * @param {import('maplibre-gl').PointLike} point
    */
   #hasLandmarkHit(map, point) {
     return (
-      Boolean(map.getLayer('landmarks-circles')) &&
-      map.queryRenderedFeatures(point, { layers: ['landmarks-circles'] }).length > 0
+      Boolean(map.getLayer('landmarks-layer')) &&
+      map.queryRenderedFeatures(point, { layers: ['landmarks-layer'] }).length > 0
     );
   }
 
   /** @param {import('maplibre-gl').Map} map */
   #bindRouteInteractionHandlers(map) {
-    map.on('mouseenter', 'landmarks-circles', () => {
+    map.on('mouseenter', 'landmarks-layer', () => {
       if (this.#cb.getInteraction().kind !== 'shaping-leg') {
         map.getCanvas().style.cursor = 'pointer';
       }
     });
 
-    map.on('mouseleave', 'landmarks-circles', () => {
+    map.on('mouseleave', 'landmarks-layer', () => {
       if (this.#cb.getInteraction().kind !== 'shaping-leg') {
         map.getCanvas().style.cursor = '';
       }
     });
 
-    map.on('click', 'landmarks-circles', (ev) => {
+    map.on('click', 'landmarks-layer', (ev) => {
       const feat = ev.features?.[0];
       const props = feat?.properties;
       if (!props || typeof props.name !== 'string') return;
@@ -713,6 +770,7 @@ export class RoutesMapLibreController {
           map.queryRenderedFeatures(ev.point, { layers: ['route-anchors-dots-layer'] }).length > 0)
       ) {
         this.updateLineHoverMarker(null, false);
+        this.#cb.onRouteHoverPoint?.(null, null);
         return;
       }
       const [gx, gy] = lngLatToGame(ev.lngLat.lng, ev.lngLat.lat);
@@ -720,12 +778,32 @@ export class RoutesMapLibreController {
       if (!leg) return;
       map.getCanvas().style.cursor = 'pointer';
       this.updateLineHoverMarker({ x: leg.closestX, y: leg.closestY }, false);
+      this.#cb.onRouteHoverPoint?.(gx, gy);
     });
 
     map.on('mouseleave', 'route-hit', () => {
       if (this.#cb.getInteraction().kind === 'shaping-leg') return;
       map.getCanvas().style.cursor = '';
       this.updateLineHoverMarker(null, false);
+      this.#cb.onRouteHoverPoint?.(null, null);
+    });
+
+    map.on('mousemove', 'active-route-hit', (ev) => {
+      if (
+        this.#cb.getViewMode() !== 'view' ||
+        !canShowLineHover(this.#cb.getInteraction()) ||
+        this.#hasLandmarkHit(map, ev.point)
+      ) {
+        this.#cb.onRouteHoverPoint?.(null, null);
+        return;
+      }
+      const [gx, gy] = lngLatToGame(ev.lngLat.lng, ev.lngLat.lat);
+      this.#cb.onRouteHoverPoint?.(gx, gy);
+    });
+
+    map.on('mouseleave', 'active-route-hit', () => {
+      if (this.#cb.getViewMode() !== 'view') return;
+      this.#cb.onRouteHoverPoint?.(null, null);
     });
 
     map.on('mousedown', 'route-hit', (ev) => {
@@ -955,6 +1033,7 @@ export class RoutesMapLibreController {
       this.#map.getCanvas().style.cursor = '';
     }
     this.updateLineHoverMarker(null, false);
+    this.#cb.onRouteHoverPoint?.(null, null);
   }
 
   resize() {
@@ -967,6 +1046,7 @@ export class RoutesMapLibreController {
     const nextUrl = resolveTileUrl(theme, tileVersions);
     this.#appliedTileUrl = nextUrl;
     this.#styleReady = false;
+    this.#landmarksAllowOverlap = false;
     this.#map.setStyle(buildMapStyle(theme, tileVersions));
   }
 
@@ -1004,6 +1084,15 @@ export class RoutesMapLibreController {
       center: gameToLngLat(posX, posY),
       zoom: Math.max(this.#map.getZoom(), 13),
       duration: prefersReducedMotion() ? 0 : 450,
+    });
+  }
+
+  /** @param {number} x @param {number} y @param {number} z */
+  jumpToCamera(x, y, z) {
+    if (!this.#map) return;
+    this.#map.jumpTo({
+      center: gameToLngLat(x, y),
+      zoom: z,
     });
   }
 
@@ -1114,11 +1203,12 @@ export class RoutesMapLibreController {
     if (src && 'setData' in src && typeof src.setData === 'function') {
       src.setData(visible ? this.#landmarksGeoJson : EMPTY_POINT_FC);
     }
-    for (const layerId of ['landmarks-circles', 'landmarks-selected', 'landmarks-labels']) {
+    for (const layerId of ['landmarks-layer', 'landmarks-selected', 'landmarks-labels']) {
       if (this.#map.getLayer(layerId)) {
         this.#map.setLayoutProperty(layerId, 'visibility', visible ? 'visible' : 'none');
       }
     }
+    this.#syncLandmarksOverlap(this.#map);
   }
 
   /** @param {string | null} selectedId */
@@ -1170,6 +1260,30 @@ export class RoutesMapLibreController {
     }
   }
 
+  /** @param {{ x: number; y: number } | null} sample */
+  syncRouteHoverCursor(sample) {
+    if (!this.#map || !this.#styleReady) return;
+    const src = this.#map.getSource('route-hover-cursor');
+    if (!src || !('setData' in src) || typeof src.setData !== 'function') return;
+    if (!sample || !Number.isFinite(sample.x) || !Number.isFinite(sample.y)) {
+      src.setData(EMPTY_POINT_FC);
+      return;
+    }
+    src.setData({
+      type: 'FeatureCollection',
+      features: [
+        {
+          type: 'Feature',
+          properties: {},
+          geometry: {
+            type: 'Point',
+            coordinates: gameToLngLat(sample.x, sample.y),
+          },
+        },
+      ],
+    });
+  }
+
   syncHoveredAnchorDot() {
     if (!this.#map || !this.#styleReady) return;
     if (!this.#map.getLayer('route-anchors-dot-hover')) return;
@@ -1202,14 +1316,15 @@ export class RoutesMapLibreController {
     const lngLat = gameToLngLat(pt.x, pt.y);
     if (!this.#lineHoverMarker) {
       const el = document.createElement('div');
-      el.className = `map-line-hover-dot${dragging ? ' is-dragging' : ''}`;
+      el.className = 'map-line-hover-dot';
+      el.classList.toggle('is-dragging', dragging);
       el.title = 'Drag or click to reshape';
       this.#lineHoverMarker = new maplibregl.Marker({ element: el, anchor: 'center' })
         .setLngLat(lngLat)
         .addTo(this.#map);
     } else {
       this.#lineHoverMarker.setLngLat(lngLat);
-      this.#lineHoverMarker.getElement().className = `map-line-hover-dot${dragging ? ' is-dragging' : ''}`;
+      this.#lineHoverMarker.getElement().classList.toggle('is-dragging', dragging);
     }
   }
 
@@ -1269,19 +1384,17 @@ export class RoutesMapLibreController {
       }
 
       keepIds.add(a.id);
-      const roleCls = isStart ? ' is-start' : isEnd ? ' is-end' : '';
-      const focusCls = focusedIdx === i ? ' is-focused' : '';
+      const isFocused = focusedIdx === i;
       const labelNum = effIdx + 1;
-      const className = `map-anchor-pin is-draggable${roleCls}${focusCls}`;
       const title = `Point ${labelNum} — drag to move (${Math.round(a.x)}, ${Math.round(a.y)})`;
       const lngLat = gameToLngLat(a.x, a.y);
 
       const existing = this.#markerMap.get(a.id);
       if (existing) {
         existing.index = i;
-        if (existing.el.className !== className) {
-          existing.el.className = className;
-        }
+        existing.el.classList.toggle('is-start', isStart);
+        existing.el.classList.toggle('is-end', isEnd);
+        existing.el.classList.toggle('is-focused', isFocused);
         if (existing.el.title !== title) {
           existing.el.title = title;
         }
@@ -1294,7 +1407,10 @@ export class RoutesMapLibreController {
       }
 
       const el = document.createElement('div');
-      el.className = className;
+      el.className = 'map-anchor-pin is-draggable';
+      el.classList.toggle('is-start', isStart);
+      el.classList.toggle('is-end', isEnd);
+      el.classList.toggle('is-focused', isFocused);
       el.title = title;
       const inner = document.createElement('span');
       inner.className = 'map-anchor-pin-inner';
@@ -1432,6 +1548,7 @@ export class RoutesMapLibreController {
     this.#riderChevronEl = null;
     this.#styleReady = false;
     this.#tileLoaded = false;
+    this.#landmarksAllowOverlap = false;
     this.#appliedTileUrl = null;
     if (this.#map) {
       try {

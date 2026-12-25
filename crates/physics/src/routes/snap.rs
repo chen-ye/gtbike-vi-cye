@@ -7,10 +7,10 @@ use super::geometry::{
 };
 use super::graph::RoadGraph;
 use super::types::{
-    edge_key, grid_cell, EdgeProjection, EdgeSnapCandidate, OnewayDir, SnapCandidate,
-    UndirectedEdge, CELL_SIZE_M, LONG_EDGE_BOTH_ENDPOINTS_M, SERVICE_ALLEY_BIAS_M,
-    SERVICE_ALLEY_NEARBY_NON_ALLEY_M, SNAP_CANDIDATE_WINDOW_M, SNAP_MAX_DIST_M,
-    UTURN_DOT_THRESHOLD,
+    edge_key, grid_cell, EdgeProjection, EdgeSnapCandidate, OnewayDir, RoadClass, RoutingOptions,
+    SnapCandidate, SurfacePreference, UndirectedEdge, CELL_SIZE_M, LONG_EDGE_BOTH_ENDPOINTS_M,
+    SERVICE_ALLEY_BIAS_M, SERVICE_ALLEY_NEARBY_NON_ALLEY_M, SNAP_CANDIDATE_WINDOW_M,
+    SNAP_MAX_DIST_M, UTURN_DOT_THRESHOLD,
 };
 
 impl RoadGraph {
@@ -219,6 +219,27 @@ impl RoadGraph {
         max_dist_m: f32,
         max_k: usize,
     ) -> Vec<EdgeSnapCandidate> {
+        self.snap_edge_candidates_with_options(
+            x,
+            y,
+            max_dist_m,
+            max_k,
+            &RoutingOptions::default(),
+        )
+    }
+
+    /// Return up to `max_k` diverse mid-edge polyline projection candidates respecting `options`
+    /// (preserving dirt candidates under `PreferDirt`, non-highway candidates under
+    /// `highway_penalty > 1.5`, and honoring `alley_penalty <= 1.0`).
+    pub fn snap_edge_candidates_with_options(
+        &self,
+        x: f32,
+        y: f32,
+        max_dist_m: f32,
+        max_k: usize,
+        options: &RoutingOptions,
+    ) -> Vec<EdgeSnapCandidate> {
+        let opts = options.sanitized();
         let Some((projected, best_d_edge)) = self.collect_edge_projections(x, y, max_dist_m, max_k)
         else {
             return Vec::new();
@@ -234,6 +255,7 @@ impl RoadGraph {
         struct ScoredEdgeCandidate {
             cand: EdgeSnapCandidate,
             oneway_dir_vec: Option<(f32, f32)>,
+            road_class: RoadClass,
         }
 
         let mut list: Vec<ScoredEdgeCandidate> = Vec::new();
@@ -242,7 +264,13 @@ impl RoadGraph {
                 continue;
             }
             let edge = self.valid_edges[edge_idx as usize];
-            let bias_m = if edge.is_service_or_alley && has_nearby_non_alley {
+            let road_class = self.edge_class_typed(edge.u, edge.v);
+            let is_dirt = road_class == RoadClass::Dirt;
+            let bias_m = if !is_dirt
+                && edge.is_service_or_alley
+                && has_nearby_non_alley
+                && opts.alley_penalty > 1.0
+            {
                 SERVICE_ALLEY_BIAS_M as f64
             } else {
                 0.0
@@ -259,6 +287,7 @@ impl RoadGraph {
                     bias_m,
                 },
                 oneway_dir_vec: self.oneway_dir_vec(edge),
+                road_class,
             });
         }
 
@@ -289,6 +318,41 @@ impl RoadGraph {
             |c| c.oneway_dir_vec,
             |c| c.cand.snap_dist_m,
         );
+
+        // Preserve at least one preferred surface/class candidate inside the cutoff window so
+        // Viterbi DP can choose it instead of truncating it behind closer penalized edges.
+        if deduped.len() > max_k && max_k >= 2 {
+            let keep_dir = deduped[0].oneway_dir_vec;
+            let is_protected = |c: &ScoredEdgeCandidate| -> bool {
+                keep_dir.is_some_and(|(d0x, d0y)| {
+                    c.oneway_dir_vec
+                        .is_some_and(|(dx, dy)| dx * d0x + dy * d0y < UTURN_DOT_THRESHOLD)
+                })
+            };
+            let preserve_matching = |items: &mut [ScoredEdgeCandidate],
+                                     pred: fn(&ScoredEdgeCandidate) -> bool| {
+                if items[..max_k].iter().any(pred) {
+                    return;
+                }
+                let Some(src_off) = items[max_k..]
+                    .iter()
+                    .position(|c| c.cand.snap_dist_m <= cutoff && pred(c))
+                else {
+                    return;
+                };
+                if let Some(dst_idx) = (1..max_k).rev().find(|&i| !is_protected(&items[i])) {
+                    items.swap(dst_idx, max_k + src_off);
+                }
+            };
+            if opts.surface_preference == SurfacePreference::PreferDirt {
+                preserve_matching(&mut deduped, |c| c.road_class == RoadClass::Dirt);
+            }
+            if opts.highway_penalty > 1.5 {
+                preserve_matching(&mut deduped, |c| {
+                    c.road_class != RoadClass::Highway && c.road_class != RoadClass::Rail
+                });
+            }
+        }
 
         deduped.truncate(max_k);
         deduped.into_iter().map(|s| s.cand).collect()
@@ -465,8 +529,8 @@ fn preserve_opposite_oneway<T, D: PartialOrd>(
 #[cfg(test)]
 mod tests {
     use super::super::types::{
-        RouteAnchor, FLAG_RAIL, FLAG_SERVICE_OR_ALLEY, ROAD_CLASS_DIRT, ROAD_CLASS_PAVED,
-        ROAD_CLASS_TUNNEL,
+        RouteAnchor, FLAG_RAIL, FLAG_SERVICE_OR_ALLEY, ROAD_CLASS_DIRT, ROAD_CLASS_HIGHWAY,
+        ROAD_CLASS_PAVED, ROAD_CLASS_TUNNEL,
     };
     use super::*;
 
@@ -589,5 +653,53 @@ mod tests {
         let cands = g.snap_candidates(100.0, 5.0, 100.0, 4);
         assert_eq!(cands[0].node, 1, "expected street node 1 to beat biased alley, got {cands:?}");
         assert!(cands.iter().any(|c| c.node == 3 && (c.bias_m - 15.0).abs() < 1e-3));
+    }
+
+    #[test]
+    fn snap_edge_candidates_with_options_preserves_dirt_and_non_highway() {
+        // Stack 3 closer highway edges (y = 0, 2, 4) and 1 dirt trail (y = 20) within 40 m window,
+        // connected into a single component via cross-links at x = 0.
+        let nodes = vec![
+            (0.0, 0.0, 0.0, vec![1 << 1, 2 << 1]),
+            (200.0, 0.0, 0.0, vec![0 << 1]),
+            (0.0, 2.0, 0.0, vec![3 << 1, 0 << 1, 4 << 1]),
+            (200.0, 2.0, 0.0, vec![2 << 1]),
+            (0.0, 4.0, 0.0, vec![5 << 1, 2 << 1, 6 << 1]),
+            (200.0, 4.0, 0.0, vec![4 << 1]),
+            (0.0, 20.0, 0.0, vec![7 << 1, 4 << 1]),
+            (200.0, 20.0, 0.0, vec![6 << 1]),
+        ];
+        let g = RoadGraph::from_raw_nodes(nodes, vec![])
+            .unwrap()
+            .with_node_classes(vec![
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_DIRT,
+                ROAD_CLASS_DIRT,
+            ]);
+
+        let prefer_dirt = RoutingOptions {
+            surface_preference: SurfacePreference::PreferDirt,
+            ..Default::default()
+        };
+        let cands = g.snap_edge_candidates_with_options(100.0, 0.0, 100.0, 2, &prefer_dirt);
+        assert_eq!(cands.len(), 2);
+        let dirt_cand = cands.iter().find(|c| c.u == 6 && c.v == 7);
+        assert!(dirt_cand.is_some(), "expected dirt candidate preserved: {cands:?}");
+        assert_eq!(dirt_cand.unwrap().bias_m, 0.0);
+
+        let avoid_hw = RoutingOptions {
+            highway_penalty: 3.0,
+            ..Default::default()
+        };
+        let hw_cands = g.snap_edge_candidates_with_options(100.0, 0.0, 100.0, 2, &avoid_hw);
+        assert!(
+            hw_cands.iter().any(|c| c.u == 6 && c.v == 7),
+            "expected non-highway candidate preserved under highway_penalty > 1.5: {hw_cands:?}"
+        );
     }
 }
