@@ -208,6 +208,31 @@ pub struct WebState {
     pub autostart_enabled_tx: watch::Sender<bool>,
 }
 
+fn static_cache_control(raw_path: &str) -> &'static str {
+    let trimmed = raw_path.trim_start_matches('/');
+    if trimmed.starts_with("node_modules/") || trimmed.starts_with("assets/glyphs/") {
+        "public, max-age=3600"
+    } else {
+        "no-cache"
+    }
+}
+
+async fn static_cache_control_middleware(
+    req: axum::http::Request<axum::body::Body>,
+    next: middleware::Next,
+) -> Response {
+    let path = req.uri().path().to_string();
+    let is_static = !path.starts_with("/api/") && path != "/ws";
+    let mut res = next.run(req).await;
+    if is_static && !res.headers().contains_key(header::CACHE_CONTROL) {
+        res.headers_mut().insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static(static_cache_control(&path)),
+        );
+    }
+    res
+}
+
 fn serve_embedded_asset(lookup: EmbeddedAssetLookup, raw_path: &str) -> Response {
     let trimmed = raw_path.trim_start_matches('/');
     if trimmed.contains("..") || trimmed.contains('\\') {
@@ -224,11 +249,7 @@ fn serve_embedded_asset(lookup: EmbeddedAssetLookup, raw_path: &str) -> Response
         trimmed.to_string()
     };
     if let Some((bytes, content_type)) = lookup(&key) {
-        let cache_control = if key == "index.html" || content_type.starts_with("text/html") {
-            "no-cache"
-        } else {
-            "public, max-age=3600"
-        };
+        let cache_control = static_cache_control(&key);
         return (
             StatusCode::OK,
             [
@@ -311,6 +332,7 @@ pub fn build_router(
     };
 
     router
+        .layer(middleware::from_fn(static_cache_control_middleware))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             auth::tunnel_auth_middleware,
@@ -1268,8 +1290,17 @@ mod tests {
             .contains("content-type: text/css"));
         assert!(headers
             .to_ascii_lowercase()
-            .contains("cache-control: public, max-age=3600"));
+            .contains("cache-control: no-cache"));
         assert_eq!(body, "body{color:#fff}");
+        assert_eq!(
+            static_cache_control("/node_modules/lit/index.js"),
+            "public, max-age=3600"
+        );
+        assert_eq!(
+            static_cache_control("/assets/glyphs/Noto Sans Regular/0-255.pbf"),
+            "public, max-age=3600"
+        );
+        assert_eq!(static_cache_control("/src/map-common.js"), "no-cache");
 
         let (status, _) = http_req(addr, "GET", "/missing.js", None).await;
         assert_eq!(status, 404);
