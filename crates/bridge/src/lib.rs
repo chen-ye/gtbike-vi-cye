@@ -3,18 +3,28 @@
 mod ble_ftms;
 mod ble_manager;
 mod ble_sterzo;
+pub mod config;
 mod map_sync;
 mod plugin_deploy;
 mod routes;
 mod sensors;
-mod service;
-mod storage;
+pub mod storage;
 pub mod tunnel;
 mod vicehook_pipe;
 mod web;
 
+pub use config::{
+    AutopilotMode, ControlPatch, ControlState, GameState, MockSensors, PersistedConfig, SteerMode,
+    Units, DEFAULT_WEB_ADDR,
+};
 pub use plugin_deploy::PluginDeployStatus;
 pub use web::EmbeddedAssetLookup;
+
+/// Optional desktop autostart hook supplied by embedded GUI hosts (e.g. Tauri).
+pub trait AutostartBridge: Send + Sync + 'static {
+    fn is_enabled(&self) -> anyhow::Result<bool>;
+    fn set_enabled(&self, enabled: bool) -> anyhow::Result<bool>;
+}
 
 use std::collections::VecDeque;
 use std::io::Write;
@@ -41,16 +51,17 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch, Notify, RwLock};
 use ble_ftms::{FtmsReading, HrReading, SimTarget};
 use ble_manager::{BleScanCommand, SharedBle};
 use ble_sterzo::SterzoReading;
-use routes::{ActiveRouteRunner, RouteManager};
+use config::CliConfigOverrides;
+use routes::{ActiveRouteRunner, MapGraphState, RouteManager};
 use sensors::{
     physical_trainer_grade_pct, resolve_sensors, BleScanAction, BleScanSnapshot, DeviceStatus,
     NativeBleAction, NativeTargetConfig, SensorKind, ServerClientNotice, SimTargetSnapshot,
     WebBtRegistry, WebBtSensorEvent,
 };
-use storage::{CliConfigOverrides, PersistedActiveRoute, PersistedConfig, SessionRecord};
+use storage::{PersistedActiveRoute, SessionJournal};
 use tunnel::TunnelManager;
 use vicehook_pipe::SteerPipeCommand;
-use web::{ActionKind, BridgeAction, ControlState, UiHistoryPoint, UiSnapshot, WebState};
+use web::{ActionKind, BridgeAction, UiHistoryPoint, UiSnapshot, WebState};
 
 const MAX_HISTORY_POINTS: usize = 150; // 2s cadence = 5-minute rolling window
 const HISTORY_SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
@@ -60,11 +71,6 @@ const ROUTE_SEND_INTERVAL: Duration = Duration::from_millis(200); // ~5 Hz
 
 #[derive(Subcommand, Debug)]
 pub enum BridgeCommand {
-    /// Install, uninstall, or inspect the GTBikeVI-Bridge Windows user service
-    Service {
-        #[command(subcommand)]
-        action: service::ServiceAction,
-    },
     /// Download or refresh cached Leonida map files from GTAVIMap
     Map {
         #[command(subcommand)]
@@ -278,31 +284,9 @@ fn seed_history_from_recorder(recorder: &GpxRecorder) -> VecDeque<UiHistoryPoint
     history
 }
 
-fn make_meta_record(sterzo_center_deg: f32, last_saved_gpx: &Option<String>) -> SessionRecord {
-    SessionRecord::Meta {
-        saved_at_unix_s: Utc::now().timestamp().max(0) as u64,
-        sterzo_center_deg,
-        last_saved_gpx: last_saved_gpx.clone(),
-    }
-}
-
-fn flush_session_records(session_path: Option<&Path>, pending: &mut Vec<SessionRecord>) {
-    if pending.is_empty() {
-        return;
-    }
-    let Some(path) = session_path else {
-        pending.clear();
-        return;
-    };
-    match storage::append_session_records(path, pending) {
-        Ok(()) => pending.clear(),
-        Err(err) => {
-            eprintln!(
-                "\n[BRIDGE] Failed to append active session ({}): {err}",
-                storage::contract_tilde(path)
-            );
-        }
-    }
+#[inline]
+fn finite_or(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() { v } else { fallback }
 }
 
 fn load_graph_into_manager(rm: &Arc<RwLock<RouteManager>>, g_dir: &Path) {
@@ -315,16 +299,14 @@ fn load_graph_into_manager(rm: &Arc<RwLock<RouteManager>>, g_dir: &Path) {
             let shapes = graph.shape_count();
             let has_meta = graph.has_meta();
             let mut mgr = rm.blocking_write();
-            mgr.road_graph = Some(Arc::new(graph));
-            mgr.roads_json_cache = Arc::new(std::sync::OnceLock::new());
-            mgr.graph_loading = false;
+            mgr.set_graph_ready(Arc::new(graph));
             eprintln!(
                 "[ROUTE] Loaded Leonida road graph in {ms:.0} ms ({nodes} nodes, {edges} edges, {shapes} shapes, meta={has_meta})"
             );
         }
         Err(err) => {
             let mut mgr = rm.blocking_write();
-            mgr.graph_loading = false;
+            mgr.graph_state = MapGraphState::Failed(format!("failed to load road graph: {err}"));
             eprintln!("[ROUTE] Failed to load Leonida road graph: {err}");
         }
     }
@@ -335,7 +317,6 @@ fn run_subcommand(
     embedded_asi: Option<&'static [u8]>,
 ) -> anyhow::Result<()> {
     match command {
-        BridgeCommand::Service { action } => service::run_service_command(action),
         BridgeCommand::Map { action } => match action {
             map_sync::MapAction::Sync { dir, force } => {
                 let target_dir = dir
@@ -409,7 +390,15 @@ pub fn run_cli_with_embedded(
             let _ = tokio::signal::ctrl_c().await;
             let _ = shutdown_tx.send(());
         });
-        run_bridge_with_embedded(args, shutdown_rx, embedded_asi, embedded_web).await
+        run_bridge_with_embedded(
+            args,
+            shutdown_rx,
+            embedded_asi,
+            embedded_web,
+            None,
+            None,
+        )
+        .await
     })
 }
 
@@ -418,15 +407,18 @@ pub async fn run_bridge_with_shutdown(
     args: Args,
     shutdown: oneshot::Receiver<()>,
 ) -> anyhow::Result<()> {
-    run_bridge_with_embedded(args, shutdown, None, None).await
+    run_bridge_with_embedded(args, shutdown, None, None, None, None).await
 }
 
-/// Run the bridge daemon loop with optional embedded `GTBikeVI.asi` and runtime `web/` assets.
+/// Run the bridge daemon loop with optional embedded assets, desktop autostart hook,
+/// and web server bind readiness signal.
 pub async fn run_bridge_with_embedded(
     args: Args,
     mut shutdown: oneshot::Receiver<()>,
     embedded_asi: Option<&'static [u8]>,
     embedded_web: Option<EmbeddedAssetLookup>,
+    autostart: Option<Arc<dyn AutostartBridge>>,
+    ready_tx: Option<oneshot::Sender<SocketAddr>>,
 ) -> anyhow::Result<()> {
     if let Some(command) = args.command {
         return run_subcommand(command, embedded_asi);
@@ -530,51 +522,37 @@ pub async fn run_bridge_with_embedded(
     let mock_sterzo = args.mock || args.mock_sterzo;
 
     let initial_control = ControlState {
-        mock_enabled: mock_ftms && mock_hrm && mock_sterzo,
-        mock_ftms,
-        mock_hrm,
-        mock_sterzo,
-        mock_watts: args.mock_watts,
-        mock_cadence: args.mock_cadence,
-        mock_hr: args.mock_hr,
-        mock_steer_deg: args.mock_steer,
-        mock_brake: 0.0,
-        mock_grade_override: false,
-        mock_grade_pct: 0.0,
-        rider_weight_kg: effective_cfg.rider_weight_kg,
-        bike_weight_override_kg: effective_cfg.bike_weight_override_kg,
-        ftp_w: effective_cfg.ftp_w,
-        trainer_difficulty_pct: effective_cfg.trainer_difficulty_pct,
-        slope_scale: effective_cfg.slope_scale,
-        steer_mode: effective_cfg.steer_mode.clone(),
-        invert_steer: effective_cfg.invert_steer,
-        steer_deadband_deg: effective_cfg.steer_deadband_deg,
-        steer_scale: effective_cfg.steer_scale,
-        autopilot_mode: effective_cfg.autopilot_mode.clone(),
-        units: effective_cfg.units.clone(),
-        trainer_filter: effective_cfg.trainer_filter.clone(),
-        hrm_filter: effective_cfg.hrm_filter.clone(),
-        sterzo_filter: effective_cfg.sterzo_filter.clone(),
-        out_dir: effective_cfg.out_dir.clone(),
-        min_distance_m: effective_cfg.min_distance_m,
-        web_addr: effective_cfg.web_addr.clone(),
+        mock: MockSensors {
+            mock_ftms,
+            mock_hrm,
+            mock_sterzo,
+            mock_watts: args.mock_watts,
+            mock_cadence: args.mock_cadence,
+            mock_hr: args.mock_hr,
+            mock_steer_deg: args.mock_steer,
+            mock_brake: 0.0,
+            mock_grade_override: false,
+            mock_grade_pct: 0.0,
+        },
+        persisted: effective_cfg,
     };
 
     let initial_profile = bike_profile(0);
     let initial_bike_weight_kg = initial_control
+        .persisted
         .bike_weight_override_kg
         .unwrap_or(initial_profile.weight_kg);
     let trainer_cfg = TrainerConfig {
-        rider_weight_kg: initial_control.rider_weight_kg,
+        rider_weight_kg: initial_control.persisted.rider_weight_kg,
         bike_weight_kg: initial_bike_weight_kg,
         cda: initial_profile.cda,
-        trainer_difficulty: initial_control.trainer_difficulty_pct / 100.0,
-        slope_scale: initial_control.slope_scale,
+        trainer_difficulty: initial_control.persisted.trainer_difficulty_pct / 100.0,
+        slope_scale: initial_control.persisted.slope_scale,
         ..Default::default()
     };
     let mut trainer = VirtualTrainer::new(trainer_cfg);
     let mut sterzo_cal = SterzoCalibration {
-        center_deg: effective_cfg.sterzo_center_deg,
+        center_deg: initial_control.persisted.sterzo_center_deg,
         ..Default::default()
     };
     let mut recorder = GpxRecorder::default();
@@ -663,7 +641,7 @@ pub async fn run_bridge_with_embedded(
     // Downloading GTAVIMap assets happens explicitly via `POST /api/map/sync` or `map sync`.
     let should_load_graph = persist_enabled && map_dir.join("road-graph.json").is_file();
     if should_load_graph {
-        initial_route_mgr.graph_loading = true;
+        initial_route_mgr.graph_state = MapGraphState::LoadingGraph;
     }
     let route_manager = Arc::new(RwLock::new(initial_route_mgr));
     let route_notify = Arc::new(Notify::new());
@@ -679,7 +657,7 @@ pub async fn run_bridge_with_embedded(
 
     let mut live_history = seed_history_from_recorder(&recorder);
     let mut last_elev_m = recorder.points().last().map(|p| p.ele_m).unwrap_or(0.0);
-    let mut pending_session_records: Vec<SessionRecord> = Vec::new();
+    let mut journal = SessionJournal::new(session_path, SESSION_CHECKPOINT_INTERVAL);
 
     let socket = UdpSocket::bind(&args.bind).await?;
     let plugin_addr: SocketAddr = args.plugin_addr.parse()?;
@@ -736,11 +714,18 @@ pub async fn run_bridge_with_embedded(
         PluginDeployStatus::not_bundled()
     };
     let (plugin_status_tx, mut plugin_status_rx) = watch::channel(initial_plugin_status.clone());
+    let autostart_supported = autostart.is_some();
+    let initial_autostart_enabled = autostart
+        .as_ref()
+        .and_then(|b| b.is_enabled().ok())
+        .unwrap_or(false);
+    let (autostart_enabled_tx, mut autostart_enabled_rx) =
+        watch::channel(initial_autostart_enabled);
     let catalog = web::bike_catalog();
 
     let mut webbt_registry = WebBtRegistry::default();
     let initial_snapshot = UiSnapshot {
-        game_state: "WAIT".to_string(),
+        game_state: GameState::Wait,
         on_bike: false,
         in_air: false,
         override_enabled: true,
@@ -756,6 +741,8 @@ pub async fn run_bridge_with_embedded(
         effective_bike_cda: initial_profile.cda,
         bike_catalog: catalog.clone(),
         plugin_status: initial_plugin_status,
+        autostart_supported,
+        autostart_enabled: initial_autostart_enabled,
         pipe_connected: false,
         trainer_connected: false,
         sterzo_connected: false,
@@ -851,12 +838,18 @@ pub async fn run_bridge_with_embedded(
             local_web_port,
             embedded_asi,
             plugin_status_tx: plugin_status_tx.clone(),
+            autostart,
+            autostart_enabled_tx: autostart_enabled_tx.clone(),
         };
         tokio::spawn(async move {
-            if let Err(err) = web::run_web_server(web_addr, web_dir, embedded_web, web_state).await {
+            if let Err(err) =
+                web::run_web_server(web_addr, web_dir, embedded_web, web_state, ready_tx).await
+            {
                 eprintln!("[WEB] Server error: {err}");
             }
         });
+    } else {
+        drop(ready_tx);
     }
 
     let mut latest_tel: Option<(TelemetryPacket, Instant)> = None;
@@ -872,7 +865,6 @@ pub async fn run_bridge_with_embedded(
     let mut last_ui_push = Instant::now() - Duration::from_millis(200);
     let mut last_route_send = Instant::now() - ROUTE_SEND_INTERVAL;
     let mut last_history_sample = Instant::now() - HISTORY_SAMPLE_INTERVAL;
-    let mut last_session_checkpoint = Instant::now();
     let mut config_save_due: Option<Instant> = None;
     let mut ui_dirty = false;
     let mut loop_tick = tokio::time::interval(Duration::from_millis(33)); // ~30 Hz
@@ -885,12 +877,12 @@ pub async fn run_bridge_with_embedded(
             }
             Ok(()) = control_rx.changed() => {
                 let updated_ctrl = control_rx.borrow().clone();
-                if updated_ctrl.out_dir != prev_ctrl.out_dir {
-                    out_dir = storage::expand_tilde(&updated_ctrl.out_dir);
+                if updated_ctrl.persisted.out_dir != prev_ctrl.persisted.out_dir {
+                    out_dir = storage::expand_tilde(&updated_ctrl.persisted.out_dir);
                     route_manager.write().await.out_dir = out_dir.clone();
                 }
-                if updated_ctrl.min_distance_m != prev_ctrl.min_distance_m {
-                    min_distance = updated_ctrl.min_distance_m;
+                if updated_ctrl.persisted.min_distance_m != prev_ctrl.persisted.min_distance_m {
+                    min_distance = updated_ctrl.persisted.min_distance_m;
                 }
                 if disk_cfg.apply_control_diff(&prev_ctrl, &updated_ctrl) && config_path.is_some() {
                     config_save_due = Some(Instant::now() + CONFIG_SAVE_DEBOUNCE);
@@ -902,6 +894,9 @@ pub async fn run_bridge_with_embedded(
                 ui_dirty = true;
             }
             Ok(()) = plugin_status_rx.changed() => {
+                ui_dirty = true;
+            }
+            Ok(()) = autostart_enabled_rx.changed() => {
                 ui_dirty = true;
             }
             _ = route_notify.notified() => {
@@ -918,12 +913,8 @@ pub async fn run_bridge_with_embedded(
                     last_route_send = Instant::now();
                 }
                 if !route_records.is_empty() {
-                    pending_session_records.extend(route_records);
-                    flush_session_records(
-                        session_path.as_deref(),
-                        &mut pending_session_records,
-                    );
-                    last_session_checkpoint = Instant::now();
+                    journal.extend(route_records);
+                    journal.flush_now();
                 }
                 ui_dirty = true;
             }
@@ -948,14 +939,11 @@ pub async fn run_bridge_with_embedded(
                         if let Some(notice) = webbt_registry.force_release(sensor, "native_takeover") {
                             let _ = notice_tx.send(notice);
                         }
-                        let mut updated = control_tx.borrow().clone();
-                        match sensor {
-                            SensorKind::Ftms => updated.mock_ftms = false,
-                            SensorKind::Hrm => updated.mock_hrm = false,
-                            SensorKind::Sterzo => updated.mock_sterzo = false,
-                        }
-                        updated.mock_enabled = updated.mock_ftms && updated.mock_hrm && updated.mock_sterzo;
-                        let _ = control_tx.send(updated);
+                        control_tx.send_modify(|cur| match sensor {
+                            SensorKind::Ftms => cur.mock.mock_ftms = false,
+                            SensorKind::Hrm => cur.mock.mock_hrm = false,
+                            SensorKind::Sterzo => cur.mock.mock_sterzo = false,
+                        });
                         let target = NativeTargetConfig::Pinned { id: device_id, name: device_name };
                         match sensor {
                             SensorKind::Ftms => { let _ = target_ftms_tx.send(target); }
@@ -974,14 +962,11 @@ pub async fn run_bridge_with_embedded(
                         if let Some(notice) = webbt_registry.force_release(sensor, "native_takeover") {
                             let _ = notice_tx.send(notice);
                         }
-                        let mut updated = control_tx.borrow().clone();
-                        match sensor {
-                            SensorKind::Ftms => updated.mock_ftms = false,
-                            SensorKind::Hrm => updated.mock_hrm = false,
-                            SensorKind::Sterzo => updated.mock_sterzo = false,
-                        }
-                        updated.mock_enabled = updated.mock_ftms && updated.mock_hrm && updated.mock_sterzo;
-                        let _ = control_tx.send(updated);
+                        control_tx.send_modify(|cur| match sensor {
+                            SensorKind::Ftms => cur.mock.mock_ftms = false,
+                            SensorKind::Hrm => cur.mock.mock_hrm = false,
+                            SensorKind::Sterzo => cur.mock.mock_sterzo = false,
+                        });
                         match sensor {
                             SensorKind::Ftms => { let _ = target_ftms_tx.send(NativeTargetConfig::Auto); }
                             SensorKind::Hrm => { let _ = target_hrm_tx.send(NativeTargetConfig::Auto); }
@@ -1011,17 +996,8 @@ pub async fn run_bridge_with_embedded(
                         match save_gpx_now(&recorder, &out_dir, 0.0) {
                             Ok(name) => {
                                 last_saved_gpx = name;
-                                if session_path.is_some() {
-                                    pending_session_records.push(make_meta_record(
-                                        sterzo_cal.center_deg,
-                                        &last_saved_gpx,
-                                    ));
-                                }
-                                flush_session_records(
-                                    session_path.as_deref(),
-                                    &mut pending_session_records,
-                                );
-                                last_session_checkpoint = Instant::now();
+                                journal.push_meta(sterzo_cal.center_deg, &last_saved_gpx);
+                                journal.flush_now();
                             }
                             Err(err) => eprintln!("\n[GPX] Save failed: {err}"),
                         }
@@ -1030,7 +1006,6 @@ pub async fn run_bridge_with_embedded(
                         recorder = GpxRecorder::default();
                         trainer.reset();
                         last_saved_gpx = None;
-                        pending_session_records.clear();
                         session_resumed = false;
                         live_history.clear();
                         let reset_target = {
@@ -1044,22 +1019,12 @@ pub async fn run_bridge_with_embedded(
                         let bytes = BridgeToPlugin::Route(reset_target).to_bytes();
                         let _ = socket.send_to(&bytes, active_plugin_addr).await;
                         last_route_send = Instant::now();
-                        if let Some(ref sess_path) = session_path {
-                            if let Err(err) = storage::clear_active_session(sess_path) {
-                                eprintln!(
-                                    "\n[BRIDGE] Failed to clear active session ({}): {err}",
-                                    storage::contract_tilde(sess_path)
-                                );
-                            }
-                        }
+                        journal.reset();
                         eprintln!("\n[BRIDGE] Ride reset.");
                     }
                     ActionKind::ZeroSterzo => {
-                        let ctrl = control_rx.borrow().clone();
-                        if ctrl.mock_sterzo {
-                            let mut updated = ctrl;
-                            updated.mock_steer_deg = 0.0;
-                            let _ = control_tx.send(updated);
+                        if control_rx.borrow().mock.mock_sterzo {
+                            control_tx.send_modify(|cur| cur.mock.mock_steer_deg = 0.0);
                             eprintln!("\n[STERZO] Reset mock steering angle to 0.0°");
                         } else {
                             let now = Instant::now();
@@ -1087,17 +1052,8 @@ pub async fn run_bridge_with_embedded(
                                     }
                                 }
                             }
-                            if session_path.is_some() {
-                                pending_session_records.push(make_meta_record(
-                                    sterzo_cal.center_deg,
-                                    &last_saved_gpx,
-                                ));
-                            }
-                            flush_session_records(
-                                session_path.as_deref(),
-                                &mut pending_session_records,
-                            );
-                            last_session_checkpoint = Instant::now();
+                            journal.push_meta(sterzo_cal.center_deg, &last_saved_gpx);
+                            journal.flush_now();
                             eprintln!("\n[STERZO] Zeroed center to {:.1}°", sterzo_cal.center_deg);
                         }
                     }
@@ -1199,16 +1155,18 @@ pub async fn run_bridge_with_embedded(
 
                 let ctrl = control_rx.borrow().clone();
                 let effective_bike_weight_kg = ctrl
+                    .persisted
                     .bike_weight_override_kg
                     .unwrap_or(active_profile.weight_kg);
-                trainer.cfg.rider_weight_kg = ctrl.rider_weight_kg;
+                trainer.cfg.rider_weight_kg = ctrl.persisted.rider_weight_kg;
                 trainer.cfg.bike_weight_kg = effective_bike_weight_kg;
                 trainer.cfg.cda = active_profile.cda;
-                trainer.cfg.trainer_difficulty = (ctrl.trainer_difficulty_pct / 100.0).clamp(0.0, 1.0);
-                trainer.cfg.slope_scale = ctrl.slope_scale;
-                sterzo_cal.invert = ctrl.invert_steer;
-                sterzo_cal.deadzone_deg = ctrl.steer_deadband_deg;
-                sterzo_cal.scale = ctrl.steer_scale;
+                trainer.cfg.trainer_difficulty =
+                    (ctrl.persisted.trainer_difficulty_pct / 100.0).clamp(0.0, 1.0);
+                trainer.cfg.slope_scale = ctrl.persisted.slope_scale;
+                sterzo_cal.invert = ctrl.persisted.invert_steer;
+                sterzo_cal.deadzone_deg = ctrl.persisted.steer_deadband_deg;
+                sterzo_cal.scale = ctrl.persisted.steer_scale;
 
                 let on_bike = tel_fresh
                     .map(|t| (t.flags & tel_flags::ON_BIKE) != 0)
@@ -1232,20 +1190,16 @@ pub async fn run_bridge_with_embedded(
                     .map(|t| (t.flags & tel_flags::AI_SLOWING) != 0)
                     .unwrap_or(false);
                 let pipe_connected = *pipe_connected_rx.borrow();
-                let game_grade_pct = tel_fresh.map(|t| t.grade_pct).unwrap_or(0.0);
-                let grade_pct = if ctrl.mock_grade_override {
-                    ctrl.mock_grade_pct
+                let game_grade_pct = tel_fresh
+                    .map(|t| finite_or(t.grade_pct, 0.0))
+                    .unwrap_or(0.0);
+                let grade_pct = if ctrl.mock.mock_grade_override {
+                    ctrl.mock.mock_grade_pct
                 } else {
                     game_grade_pct
                 };
                 let wind_mps = tel_fresh
-                    .map(|t| {
-                        if t.wind_speed_mps.is_finite() {
-                            t.wind_speed_mps
-                        } else {
-                            0.0
-                        }
-                    })
+                    .map(|t| finite_or(t.wind_speed_mps, 0.0))
                     .unwrap_or(0.0);
                 let surface_tier = tel_fresh
                     .filter(|_| on_bike)
@@ -1253,24 +1207,26 @@ pub async fn run_bridge_with_embedded(
                     .unwrap_or(surface::TARMAC);
                 let effective_crr = active_profile.effective_crr(surface_tier);
                 let surface_name = surface::as_str(surface_tier);
-                let actual_speed_mps = tel_fresh.map(|t| t.actual_speed_mps).unwrap_or(0.0);
+                let actual_speed_mps = tel_fresh
+                    .map(|t| finite_or(t.actual_speed_mps, 0.0))
+                    .unwrap_or(0.0);
 
                 let ftms_target = target_ftms_tx.borrow().clone();
                 let hrm_target = target_hrm_tx.borrow().clone();
                 let sterzo_target = target_sterzo_tx.borrow().clone();
 
                 let want_native_ftms = !args.no_native_ble
-                    && !ctrl.mock_ftms
+                    && !ctrl.mock.mock_ftms
                     && !webbt_registry.is_claimed(SensorKind::Ftms)
                     && !ftms_target.is_disconnected();
                 let want_native_hrm = !args.no_native_ble
                     && !args.no_hr
-                    && !ctrl.mock_hrm
+                    && !ctrl.mock.mock_hrm
                     && !webbt_registry.is_claimed(SensorKind::Hrm)
                     && !hrm_target.is_disconnected();
                 let want_native_sterzo = !args.no_native_ble
                     && !args.no_sterzo
-                    && !ctrl.mock_sterzo
+                    && !ctrl.mock.mock_sterzo
                     && !webbt_registry.is_claimed(SensorKind::Sterzo)
                     && !sterzo_target.is_disconnected();
 
@@ -1321,13 +1277,13 @@ pub async fn run_bridge_with_embedded(
                 let sterzo_ok = resolved.sterzo_ok;
                 let steer_angle_deg = resolved.steer_angle_deg;
 
-                let effective_grade_for_physics = if on_bike || ctrl.mock_grade_override {
+                let effective_grade_for_physics = if on_bike || ctrl.mock.mock_grade_override {
                     grade_pct
                 } else {
                     0.0
                 };
 
-                let use_native_ai = ctrl.autopilot_mode == "native_ai";
+                let use_native_ai = ctrl.persisted.autopilot_mode == AutopilotMode::NativeAi;
                 let mut target_speed_mps = trainer.step_with_crr(
                     dt_s,
                     power_w,
@@ -1347,15 +1303,18 @@ pub async fn run_bridge_with_embedded(
                     target_speed_mps = trainer.sync_external_decel(dt_s, actual_speed_mps, true);
                 }
 
-                let grade_active = on_bike || ctrl.mock_grade_override;
+                let grade_active = on_bike || ctrl.mock.mock_grade_override;
                 let display_trainer_grade = if grade_active {
                     trainer.cfg.trainer_grade_pct(grade_pct)
                 } else {
                     0.0
                 };
                 // Force 0% grade to real smart trainers whenever FTMS is mocked for safety.
-                let phys_trainer_grade =
-                    physical_trainer_grade_pct(ctrl.mock_ftms, grade_active, display_trainer_grade);
+                let phys_trainer_grade = physical_trainer_grade_pct(
+                    ctrl.mock.mock_ftms,
+                    grade_active,
+                    display_trainer_grade,
+                );
                 // FTMS 0x11 wind resistance coefficient Cw = CdA * rho (kg/m).
                 let cw = (active_profile.cda * trainer.cfg.air_density).clamp(0.1, 2.0);
                 let _ = sim_tx.send(SimTarget {
@@ -1384,10 +1343,8 @@ pub async fn run_bridge_with_embedded(
                 } else {
                     0.0
                 };
-                let use_native_steer =
-                    ctrl.steer_mode == "native" || ctrl.steer_mode == "both";
-                let use_pipe_steer =
-                    ctrl.steer_mode == "pipe" || ctrl.steer_mode == "both";
+                let use_native_steer = ctrl.persisted.steer_mode.uses_native();
+                let use_pipe_steer = ctrl.persisted.steer_mode.uses_pipe();
 
                 let _ = pipe_tx.send(SteerPipeCommand {
                     active: use_pipe_steer && sterzo_ok && on_bike && !args.no_pipe_steer,
@@ -1395,15 +1352,19 @@ pub async fn run_bridge_with_embedded(
                 });
 
                 if let Some(tel) = tel_fresh {
-                    last_elev_m = tel.pos_z;
+                    last_elev_m = finite_or(tel.pos_z, last_elev_m);
                 }
 
                 // Record 1 Hz GPX trackpoint when on bike and moving.
                 let mut recording = false;
                 if let Some(tel) = tel_fresh {
-                    let move_speed = tel.actual_speed_mps.max(target_speed_mps);
+                    let move_speed = actual_speed_mps.max(target_speed_mps);
                     if on_bike && move_speed > 0.1 {
-                        let sample_pos = [tel.pos_x, tel.pos_y, tel.pos_z];
+                        let sample_pos = [
+                            finite_or(tel.pos_x, 0.0),
+                            finite_or(tel.pos_y, 0.0),
+                            finite_or(tel.pos_z, last_elev_m),
+                        ];
                         if recorder.record_sample_with_grade(
                             Utc::now(),
                             sample_pos,
@@ -1421,15 +1382,13 @@ pub async fn run_bridge_with_embedded(
                                     z: sample_pos[2],
                                 });
                             }
-                            if session_path.is_some() {
-                                if let Some(&point) = recorder.points().last() {
-                                    pending_session_records.push(SessionRecord::Point {
-                                        point,
-                                        last_pos: Some((sample_pos[0], sample_pos[1], sample_pos[2])),
-                                        total_distance_m: recorder.total_distance_m,
-                                        moving_time_s: recorder.moving_time_s,
-                                    });
-                                }
+                            if let Some(&point) = recorder.points().last() {
+                                journal.push(storage::SessionRecord::Point {
+                                    point,
+                                    last_pos: Some((sample_pos[0], sample_pos[1], sample_pos[2])),
+                                    total_distance_m: recorder.total_distance_m,
+                                    moving_time_s: recorder.moving_time_s,
+                                });
                             }
                         }
                         recording = true;
@@ -1469,15 +1428,9 @@ pub async fn run_bridge_with_embedded(
                 }
 
                 // Periodic O(1) append-only flush of newly recorded active-session.jsonl entries.
-                if now.duration_since(last_session_checkpoint) >= SESSION_CHECKPOINT_INTERVAL {
-                    last_session_checkpoint = now;
-                    flush_session_records(
-                        session_path.as_deref(),
-                        &mut pending_session_records,
-                    );
-                }
+                journal.flush_if_due(now);
 
-                let imperial_units = ctrl.units == "imperial";
+                let imperial_units = ctrl.persisted.units == Units::Imperial;
                 let mut flags = cmd_flags::ACTIVE;
                 if trainer_ok {
                     flags |= cmd_flags::TRAINER_OK;
@@ -1488,7 +1441,7 @@ pub async fn run_bridge_with_embedded(
                 if recording {
                     flags |= cmd_flags::RECORDING;
                 }
-                if ctrl.mock_ftms {
+                if ctrl.mock.mock_ftms {
                     flags |= cmd_flags::MOCK_MODE;
                 }
                 if use_native_steer {
@@ -1499,6 +1452,9 @@ pub async fn run_bridge_with_embedded(
                 }
                 if imperial_units {
                     flags |= cmd_flags::IMPERIAL_UNITS;
+                }
+                if ctrl.persisted.equip_cycling_kit {
+                    flags |= cmd_flags::EQUIP_CYCLING_KIT;
                 }
 
                 seq = seq.wrapping_add(1);
@@ -1517,8 +1473,8 @@ pub async fn run_bridge_with_embedded(
                     action_seq: plugin_action_seq,
                     action_code: plugin_action_code,
                     action_arg: plugin_action_arg,
-                    rider_weight_kg: ctrl.rider_weight_kg,
-                    ftp_w: ctrl.ftp_w,
+                    rider_weight_kg: ctrl.persisted.rider_weight_kg,
+                    ftp_w: ctrl.persisted.ftp_w,
                 };
                 let cmd_bytes = BridgeToPlugin::Command(cmd).to_bytes();
                 let _ = socket.send_to(&cmd_bytes, active_plugin_addr).await;
@@ -1528,7 +1484,11 @@ pub async fn run_bridge_with_embedded(
                     let mut mgr = route_manager.write().await;
                     let changed = if let Some(tel) = tel_fresh {
                         if on_bike {
-                            mgr.update_active(tel.pos_x, tel.pos_y, tel.actual_speed_mps)
+                            mgr.update_active(
+                                finite_or(tel.pos_x, 0.0),
+                                finite_or(tel.pos_y, 0.0),
+                                actual_speed_mps,
+                            )
                         } else {
                             false
                         }
@@ -1545,7 +1505,7 @@ pub async fn run_bridge_with_embedded(
                     ui_dirty = true;
                 }
                 if !route_records.is_empty() {
-                    pending_session_records.extend(route_records);
+                    journal.extend(route_records);
                 }
                 if send_route_now || now.duration_since(last_route_send) >= ROUTE_SEND_INTERVAL {
                     let route_bytes = BridgeToPlugin::Route(route_target).to_bytes();
@@ -1554,9 +1514,9 @@ pub async fn run_bridge_with_embedded(
                 }
 
                 let game_state = match tel_fresh {
-                    Some(_) if on_bike => "BIKE",
-                    Some(_) => "FOOT",
-                    None => "WAIT",
+                    Some(_) if on_bike => GameState::Bike,
+                    Some(_) => GameState::Foot,
+                    None => GameState::Wait,
                 };
 
                 if ui_dirty || now.duration_since(last_ui_push) >= Duration::from_millis(100) {
@@ -1564,12 +1524,19 @@ pub async fn run_bridge_with_embedded(
                     last_ui_push = now;
                     let ble_scan = ble_scan_rx.borrow().clone();
                     let plugin_status = plugin_status_rx.borrow().clone();
+                    let autostart_enabled = *autostart_enabled_rx.borrow();
                     let web_clients = ws_clients_count.load(Ordering::Relaxed);
                     let (pos_x, pos_y, heading_rad) = tel_fresh
-                        .map(|t| (t.pos_x, t.pos_y, t.heading_rad))
+                        .map(|t| {
+                            (
+                                finite_or(t.pos_x, 0.0),
+                                finite_or(t.pos_y, 0.0),
+                                finite_or(t.heading_rad, 0.0),
+                            )
+                        })
                         .unwrap_or((0.0, 0.0, 0.0));
                     let _ = snapshot_tx.send(UiSnapshot {
-                        game_state: game_state.to_string(),
+                        game_state,
                         on_bike,
                         in_air,
                         override_enabled,
@@ -1585,6 +1552,8 @@ pub async fn run_bridge_with_embedded(
                         effective_bike_cda: active_profile.cda,
                         bike_catalog: catalog.clone(),
                         plugin_status,
+                        autostart_supported,
+                        autostart_enabled,
                         pipe_connected,
                         trainer_connected: resolved.trainer_ok,
                         sterzo_connected: resolved.sterzo_ok,
@@ -1643,7 +1612,7 @@ pub async fn run_bridge_with_embedded(
                     };
                     eprint!(
                         "\r[LIVE] {} | {:.0}W {:.0}RPM {:.0}BPM | {:.1}{} | G:{:+.1}% (T:{:+.1}%) | S:{:+.1}° | {:.2}{} ({}pts)   ",
-                        game_state,
+                        game_state.as_str(),
                         power_w,
                         cadence_rpm,
                         hr_bpm,
@@ -1683,12 +1652,7 @@ pub async fn run_bridge_with_embedded(
     match save_gpx_now(&recorder, &out_dir, min_distance) {
         Ok(Some(saved)) => {
             last_saved_gpx = Some(saved);
-            if session_path.is_some() {
-                pending_session_records.push(make_meta_record(
-                    sterzo_cal.center_deg,
-                    &last_saved_gpx,
-                ));
-            }
+            journal.push_meta(sterzo_cal.center_deg, &last_saved_gpx);
         }
         Ok(None) => {
             eprintln!(
@@ -1703,7 +1667,7 @@ pub async fn run_bridge_with_embedded(
         }
     }
 
-    flush_session_records(session_path.as_deref(), &mut pending_session_records);
+    journal.flush_now();
 
     Ok(())
 }

@@ -3,18 +3,20 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
+use chrono::Utc;
 use gtbikevi_physics::{RecorderSnapshot, RouteDefinition, TrackPoint};
 use serde::{Deserialize, Serialize};
 
-use crate::web::ControlState;
+pub use crate::config::DEFAULT_WEB_ADDR;
+use crate::config::PersistedConfig;
 
 pub const ACTIVE_SESSION_VERSION: u32 = 1;
 pub const DEFAULT_CONFIG_REL: &str = ".config/gtbikevi/config.toml";
 pub const DEFAULT_SESSION_REL: &str = ".config/gtbikevi/active-session.jsonl";
 pub const DEFAULT_ROUTES_REL: &str = ".config/gtbikevi/routes";
 pub const DEFAULT_MAP_REL: &str = ".config/gtbikevi/leonida-map";
-pub const DEFAULT_WEB_ADDR: &str = "0.0.0.0:47612";
 
 /// Return the current user's home directory (`USERPROFILE` on Windows, `HOME` elsewhere).
 pub fn home_dir() -> Option<PathBuf> {
@@ -243,6 +245,41 @@ pub fn delete_route(dir: &Path, id: &str) -> io::Result<()> {
     fs::remove_file(path)
 }
 
+/// Rename a staged temp file onto `dest` atomically with Windows AV/indexer retry backoff.
+///
+/// Never removes `dest` or `tmp_path` on rename failure so synced bytes are never lost.
+pub fn rename_atomic(tmp_path: &Path, dest: &Path) -> io::Result<()> {
+    let backoffs_ms = [25u64, 50, 100];
+    let mut last_err = None;
+    for attempt in 0..=backoffs_ms.len() {
+        match fs::rename(tmp_path, dest) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(err) => {
+                last_err = Some(err);
+                if let Some(&delay_ms) = backoffs_ms.get(attempt) {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                }
+            }
+        }
+    }
+
+    if let Some(err) = last_err {
+        return Err(io::Error::new(
+            err.kind(),
+            format!(
+                "failed to rename {} -> {} ({err}); temp file retained",
+                tmp_path.display(),
+                dest.display()
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
 /// Atomically write `bytes` to `path` via a sibling temp file (`<name>.tmp.<pid>`).
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = path.parent() {
@@ -269,36 +306,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
         return Err(err);
     }
 
-    let backoffs_ms = [25u64, 50, 100];
-    let mut last_err = None;
-    for attempt in 0..=backoffs_ms.len() {
-        match fs::rename(&tmp_path, path) {
-            Ok(()) => {
-                last_err = None;
-                break;
-            }
-            Err(err) => {
-                last_err = Some(err);
-                if let Some(&delay_ms) = backoffs_ms.get(attempt) {
-                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-                }
-            }
-        }
-    }
-
-    if let Some(err) = last_err {
-        // Never remove the destination or the synced temp file on rename failure so no data is lost.
-        return Err(io::Error::new(
-            err.kind(),
-            format!(
-                "failed to rename {} -> {} ({err}); temp file retained",
-                tmp_path.display(),
-                path.display()
-            ),
-        ));
-    }
-
-    Ok(())
+    rename_atomic(&tmp_path, path)
 }
 
 /// Tagged JSONL record appended to `~/.config/gtbikevi/active-session.jsonl`.
@@ -473,6 +481,8 @@ pub fn load_active_session(path: &Path) -> io::Result<Option<ActiveSession>> {
             last_pos,
             total_distance_m,
             moving_time_s,
+            origin_lat: gtbikevi_physics::gpx::DEFAULT_ORIGIN_LAT,
+            origin_lon: gtbikevi_physics::gpx::DEFAULT_ORIGIN_LON,
         },
     }))
 }
@@ -503,243 +513,110 @@ pub fn clear_active_session(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Persistent user/device configuration stored in `~/.config/gtbikevi/config.toml`.
-///
-/// Ephemeral mock toggles (`mock_ftms`, `mock_hrm`, `mock_sterzo`, `mock_watts`,
-/// `mock_grade_override`, etc.) are intentionally excluded so mock testing never
-/// traps the next real ride in mock mode.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PersistedConfig {
-    // Player & physics
-    pub rider_weight_kg: f32,
-    #[serde(default)]
-    pub bike_weight_override_kg: Option<f32>,
-    pub ftp_w: f32,
-    pub trainer_difficulty_pct: f32,
-    pub slope_scale: f32,
-    pub units: String,
-    // Controls & steering
-    pub steer_mode: String,
-    pub invert_steer: bool,
-    pub steer_deadband_deg: f32,
-    pub steer_scale: f32,
-    pub sterzo_center_deg: f32,
-    pub autopilot_mode: String,
-    // Devices & paths
-    pub trainer_filter: Option<String>,
-    pub hrm_filter: Option<String>,
-    pub sterzo_filter: Option<String>,
-    pub out_dir: String,
-    pub min_distance_m: f32,
-    pub web_addr: String,
+/// Manages buffered append-only writes to `active-session.jsonl` with checkpoint intervals
+/// and tombstone protection after `reset()`.
+pub struct SessionJournal {
+    path: Option<PathBuf>,
+    pending: Vec<SessionRecord>,
+    last_checkpoint: Instant,
+    checkpoint_interval: Duration,
+    has_active_file: bool,
 }
 
-impl Default for PersistedConfig {
-    fn default() -> Self {
+impl SessionJournal {
+    pub fn new(path: Option<PathBuf>, checkpoint_interval: Duration) -> Self {
+        let has_active_file = path.as_deref().is_some_and(|p| p.is_file());
         Self {
-            rider_weight_kg: 75.0,
-            bike_weight_override_kg: None,
-            ftp_w: 250.0,
-            trainer_difficulty_pct: 100.0,
-            slope_scale: 0.5,
-            units: "metric".to_string(),
-            steer_mode: "native".to_string(),
-            invert_steer: false,
-            steer_deadband_deg: 1.5,
-            steer_scale: 1.0,
-            sterzo_center_deg: 0.0,
-            autopilot_mode: "native_ai".to_string(),
-            trainer_filter: None,
-            hrm_filter: None,
-            sterzo_filter: None,
-            out_dir: "recordings".to_string(),
-            min_distance_m: 50.0,
-            web_addr: DEFAULT_WEB_ADDR.to_string(),
+            path,
+            pending: Vec::new(),
+            last_checkpoint: Instant::now(),
+            checkpoint_interval,
+            has_active_file,
         }
     }
-}
 
-/// Explicit CLI overrides applied on top of `config.toml` (only `Some` / `true` fields win).
-#[derive(Debug, Clone, Default)]
-pub struct CliConfigOverrides {
-    pub weight: Option<f32>,
-    pub ftp: Option<f32>,
-    pub difficulty: Option<f32>,
-    pub slope_scale: Option<f32>,
-    pub imperial: bool,
-    pub steer_deadband: Option<f32>,
-    pub steer_scale: Option<f32>,
-    pub trainer: Option<String>,
-    pub hrm: Option<String>,
-    pub sterzo: Option<String>,
-    pub out_dir: Option<PathBuf>,
-    pub min_distance: Option<f32>,
-    pub web_addr: Option<String>,
-}
+    pub fn push(&mut self, record: SessionRecord) {
+        if self.path.is_none() {
+            return;
+        }
+        // Skip stop-route tombstones when no session file exists yet so ResetRide / idle
+        // Stop Route calls never recreate an empty active-session.jsonl tombstone.
+        if !self.has_active_file
+            && self.pending.is_empty()
+            && matches!(record, SessionRecord::Route { route_id: None, .. })
+        {
+            return;
+        }
+        self.pending.push(record);
+    }
 
-impl PersistedConfig {
-    /// Clamp numeric fields and validate enum strings after loading from disk or CLI.
-    pub fn sanitize(&mut self) {
-        self.rider_weight_kg = clamp_finite(self.rider_weight_kg, 30.0, 200.0, 75.0);
-        self.bike_weight_override_kg = sanitize_bike_weight_override(self.bike_weight_override_kg);
-        self.ftp_w = clamp_finite(self.ftp_w, 50.0, 1000.0, 250.0);
-        self.trainer_difficulty_pct = clamp_finite(self.trainer_difficulty_pct, 0.0, 100.0, 100.0);
-        self.slope_scale = clamp_finite(self.slope_scale, 0.0, 2.0, 0.5);
-        self.steer_deadband_deg = clamp_finite(self.steer_deadband_deg, 0.0, 15.0, 1.5);
-        self.steer_scale = clamp_finite(self.steer_scale, 0.1, 3.0, 1.0);
-        self.sterzo_center_deg = clamp_finite(self.sterzo_center_deg, -45.0, 45.0, 0.0);
-        self.min_distance_m = if self.min_distance_m.is_finite() {
-            self.min_distance_m.max(0.0)
-        } else {
-            50.0
+    pub fn extend(&mut self, records: impl IntoIterator<Item = SessionRecord>) {
+        for rec in records {
+            self.push(rec);
+        }
+    }
+
+    pub fn push_meta(&mut self, sterzo_center_deg: f32, last_saved_gpx: &Option<String>) {
+        self.push(SessionRecord::Meta {
+            saved_at_unix_s: Utc::now().timestamp().max(0) as u64,
+            sterzo_center_deg,
+            last_saved_gpx: last_saved_gpx.clone(),
+        });
+    }
+
+    pub fn flush_now(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let Some(ref path) = self.path else {
+            self.pending.clear();
+            return;
         };
-        if !matches!(self.units.as_str(), "metric" | "imperial") {
-            self.units = "metric".to_string();
+        if !self.has_active_file
+            && self
+                .pending
+                .iter()
+                .all(|r| matches!(r, SessionRecord::Route { route_id: None, .. }))
+        {
+            self.pending.clear();
+            self.last_checkpoint = Instant::now();
+            return;
         }
-        if !matches!(self.steer_mode.as_str(), "native" | "pipe" | "both") {
-            self.steer_mode = "native".to_string();
+        match append_session_records(path, &self.pending) {
+            Ok(()) => {
+                self.pending.clear();
+                self.has_active_file = true;
+                self.last_checkpoint = Instant::now();
+            }
+            Err(err) => {
+                eprintln!(
+                    "\n[BRIDGE] Failed to append active session ({}): {err}",
+                    contract_tilde(path)
+                );
+            }
         }
-        if !matches!(self.autopilot_mode.as_str(), "native_ai" | "road_follower") {
-            self.autopilot_mode = "native_ai".to_string();
-        }
-        if self.out_dir.trim().is_empty() {
-            self.out_dir = "recordings".to_string();
-        }
-        if self.web_addr.trim().is_empty() {
-            self.web_addr = DEFAULT_WEB_ADDR.to_string();
-        }
-        sanitize_filter(&mut self.trainer_filter);
-        sanitize_filter(&mut self.hrm_filter);
-        sanitize_filter(&mut self.sterzo_filter);
     }
 
-    /// Apply explicit CLI overrides (`default < config.toml < CLI`) and sanitize.
-    pub fn merge_cli_overrides(&mut self, cli: CliConfigOverrides) {
-        if let Some(v) = cli.weight {
-            self.rider_weight_kg = v;
+    pub fn flush_if_due(&mut self, now: Instant) {
+        if now.duration_since(self.last_checkpoint) >= self.checkpoint_interval {
+            self.last_checkpoint = now;
+            self.flush_now();
         }
-        if let Some(v) = cli.ftp {
-            self.ftp_w = v;
-        }
-        if let Some(v) = cli.difficulty {
-            self.trainer_difficulty_pct = v;
-        }
-        if let Some(v) = cli.slope_scale {
-            self.slope_scale = v;
-        }
-        if cli.imperial {
-            self.units = "imperial".to_string();
-        }
-        if let Some(v) = cli.steer_deadband {
-            self.steer_deadband_deg = v;
-        }
-        if let Some(v) = cli.steer_scale {
-            self.steer_scale = v;
-        }
-        if let Some(v) = cli.trainer {
-            self.trainer_filter = Some(v);
-        }
-        if let Some(v) = cli.hrm {
-            self.hrm_filter = Some(v);
-        }
-        if let Some(v) = cli.sterzo {
-            self.sterzo_filter = Some(v);
-        }
-        if let Some(v) = cli.out_dir {
-            self.out_dir = v.to_string_lossy().into_owned();
-        }
-        if let Some(v) = cli.min_distance {
-            self.min_distance_m = v;
-        }
-        if let Some(v) = cli.web_addr {
-            self.web_addr = v;
-        }
-        self.sanitize();
     }
 
-    /// Apply only persistent fields that changed between `prev` and `next` `ControlState`.
-    /// Returns `true` if any persisted field changed on `self`.
-    ///
-    /// Keeping this diff-based prevents one-off CLI overrides (e.g. `--ftp 300`) from leaking
-    /// into `config.toml` when an unrelated setting is edited in the Web UI.
-    pub fn apply_control_diff(&mut self, prev: &ControlState, next: &ControlState) -> bool {
-        let before = self.clone();
-        if next.rider_weight_kg != prev.rider_weight_kg {
-            self.rider_weight_kg = next.rider_weight_kg;
+    /// Drop any buffered records, delete the session file on disk, and block stale tombstones.
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.has_active_file = false;
+        self.last_checkpoint = Instant::now();
+        if let Some(ref sess_path) = self.path {
+            if let Err(err) = clear_active_session(sess_path) {
+                eprintln!(
+                    "\n[BRIDGE] Failed to clear active session ({}): {err}",
+                    contract_tilde(sess_path)
+                );
+            }
         }
-        if next.bike_weight_override_kg != prev.bike_weight_override_kg {
-            self.bike_weight_override_kg = next.bike_weight_override_kg;
-        }
-        if next.ftp_w != prev.ftp_w {
-            self.ftp_w = next.ftp_w;
-        }
-        if next.trainer_difficulty_pct != prev.trainer_difficulty_pct {
-            self.trainer_difficulty_pct = next.trainer_difficulty_pct;
-        }
-        if next.slope_scale != prev.slope_scale {
-            self.slope_scale = next.slope_scale;
-        }
-        if next.units != prev.units {
-            self.units = next.units.clone();
-        }
-        if next.steer_mode != prev.steer_mode {
-            self.steer_mode = next.steer_mode.clone();
-        }
-        if next.invert_steer != prev.invert_steer {
-            self.invert_steer = next.invert_steer;
-        }
-        if next.steer_deadband_deg != prev.steer_deadband_deg {
-            self.steer_deadband_deg = next.steer_deadband_deg;
-        }
-        if next.steer_scale != prev.steer_scale {
-            self.steer_scale = next.steer_scale;
-        }
-        if next.autopilot_mode != prev.autopilot_mode {
-            self.autopilot_mode = next.autopilot_mode.clone();
-        }
-        if next.trainer_filter != prev.trainer_filter {
-            self.trainer_filter = next.trainer_filter.clone();
-        }
-        if next.hrm_filter != prev.hrm_filter {
-            self.hrm_filter = next.hrm_filter.clone();
-        }
-        if next.sterzo_filter != prev.sterzo_filter {
-            self.sterzo_filter = next.sterzo_filter.clone();
-        }
-        if next.out_dir != prev.out_dir {
-            self.out_dir = next.out_dir.clone();
-        }
-        if next.min_distance_m != prev.min_distance_m {
-            self.min_distance_m = next.min_distance_m;
-        }
-        if next.web_addr != prev.web_addr {
-            self.web_addr = next.web_addr.clone();
-        }
-        self.sanitize();
-        *self != before
-    }
-}
-
-fn sanitize_filter(opt: &mut Option<String>) {
-    *opt = opt
-        .take()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-}
-
-/// Sanitize an optional manual bike weight override: `None` or non-positive/non-finite becomes `None`,
-/// positive finite values clamp to `3.0..=40.0` kg.
-pub fn sanitize_bike_weight_override(v: Option<f32>) -> Option<f32> {
-    v.filter(|w| w.is_finite() && *w > 0.0)
-        .map(|w| w.clamp(3.0, 40.0))
-}
-
-fn clamp_finite(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
-    if v.is_finite() {
-        v.clamp(min, max)
-    } else {
-        fallback
     }
 }
 
@@ -765,6 +642,9 @@ pub fn save_config(path: &Path, cfg: &PersistedConfig) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{
+        sanitize_bike_weight_override, AutopilotMode, CliConfigOverrides, SteerMode, Units,
+    };
     use chrono::{TimeZone, Utc};
     use gtbikevi_physics::GpxRecorder;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -841,13 +721,14 @@ mod tests {
             ftp_w: 290.0,
             trainer_difficulty_pct: 65.0,
             slope_scale: 0.75,
-            units: "imperial".to_string(),
-            steer_mode: "both".to_string(),
+            units: Units::Imperial,
+            equip_cycling_kit: true,
+            steer_mode: SteerMode::Both,
             invert_steer: true,
             steer_deadband_deg: 2.5,
             steer_scale: 1.4,
             sterzo_center_deg: -3.25,
-            autopilot_mode: "road_follower".to_string(),
+            autopilot_mode: AutopilotMode::RoadFollower,
             trainer_filter: Some("KICKR".to_string()),
             hrm_filter: Some("TICKR".to_string()),
             sterzo_filter: Some("STERZO".to_string()),
@@ -864,11 +745,12 @@ mod tests {
         write_atomic(&cfg_path, b"ftp_w = 310.0\nunits = \"imperial\"\n").unwrap();
         let partial = load_config(&cfg_path).unwrap().expect("partial exists");
         assert_eq!(partial.ftp_w, 310.0);
-        assert_eq!(partial.units, "imperial");
+        assert_eq!(partial.units, Units::Imperial);
+        assert!(!partial.equip_cycling_kit);
         assert_eq!(partial.rider_weight_kg, 75.0);
         assert_eq!(partial.bike_weight_override_kg, None);
         assert_eq!(partial.sterzo_center_deg, 0.0);
-        assert_eq!(partial.autopilot_mode, "native_ai");
+        assert_eq!(partial.autopilot_mode, AutopilotMode::NativeAi);
 
         // Legacy config.toml containing bike_weight_kg parses cleanly and ignores the unknown key.
         write_atomic(&cfg_path, b"bike_weight_kg = 9.2\nftp_w = 270.0\n").unwrap();
@@ -1123,88 +1005,49 @@ mod tests {
     }
 
     #[test]
-    fn apply_control_diff_ignores_mock_and_preserves_cli_overrides() {
-        let mut disk_cfg = PersistedConfig {
-            ftp_w: 250.0,
-            web_addr: "0.0.0.0:47612".to_string(),
-            units: "metric".to_string(),
-            ..Default::default()
-        };
-        let mut effective = disk_cfg.clone();
-        effective.merge_cli_overrides(CliConfigOverrides {
-            ftp: Some(300.0),
-            web_addr: Some("127.0.0.1:49000".to_string()),
-            ..Default::default()
+    fn session_journal_reset_prevents_tombstone_recreation() {
+        let dir = unique_temp_dir("journal_tombstone");
+        let sess_path = dir.join("active-session.jsonl");
+        let mut journal = SessionJournal::new(Some(sess_path.clone()), Duration::from_secs(5));
+
+        // Idle stop-route tombstone on a clean session must not create the file.
+        journal.push(SessionRecord::Route {
+            route_id: None,
+            current_index: 0,
+            visited_count: 0,
+            loop_route: false,
+            reverse: false,
         });
+        journal.flush_now();
+        assert!(!sess_path.exists());
 
-        let prev = ControlState {
-            mock_enabled: false,
-            mock_ftms: false,
-            mock_hrm: false,
-            mock_sterzo: false,
-            mock_watts: 200.0,
-            mock_cadence: 85.0,
-            mock_hr: 140.0,
-            mock_steer_deg: 0.0,
-            mock_brake: 0.0,
-            mock_grade_override: false,
-            mock_grade_pct: 0.0,
-            rider_weight_kg: effective.rider_weight_kg,
-            bike_weight_override_kg: effective.bike_weight_override_kg,
-            ftp_w: effective.ftp_w,
-            trainer_difficulty_pct: effective.trainer_difficulty_pct,
-            slope_scale: effective.slope_scale,
-            steer_mode: effective.steer_mode.clone(),
-            invert_steer: effective.invert_steer,
-            steer_deadband_deg: effective.steer_deadband_deg,
-            steer_scale: effective.steer_scale,
-            autopilot_mode: effective.autopilot_mode.clone(),
-            units: effective.units.clone(),
-            trainer_filter: effective.trainer_filter.clone(),
-            hrm_filter: effective.hrm_filter.clone(),
-            sterzo_filter: effective.sterzo_filter.clone(),
-            out_dir: effective.out_dir.clone(),
-            min_distance_m: effective.min_distance_m,
-            web_addr: effective.web_addr.clone(),
-        };
+        // Pushing a real point creates the file on flush.
+        let mut rec = GpxRecorder::default();
+        let t0 = Utc.with_ymd_and_hms(2026, 12, 24, 10, 0, 0).unwrap();
+        rec.record_sample_with_grade(t0, [0.0, 0.0, 4.0], 9.0, 220.0, 88.0, 148.0, 1.0);
+        journal.push(SessionRecord::Point {
+            point: *rec.points().last().unwrap(),
+            last_pos: Some((0.0, 0.0, 4.0)),
+            total_distance_m: rec.total_distance_m,
+            moving_time_s: rec.moving_time_s,
+        });
+        journal.flush_now();
+        assert!(sess_path.exists());
 
-        // Changing mock fields must not dirty disk_cfg.
-        let mut mock_next = prev.clone();
-        mock_next.mock_ftms = true;
-        mock_next.mock_watts = 350.0;
-        mock_next.mock_grade_override = true;
-        mock_next.mock_grade_pct = 8.0;
-        assert!(!disk_cfg.apply_control_diff(&prev, &mock_next));
-        assert_eq!(disk_cfg.ftp_w, 250.0);
+        // Reset deletes the file and suppresses subsequent route_id: None tombstones.
+        journal.reset();
+        assert!(!sess_path.exists());
+        journal.push(SessionRecord::Route {
+            route_id: None,
+            current_index: 0,
+            visited_count: 0,
+            loop_route: false,
+            reverse: false,
+        });
+        journal.flush_now();
+        assert!(!sess_path.exists());
 
-        // Toggling units in Web UI must persist units WITHOUT leaking CLI ftp/web_addr.
-        let mut units_next = mock_next.clone();
-        units_next.units = "imperial".to_string();
-        assert!(disk_cfg.apply_control_diff(&mock_next, &units_next));
-        assert_eq!(disk_cfg.units, "imperial");
-        assert_eq!(disk_cfg.ftp_w, 250.0);
-        assert_eq!(disk_cfg.web_addr, "0.0.0.0:47612");
-        assert!(!disk_cfg.apply_control_diff(&units_next, &units_next));
-
-        // Explicitly changing FTP in Web UI updates disk_cfg.ftp_w.
-        let mut ftp_next = units_next.clone();
-        ftp_next.ftp_w = 275.0;
-        assert!(disk_cfg.apply_control_diff(&units_next, &ftp_next));
-        assert_eq!(disk_cfg.ftp_w, 275.0);
-        assert_eq!(disk_cfg.web_addr, "0.0.0.0:47612");
-
-        // Changing advanced device/path settings persists them cleanly without leaking CLI web_addr.
-        let mut adv_next = ftp_next.clone();
-        adv_next.hrm_filter = Some("  Polar H10  ".to_string());
-        adv_next.trainer_filter = Some("".to_string());
-        adv_next.out_dir = "~/custom-rides".to_string();
-        adv_next.min_distance_m = 25.0;
-        assert!(disk_cfg.apply_control_diff(&ftp_next, &adv_next));
-        assert_eq!(disk_cfg.hrm_filter.as_deref(), Some("Polar H10"));
-        assert_eq!(disk_cfg.trainer_filter, None);
-        assert_eq!(disk_cfg.out_dir, "~/custom-rides");
-        assert_eq!(disk_cfg.min_distance_m, 25.0);
-        assert_eq!(disk_cfg.web_addr, "0.0.0.0:47612");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use crate::ble_manager::{find_peripheral_for_target, SharedBle};
+use crate::ble_manager::{run_ble_sensor_loop, BleSensorLoopSpec, SharedBle};
 use crate::sensors::NativeTargetConfig;
 
 pub const STERZO_SERVICE_UUID: Uuid = Uuid::from_u128(0x347b0001_7635_408b_8918_8ff3949ce592);
@@ -31,134 +31,36 @@ pub struct SterzoReading {
     pub angle_deg: f32,
 }
 
-async fn wait_until_ready(
-    enabled_rx: &mut watch::Receiver<bool>,
-    target_rx: &mut watch::Receiver<NativeTargetConfig>,
-) -> bool {
-    loop {
-        if *enabled_rx.borrow() && !target_rx.borrow().is_disconnected() {
-            return true;
-        }
-        tokio::select! {
-            res = enabled_rx.changed() => {
-                if res.is_err() { return false; }
-            }
-            res = target_rx.changed() => {
-                if res.is_err() { return false; }
-            }
-        }
-    }
-}
-
-async fn wait_until_stop_or_retarget(
-    enabled_rx: &mut watch::Receiver<bool>,
-    target_rx: &mut watch::Receiver<NativeTargetConfig>,
-    initial_target: &NativeTargetConfig,
-) {
-    loop {
-        if !*enabled_rx.borrow() || *target_rx.borrow() != *initial_target {
-            return;
-        }
-        tokio::select! {
-            res = enabled_rx.changed() => {
-                if res.is_err() { return; }
-            }
-            res = target_rx.changed() => {
-                if res.is_err() { return; }
-            }
-        }
-    }
-}
-
 pub async fn run_sterzo_task(
     shared_ble: Arc<SharedBle>,
     name_filter: Option<String>,
     tx: watch::Sender<SterzoReading>,
-    mut enabled_rx: watch::Receiver<bool>,
-    mut target_rx: watch::Receiver<NativeTargetConfig>,
+    enabled_rx: watch::Receiver<bool>,
+    target_rx: watch::Receiver<NativeTargetConfig>,
 ) {
-    loop {
-        if !wait_until_ready(&mut enabled_rx, &mut target_rx).await {
-            return;
-        }
-
-        let current_target = target_rx.borrow().clone();
-
-        if shared_ble.is_sim_mode() {
-            match &current_target {
-                NativeTargetConfig::Pinned { name, .. } => {
-                    let _ = tx.send(SterzoReading {
-                        connected: true,
-                        device_name: Some(name.clone()),
-                        angle_deg: 11.5,
-                    });
-                    wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target)
-                        .await;
-                    let _ = tx.send(SterzoReading::default());
-                }
-                _ => {
-                    wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target)
-                        .await;
-                }
-            }
-            continue;
-        }
-
-        let adapter = match shared_ble.get_adapter().await {
-            Ok(a) => a,
-            Err(err) => {
-                eprintln!("[STERZO] Adapter error: {err}");
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => {}
-                }
-                continue;
-            }
-        };
-
-        let found = tokio::select! {
-            res = find_peripheral_for_target(
-                &shared_ble,
-                &adapter,
-                STERZO_SERVICE_UUID,
-                name_filter.as_deref(),
-                &current_target,
-                "Sterzo Smart",
-            ) => res,
-            _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => None,
-        };
-
-        if !*enabled_rx.borrow() || *target_rx.borrow() != current_target {
-            let _ = tx.send(SterzoReading::default());
-            continue;
-        }
-
-        let Some((p, device_name)) = found else {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-                _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => {}
-            }
-            continue;
-        };
-
-        let session_result = tokio::select! {
-            res = run_sterzo_session(&p, device_name, &tx) => Some(res),
-            _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => None,
-        };
-
-        if let Some(Err(err)) = session_result {
-            eprintln!("[STERZO] Session ended: {err}");
-        }
-        let _ = tx.send(SterzoReading::default());
-        let _ = p.disconnect().await;
-
-        if *enabled_rx.borrow() && *target_rx.borrow() == current_target {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => {}
-            }
-        }
-    }
+    let spec = BleSensorLoopSpec {
+        log_tag: "STERZO",
+        label: "Sterzo Smart",
+        service_uuid: STERZO_SERVICE_UUID,
+        not_found_backoff: Duration::from_secs(3),
+        reconnect_backoff: Duration::from_secs(2),
+    };
+    run_ble_sensor_loop(
+        shared_ble,
+        name_filter,
+        tx,
+        enabled_rx,
+        target_rx,
+        spec,
+        |_id, name| SterzoReading {
+            connected: true,
+            device_name: Some(name.to_string()),
+            angle_deg: 11.5,
+        },
+        |p, device_name, tx| async move { run_sterzo_session(&p, device_name, &tx).await },
+        |_| async {},
+    )
+    .await;
 }
 
 async fn run_sterzo_session(

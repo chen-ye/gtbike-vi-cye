@@ -65,6 +65,8 @@ fn mime_for_path(rel: &str) -> &'static str {
         "font/woff2"
     } else if lower.ends_with(".wasm") {
         "application/wasm"
+    } else if lower.ends_with(".pbf") {
+        "application/x-protobuf"
     } else {
         "application/octet-stream"
     }
@@ -134,6 +136,8 @@ fn embed_web_assets(manifest_dir: &Path) {
 
     println!("cargo:rerun-if-changed={}", index_html.display());
     println!("cargo:rerun-if-changed={}", web_root.join("styles.css").display());
+    println!("cargo:rerun-if-changed={}", web_root.join("styles").display());
+    println!("cargo:rerun-if-changed={}", web_root.join("assets").display());
     println!("cargo:rerun-if-changed={}", web_root.join("src").display());
 
     if !index_html.is_file() || !lit_index.is_file() {
@@ -150,6 +154,8 @@ fn embed_web_assets(manifest_dir: &Path) {
     }
 
     collect_dir(&web_root, &web_root.join("src"), false, false, &mut assets);
+    collect_dir(&web_root, &web_root.join("styles"), false, false, &mut assets);
+    collect_dir(&web_root, &web_root.join("assets"), false, false, &mut assets);
 
     for pkg in [
         "node_modules/lit",

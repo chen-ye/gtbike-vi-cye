@@ -10,16 +10,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use gtbikevi_physics::{
     build_profile_samples, compute_path_stats, decimate_to_waypoints, sample_upcoming_elevation,
     RoadGraph, RouteAnchor, RouteDefinition, RoutePoint, RouteWaypoint, SurfaceBreakdown,
-    SurfaceSpan, DEFAULT_PROFILE_SAMPLES,
+    SurfaceSpan, DEFAULT_PROFILE_SAMPLES, DEFAULT_WP_HEADING_DEG, DEFAULT_WP_MAX_SPACING_M,
+    DEFAULT_WP_MIN_SPACING_M,
 };
 use gtbikevi_protocol::RouteTarget;
 use serde::{Deserialize, Serialize};
 
 use crate::storage::{self, SessionRecord};
 
-const DEFAULT_MIN_WP_SPACING_M: f32 = 120.0;
-const DEFAULT_MAX_WP_SPACING_M: f32 = 180.0;
-const DEFAULT_TURN_ANGLE_DEG: f32 = 22.0;
 const MIN_LOOKAHEAD_RADIUS_M: f32 = 30.0;
 const LOOKAHEAD_TIME_S: f32 = 3.0;
 const FINAL_FINISH_RADIUS_M: f32 = 12.0;
@@ -431,15 +429,55 @@ impl ActiveRouteRunner {
     }
 }
 
+/// Lifecycle state of the Leonida `RoadGraph` and map cache sync.
+#[derive(Clone, Default)]
+pub enum MapGraphState {
+    #[default]
+    Missing,
+    Downloading,
+    LoadingGraph,
+    Ready(Arc<RoadGraph>),
+    Failed(String),
+}
+
+impl MapGraphState {
+    pub fn graph(&self) -> Option<Arc<RoadGraph>> {
+        match self {
+            Self::Ready(g) => Some(g.clone()),
+            _ => None,
+        }
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        matches!(self, Self::Ready(_))
+    }
+
+    pub fn is_loading(&self) -> bool {
+        matches!(self, Self::Downloading | Self::LoadingGraph)
+    }
+
+    pub fn sync_status(&self) -> &'static str {
+        match self {
+            Self::Downloading | Self::LoadingGraph => "syncing",
+            Self::Failed(_) => "error",
+            Self::Missing | Self::Ready(_) => "idle",
+        }
+    }
+
+    pub fn sync_error(&self) -> Option<&str> {
+        match self {
+            Self::Failed(err) => Some(err.as_str()),
+            _ => None,
+        }
+    }
+}
+
 /// Shared route repository, optional road graph, and active route state.
 pub struct RouteManager {
     pub routes_dir: Option<PathBuf>,
     pub map_dir: PathBuf,
     pub out_dir: PathBuf,
-    pub road_graph: Option<Arc<RoadGraph>>,
-    pub graph_loading: bool,
-    pub map_sync_status: String,
-    pub map_sync_error: Option<String>,
+    pub graph_state: MapGraphState,
     pub roads_json_cache: Arc<OnceLock<String>>,
     pub active: Option<ActiveRouteRunner>,
     pub in_memory_routes: Vec<RouteDefinition>,
@@ -454,10 +492,7 @@ impl RouteManager {
             routes_dir,
             map_dir,
             out_dir,
-            road_graph: None,
-            graph_loading: false,
-            map_sync_status: "idle".to_string(),
-            map_sync_error: None,
+            graph_state: MapGraphState::Missing,
             roads_json_cache: Arc::new(OnceLock::new()),
             active: None,
             in_memory_routes: Vec::new(),
@@ -467,16 +502,43 @@ impl RouteManager {
         }
     }
 
+    pub fn road_graph(&self) -> Option<Arc<RoadGraph>> {
+        self.graph_state.graph()
+    }
+
+    pub fn set_graph_ready(&mut self, graph: Arc<RoadGraph>) {
+        self.graph_state = MapGraphState::Ready(graph);
+        self.roads_json_cache = Arc::new(OnceLock::new());
+    }
+
     pub fn graph_loaded(&self) -> bool {
-        self.road_graph.is_some()
+        self.graph_state.is_loaded()
+    }
+
+    pub fn graph_loading(&self) -> bool {
+        self.graph_state.is_loading()
+    }
+
+    pub fn map_sync_status(&self) -> &'static str {
+        self.graph_state.sync_status()
+    }
+
+    pub fn map_sync_error(&self) -> Option<String> {
+        self.graph_state.sync_error().map(str::to_string)
     }
 
     pub fn graph_nodes(&self) -> usize {
-        self.road_graph.as_ref().map_or(0, |g| g.node_count())
+        match &self.graph_state {
+            MapGraphState::Ready(g) => g.node_count(),
+            _ => 0,
+        }
     }
 
     pub fn graph_has_meta(&self) -> bool {
-        self.road_graph.as_ref().is_some_and(|g| g.has_meta())
+        match &self.graph_state {
+            MapGraphState::Ready(g) => g.has_meta(),
+            _ => false,
+        }
     }
 
     pub fn mark_udp_send_needed(&mut self) {
@@ -628,7 +690,7 @@ impl RouteManager {
         anchors: &[RouteAnchor],
         loop_route: bool,
     ) -> Result<SnappedRouteResponse, String> {
-        snap_route_with_graph(self.road_graph.clone(), anchors, loop_route)
+        snap_route_with_graph(self.road_graph(), anchors, loop_route)
     }
 
     pub fn build_route_from_geometry(
@@ -645,9 +707,9 @@ impl RouteManager {
         let now = now_unix_s();
         let waypoints = decimate_to_waypoints(
             &geometry,
-            DEFAULT_MIN_WP_SPACING_M,
-            DEFAULT_MAX_WP_SPACING_M,
-            DEFAULT_TURN_ANGLE_DEG,
+            DEFAULT_WP_MIN_SPACING_M as f32,
+            DEFAULT_WP_MAX_SPACING_M as f32,
+            DEFAULT_WP_HEADING_DEG as f32,
         );
         let (total_distance_m, elev_gain_m) = compute_path_stats(&geometry);
         let profile_samples = build_profile_samples(&geometry, DEFAULT_PROFILE_SAMPLES);
@@ -775,9 +837,9 @@ pub fn snap_route_with_graph(
 
     let waypoints = decimate_to_waypoints(
         &geometry,
-        DEFAULT_MIN_WP_SPACING_M,
-        DEFAULT_MAX_WP_SPACING_M,
-        DEFAULT_TURN_ANGLE_DEG,
+        DEFAULT_WP_MIN_SPACING_M as f32,
+        DEFAULT_WP_MAX_SPACING_M as f32,
+        DEFAULT_WP_HEADING_DEG as f32,
     );
     let (total_distance_m, elev_gain_m) = compute_path_stats(&geometry);
     let profile_samples = build_profile_samples(&geometry, DEFAULT_PROFILE_SAMPLES);
@@ -1157,7 +1219,7 @@ mod tests {
             PathBuf::from("missing-map"),
             PathBuf::from("missing-out"),
         );
-        mgr.road_graph = Some(Arc::new(g));
+        mgr.set_graph_ready(Arc::new(g));
         let snapped = mgr
             .snap_route(
                 &[

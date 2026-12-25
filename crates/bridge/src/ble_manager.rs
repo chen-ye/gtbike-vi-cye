@@ -261,6 +261,156 @@ pub async fn find_peripheral_for_target(
     result
 }
 
+pub struct BleSensorLoopSpec {
+    pub log_tag: &'static str,
+    pub label: &'static str,
+    pub service_uuid: Uuid,
+    pub not_found_backoff: Duration,
+    pub reconnect_backoff: Duration,
+}
+
+async fn wait_until_task_ready(
+    enabled_rx: &mut watch::Receiver<bool>,
+    target_rx: &mut watch::Receiver<NativeTargetConfig>,
+) -> bool {
+    loop {
+        if *enabled_rx.borrow() && !target_rx.borrow().is_disconnected() {
+            return true;
+        }
+        tokio::select! {
+            res = enabled_rx.changed() => {
+                if res.is_err() { return false; }
+            }
+            res = target_rx.changed() => {
+                if res.is_err() { return false; }
+            }
+        }
+    }
+}
+
+async fn wait_until_stop_or_retarget(
+    enabled_rx: &mut watch::Receiver<bool>,
+    target_rx: &mut watch::Receiver<NativeTargetConfig>,
+    initial_target: &NativeTargetConfig,
+) {
+    loop {
+        if !*enabled_rx.borrow() || *target_rx.borrow() != *initial_target {
+            return;
+        }
+        tokio::select! {
+            res = enabled_rx.changed() => {
+                if res.is_err() { return; }
+            }
+            res = target_rx.changed() => {
+                if res.is_err() { return; }
+            }
+        }
+    }
+}
+
+/// Shared native BLE reconnect, simulated-device, adapter-error, and retarget backoff loop
+/// used by FTMS, HRM, and Sterzo sensor tasks.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_ble_sensor_loop<R, SimFn, SessFn, SessFut, CleanFn, CleanFut>(
+    shared_ble: Arc<SharedBle>,
+    name_filter: Option<String>,
+    reading_tx: watch::Sender<R>,
+    mut enabled_rx: watch::Receiver<bool>,
+    mut target_rx: watch::Receiver<NativeTargetConfig>,
+    spec: BleSensorLoopSpec,
+    sim_reading: SimFn,
+    mut run_session: SessFn,
+    mut on_disconnect: CleanFn,
+) where
+    R: Default + Send + Sync + 'static,
+    SimFn: Fn(&str, &str) -> R,
+    SessFn: FnMut(Peripheral, String, watch::Sender<R>) -> SessFut,
+    SessFut: std::future::Future<Output = anyhow::Result<()>>,
+    CleanFn: FnMut(Peripheral) -> CleanFut,
+    CleanFut: std::future::Future<Output = ()>,
+{
+    loop {
+        if !wait_until_task_ready(&mut enabled_rx, &mut target_rx).await {
+            return;
+        }
+
+        let current_target = target_rx.borrow().clone();
+
+        if shared_ble.is_sim_mode() {
+            match &current_target {
+                NativeTargetConfig::Pinned { id, name } => {
+                    let _ = reading_tx.send(sim_reading(id, name));
+                    wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target)
+                        .await;
+                    let _ = reading_tx.send(R::default());
+                }
+                _ => {
+                    wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target)
+                        .await;
+                }
+            }
+            continue;
+        }
+
+        let adapter = match shared_ble.get_adapter().await {
+            Ok(a) => a,
+            Err(err) => {
+                eprintln!("[{}] Adapter error: {err}", spec.log_tag);
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => {}
+                }
+                continue;
+            }
+        };
+
+        let found = tokio::select! {
+            res = find_peripheral_for_target(
+                &shared_ble,
+                &adapter,
+                spec.service_uuid,
+                name_filter.as_deref(),
+                &current_target,
+                spec.label,
+            ) => res,
+            _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => None,
+        };
+
+        if !*enabled_rx.borrow() || *target_rx.borrow() != current_target {
+            let _ = reading_tx.send(R::default());
+            continue;
+        }
+
+        let Some((peripheral, device_name)) = found else {
+            tokio::select! {
+                _ = tokio::time::sleep(spec.not_found_backoff) => {}
+                _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => {}
+            }
+            continue;
+        };
+
+        let session_result = tokio::select! {
+            res = run_session(peripheral.clone(), device_name, reading_tx.clone()) => Some(res),
+            _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => None,
+        };
+
+        if let Some(Err(err)) = session_result {
+            eprintln!("[{}] Session ended: {err}", spec.log_tag);
+        }
+
+        on_disconnect(peripheral.clone()).await;
+        let _ = reading_tx.send(R::default());
+        let _ = peripheral.disconnect().await;
+
+        if *enabled_rx.borrow() && *target_rx.borrow() == current_target {
+            tokio::select! {
+                _ = tokio::time::sleep(spec.reconnect_backoff) => {}
+                _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => {}
+            }
+        }
+    }
+}
+
 pub async fn run_interactive_scan_task(
     shared: Arc<SharedBle>,
     mut cmd_rx: mpsc::Receiver<BleScanCommand>,

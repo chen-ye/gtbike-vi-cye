@@ -1,16 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::ffi::OsString;
-use std::net::{SocketAddr, TcpStream};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use gtbikevi_bridge::{storage, AutostartBridge};
 use tauri::image::Image;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::window::Color;
 use tauri::{AppHandle, Manager, RunEvent, Url, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri_plugin_autostart::ManagerExt as _;
 use tokio::sync::oneshot;
 
 #[cfg(has_embedded_asi)]
@@ -45,8 +47,19 @@ fn embedded_web_count() -> usize {
     }
 }
 
-fn should_run_desktop_gui(args: &[OsString]) -> bool {
-    args.is_empty() || (args.len() == 1 && args[0] == "--desktop")
+/// Returns `Some(start_minimized)` for GUI launches, or `None` for CLI/headless mode.
+fn parse_gui_launch(args: &[OsString]) -> Option<bool> {
+    let mut start_minimized = false;
+    for arg in args {
+        if arg == "--desktop" {
+            continue;
+        } else if arg == "--minimized" {
+            start_minimized = true;
+        } else {
+            return None;
+        }
+    }
+    Some(start_minimized)
 }
 
 #[cfg(windows)]
@@ -68,18 +81,34 @@ const MAIN_WINDOW_LABEL: &str = "main";
 const TRAY_OPEN_ID: &str = "open";
 const TRAY_QUIT_ID: &str = "quit";
 
-struct BridgeHandle {
-    shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
-    done_rx: Mutex<Option<mpsc::Receiver<()>>>,
+enum BridgeLifecycle {
+    Idle,
+    Running {
+        shutdown_tx: oneshot::Sender<()>,
+        done_rx: mpsc::Receiver<()>,
+    },
+    Stopped,
 }
 
+struct BridgeHandle(Mutex<BridgeLifecycle>);
+
 impl BridgeHandle {
-    fn start(web_dir: PathBuf) -> anyhow::Result<Arc<Self>> {
+    fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(BridgeLifecycle::Idle)))
+    }
+
+    fn start(
+        &self,
+        web_dir: PathBuf,
+        autostart: Arc<dyn AutostartBridge>,
+    ) -> anyhow::Result<mpsc::Receiver<SocketAddr>> {
         let mut args = gtbikevi_bridge::default_bridge_args();
         args.web_dir = Some(web_dir);
 
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let (done_tx, done_rx) = mpsc::sync_channel(1);
+        let (ready_tx, ready_rx) = oneshot::channel::<SocketAddr>();
+        let (bound_tx, bound_rx) = mpsc::sync_channel::<SocketAddr>(1);
 
         std::thread::Builder::new()
             .name("gtbikevi-bridge".to_string())
@@ -89,11 +118,18 @@ impl BridgeHandle {
                     .build()
                 {
                     Ok(rt) => {
+                        rt.spawn(async move {
+                            if let Ok(addr) = ready_rx.await {
+                                let _ = bound_tx.send(addr);
+                            }
+                        });
                         if let Err(err) = rt.block_on(gtbikevi_bridge::run_bridge_with_embedded(
                             args,
                             shutdown_rx,
                             EMBEDDED_ASI,
                             embedded_web_lookup(),
+                            Some(autostart),
+                            Some(ready_tx),
                         )) {
                             eprintln!("[DESKTOP] Embedded bridge exited with error: {err:#}");
                         }
@@ -105,23 +141,53 @@ impl BridgeHandle {
                 let _ = done_tx.send(());
             })?;
 
-        Ok(Arc::new(Self {
-            shutdown_tx: Mutex::new(Some(shutdown_tx)),
-            done_rx: Mutex::new(Some(done_rx)),
-        }))
+        if let Ok(mut guard) = self.0.lock() {
+            *guard = BridgeLifecycle::Running {
+                shutdown_tx,
+                done_rx,
+            };
+        }
+        Ok(bound_rx)
     }
 
     fn shutdown(&self, timeout: Duration) {
-        let tx = self.shutdown_tx.lock().ok().and_then(|mut g| g.take());
-        let Some(tx) = tx else {
-            return;
-        };
-        let _ = tx.send(());
-
-        let rx = self.done_rx.lock().ok().and_then(|mut g| g.take());
-        if let Some(rx) = rx {
-            let _ = rx.recv_timeout(timeout);
+        let running = self.0.lock().ok().and_then(|mut guard| {
+            match std::mem::replace(&mut *guard, BridgeLifecycle::Stopped) {
+                BridgeLifecycle::Running {
+                    shutdown_tx,
+                    done_rx,
+                } => Some((shutdown_tx, done_rx)),
+                BridgeLifecycle::Idle | BridgeLifecycle::Stopped => None,
+            }
+        });
+        if let Some((shutdown_tx, done_rx)) = running {
+            let _ = shutdown_tx.send(());
+            let _ = done_rx.recv_timeout(timeout);
         }
+    }
+}
+
+struct TauriAutostartBridge(AppHandle);
+
+impl AutostartBridge for TauriAutostartBridge {
+    fn is_enabled(&self) -> anyhow::Result<bool> {
+        self.0
+            .autolaunch()
+            .is_enabled()
+            .map_err(|err| anyhow::anyhow!("failed to query autostart status: {err}"))
+    }
+
+    fn set_enabled(&self, enabled: bool) -> anyhow::Result<bool> {
+        let mgr = self.0.autolaunch();
+        if enabled {
+            mgr.enable()
+                .map_err(|err| anyhow::anyhow!("failed to enable autostart: {err}"))?;
+        } else {
+            mgr.disable()
+                .map_err(|err| anyhow::anyhow!("failed to disable autostart: {err}"))?;
+        }
+        mgr.is_enabled()
+            .map_err(|err| anyhow::anyhow!("failed to verify autostart status: {err}"))
     }
 }
 
@@ -129,64 +195,12 @@ fn desktop_url_for_port(port: u16) -> String {
     format!("http://127.0.0.1:{port}/?desktop=1")
 }
 
-fn parse_port_from_web_addr(addr: &str) -> Option<u16> {
-    let trimmed = addr.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Ok(sock) = trimmed.parse::<SocketAddr>() {
-        return (sock.port() > 0).then_some(sock.port());
-    }
-    let (_, port_str) = trimmed.rsplit_once(':')?;
-    let port = port_str.trim().parse::<u16>().ok()?;
-    (port > 0).then_some(port)
-}
-
-fn extract_web_addr_from_toml(contents: &str) -> Option<String> {
-    for raw_line in contents.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        // Only read top-level keys before any TOML table section.
-        if line.starts_with('[') {
-            break;
-        }
-        let Some((key, rest)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim() != "web_addr" {
-            continue;
-        }
-        let value = rest.trim();
-        let quote = value.chars().next()?;
-        if quote != '"' && quote != '\'' {
-            return None;
-        }
-        let inner = &value[quote.len_utf8()..];
-        let end = inner.find(quote)?;
-        let addr = inner[..end].trim();
-        return (!addr.is_empty()).then(|| addr.to_string());
-    }
-    None
-}
-
-fn default_config_path() -> Option<PathBuf> {
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)?;
-    Some(home.join(".config").join("gtbikevi").join("config.toml"))
-}
-
-fn resolve_configured_port() -> u16 {
-    let Some(cfg_path) = default_config_path() else {
-        return DEFAULT_WEB_PORT;
-    };
-    let Ok(contents) = std::fs::read_to_string(cfg_path) else {
-        return DEFAULT_WEB_PORT;
-    };
-    extract_web_addr_from_toml(&contents)
-        .and_then(|addr| parse_port_from_web_addr(&addr))
+fn resolve_configured_port_fallback() -> u16 {
+    storage::default_config_path()
+        .and_then(|p| storage::load_config(&p).ok().flatten())
+        .and_then(|cfg| cfg.web_addr.parse::<SocketAddr>().ok())
+        .map(|sock| sock.port())
+        .filter(|&port| port > 0)
         .unwrap_or(DEFAULT_WEB_PORT)
 }
 
@@ -233,22 +247,6 @@ fn resolve_web_dir() -> PathBuf {
     resolve_web_dir_from(exe.as_deref(), cwd.as_deref())
 }
 
-fn wait_for_port(port: u16, timeout: Duration) -> bool {
-    let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let deadline = Instant::now() + timeout;
-    loop {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(150)).is_ok() {
-            return true;
-        }
-        let now = Instant::now();
-        if now >= deadline {
-            return false;
-        }
-        let remaining = deadline.saturating_duration_since(now);
-        std::thread::sleep(remaining.min(Duration::from_millis(50)));
-    }
-}
-
 fn restore_main_window(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
         let _ = window.unminimize();
@@ -259,41 +257,53 @@ fn restore_main_window(app: &AppHandle) {
 
 fn main() -> anyhow::Result<()> {
     let cli_args: Vec<OsString> = std::env::args_os().skip(1).collect();
-    if !should_run_desktop_gui(&cli_args) {
+    let Some(start_minimized) = parse_gui_launch(&cli_args) else {
         #[cfg(windows)]
         attach_parent_console();
         return gtbikevi_bridge::run_cli_with_embedded(EMBEDDED_ASI, embedded_web_lookup());
-    }
+    };
 
-    let port = resolve_configured_port();
     let web_dir = resolve_web_dir();
     eprintln!(
-        "[DESKTOP] Embedded assets: web={} files, asi={}",
+        "[DESKTOP] Embedded assets: web={} files, asi={}, minimized={start_minimized}",
         embedded_web_count(),
         if EMBEDDED_ASI.is_some() { "yes" } else { "no" },
     );
-    let target_url = Url::parse(&desktop_url_for_port(port))?;
-    let bridge = BridgeHandle::start(web_dir)?;
-    let bridge_for_tray = Arc::clone(&bridge);
+    let bridge = BridgeHandle::new();
+    let bridge_for_setup = Arc::clone(&bridge);
     let bridge_for_exit = Arc::clone(&bridge);
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             restore_main_window(app);
         }))
         .setup(move |app| {
-            if !wait_for_port(port, BRIDGE_READY_TIMEOUT) {
-                eprintln!(
-                    "[DESKTOP] Timed out waiting for embedded bridge on 127.0.0.1:{port}; opening window anyway"
-                );
-            }
+            let autostart: Arc<dyn AutostartBridge> =
+                Arc::new(TauriAutostartBridge(app.handle().clone()));
+            let bound_rx = bridge_for_setup.start(web_dir, autostart)?;
+            let port = match bound_rx.recv_timeout(BRIDGE_READY_TIMEOUT) {
+                Ok(addr) => addr.port(),
+                Err(_) => {
+                    let fallback = resolve_configured_port_fallback();
+                    eprintln!(
+                        "[DESKTOP] Timed out waiting for embedded bridge bind signal; falling back to 127.0.0.1:{fallback}"
+                    );
+                    fallback
+                }
+            };
+            let target_url = Url::parse(&desktop_url_for_port(port))?;
 
-            let open_item = MenuItem::with_id(app, TRAY_OPEN_ID, "Open GTBikeVI", true, None::<&str>)?;
+            let open_item =
+                MenuItem::with_id(app, TRAY_OPEN_ID, "Open GTBikeVI", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, TRAY_QUIT_ID, "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&open_item, &quit_item])?;
             let tray_icon = Image::from_bytes(include_bytes!("../icons/icon.png"))?;
 
-            let bridge_quit = Arc::clone(&bridge_for_tray);
+            let bridge_quit = Arc::clone(&bridge_for_setup);
             TrayIconBuilder::new()
                 .icon(tray_icon)
                 .tooltip("GTBikeVI")
@@ -324,6 +334,7 @@ fn main() -> anyhow::Result<()> {
                 .inner_size(1480.0, 920.0)
                 .min_inner_size(390.0, 640.0)
                 .background_color(Color(0x0e, 0x11, 0x16, 0xff))
+                .visible(!start_minimized)
                 .build()?;
 
             Ok(())
@@ -381,42 +392,6 @@ mod tests {
     }
 
     #[test]
-    fn parses_ports_from_web_addrs() {
-        assert_eq!(parse_port_from_web_addr("0.0.0.0:47612"), Some(47612));
-        assert_eq!(parse_port_from_web_addr("127.0.0.1:47620"), Some(47620));
-        assert_eq!(parse_port_from_web_addr("[::]:49001"), Some(49001));
-        assert_eq!(parse_port_from_web_addr("localhost:50000"), Some(50000));
-        assert_eq!(parse_port_from_web_addr("0.0.0.0:0"), None);
-        assert_eq!(parse_port_from_web_addr("invalid"), None);
-        assert_eq!(parse_port_from_web_addr(""), None);
-    }
-
-    #[test]
-    fn extracts_top_level_web_addr_from_toml() {
-        let cfg = r#"
-# GTBikeVI config
-rider_weight_kg = 75.0
-web_addr = "127.0.0.1:47625" # inline comment
-
-[section]
-web_addr = "0.0.0.0:9999"
-"#;
-        assert_eq!(
-            extract_web_addr_from_toml(cfg).as_deref(),
-            Some("127.0.0.1:47625")
-        );
-
-        let single_quoted = "web_addr = '0.0.0.0:47700'\n";
-        assert_eq!(
-            extract_web_addr_from_toml(single_quoted).as_deref(),
-            Some("0.0.0.0:47700")
-        );
-
-        let only_section = "[other]\nweb_addr = \"0.0.0.0:12345\"\n";
-        assert_eq!(extract_web_addr_from_toml(only_section), None);
-    }
-
-    #[test]
     fn resolves_web_dir_in_priority_order() {
         let root = make_temp_dir("web-priority");
         let exe_dir = root.join("target").join("release");
@@ -427,20 +402,17 @@ web_addr = "0.0.0.0:9999"
         let exe_web = exe_dir.join("web");
 
         write_index(&repo_web);
-        // 3. Falls back to repo layout (<exe_dir>/../../web) when exe/web and cwd/web are absent.
         assert_eq!(
             resolve_web_dir_from(Some(&exe_path), Some(&cwd)),
             repo_web
         );
 
-        // 2. Prefers <cwd>/web over repo fallback.
         write_index(&cwd_web);
         assert_eq!(
             resolve_web_dir_from(Some(&exe_path), Some(&cwd)),
             cwd_web
         );
 
-        // 1. Prefers <exe_dir>/web over <cwd>/web and repo fallback.
         write_index(&exe_web);
         assert_eq!(
             resolve_web_dir_from(Some(&exe_path), Some(&cwd)),
@@ -451,17 +423,21 @@ web_addr = "0.0.0.0:9999"
     }
 
     #[test]
-    fn dispatches_gui_only_for_empty_or_desktop_flag() {
+    fn dispatches_gui_and_minimized_flags_cleanly() {
         let os = |items: &[&str]| items.iter().map(OsString::from).collect::<Vec<_>>();
-        assert!(should_run_desktop_gui(&os(&[])));
-        assert!(should_run_desktop_gui(&os(&["--desktop"])));
+        assert_eq!(parse_gui_launch(&os(&[])), Some(false));
+        assert_eq!(parse_gui_launch(&os(&["--desktop"])), Some(false));
+        assert_eq!(parse_gui_launch(&os(&["--minimized"])), Some(true));
+        assert_eq!(
+            parse_gui_launch(&os(&["--desktop", "--minimized"])),
+            Some(true)
+        );
 
-        assert!(!should_run_desktop_gui(&os(&["--headless"])));
-        assert!(!should_run_desktop_gui(&os(&["--help"])));
-        assert!(!should_run_desktop_gui(&os(&["service", "status"])));
-        assert!(!should_run_desktop_gui(&os(&["map", "sync"])));
-        assert!(!should_run_desktop_gui(&os(&["deploy-plugin"])));
-        assert!(!should_run_desktop_gui(&os(&["--mock"])));
-        assert!(!should_run_desktop_gui(&os(&["--desktop", "--headless"])));
+        assert_eq!(parse_gui_launch(&os(&["--headless"])), None);
+        assert_eq!(parse_gui_launch(&os(&["--help"])), None);
+        assert_eq!(parse_gui_launch(&os(&["map", "sync"])), None);
+        assert_eq!(parse_gui_launch(&os(&["deploy-plugin"])), None);
+        assert_eq!(parse_gui_launch(&os(&["--mock"])), None);
+        assert_eq!(parse_gui_launch(&os(&["--desktop", "--headless"])), None);
     }
 }

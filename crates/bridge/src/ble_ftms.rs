@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 use uuid::Uuid;
 
-use crate::ble_manager::{find_peripheral_for_target, SharedBle};
+use crate::ble_manager::{run_ble_sensor_loop, BleSensorLoopSpec, SharedBle};
 use crate::sensors::NativeTargetConfig;
 
 pub const FTMS_SERVICE_UUID: Uuid = Uuid::from_u128(0x00001826_0000_1000_8000_00805f9b34fb);
@@ -173,154 +173,60 @@ fn can_subscribe(c: &Characteristic) -> bool {
     c.properties.contains(CharPropFlags::NOTIFY) || c.properties.contains(CharPropFlags::INDICATE)
 }
 
-async fn wait_until_task_ready(
-    enabled_rx: &mut watch::Receiver<bool>,
-    target_rx: &mut watch::Receiver<NativeTargetConfig>,
-) -> bool {
-    loop {
-        if *enabled_rx.borrow() && !target_rx.borrow().is_disconnected() {
-            return true;
-        }
-        tokio::select! {
-            res = enabled_rx.changed() => {
-                if res.is_err() { return false; }
-            }
-            res = target_rx.changed() => {
-                if res.is_err() { return false; }
-            }
-        }
-    }
-}
-
-async fn wait_until_stop_or_retarget(
-    enabled_rx: &mut watch::Receiver<bool>,
-    target_rx: &mut watch::Receiver<NativeTargetConfig>,
-    initial_target: &NativeTargetConfig,
-) {
-    loop {
-        if !*enabled_rx.borrow() || *target_rx.borrow() != *initial_target {
-            return;
-        }
-        tokio::select! {
-            res = enabled_rx.changed() => {
-                if res.is_err() { return; }
-            }
-            res = target_rx.changed() => {
-                if res.is_err() { return; }
-            }
-        }
-    }
-}
-
 pub async fn run_ftms_task(
     shared_ble: Arc<SharedBle>,
     name_filter: Option<String>,
     reading_tx: watch::Sender<FtmsReading>,
-    mut sim_rx: watch::Receiver<SimTarget>,
-    mut enabled_rx: watch::Receiver<bool>,
-    mut target_rx: watch::Receiver<NativeTargetConfig>,
+    sim_rx: watch::Receiver<SimTarget>,
+    enabled_rx: watch::Receiver<bool>,
+    target_rx: watch::Receiver<NativeTargetConfig>,
 ) {
-    loop {
-        if !wait_until_task_ready(&mut enabled_rx, &mut target_rx).await {
-            return;
-        }
-
-        let current_target = target_rx.borrow().clone();
-
-        if shared_ble.is_sim_mode() {
-            match &current_target {
-                NativeTargetConfig::Pinned { id, name } => {
-                    let (watts, cadence, speed_mps, hr) = if id == "sim-neo" {
-                        (240.0, 86.0, 8.6, Some(136.0))
-                    } else {
-                        (275.0, 90.0, 9.2, None)
-                    };
-                    let _ = reading_tx.send(FtmsReading {
-                        connected: true,
-                        device_name: Some(name.clone()),
-                        speed_mps: Some(speed_mps),
-                        cadence_rpm: Some(cadence),
-                        power_w: Some(watts),
-                        heart_rate_bpm: hr,
-                    });
-                    wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target)
-                        .await;
-                    let _ = reading_tx.send(FtmsReading::default());
-                }
-                _ => {
-                    wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target)
-                        .await;
-                }
+    let spec = BleSensorLoopSpec {
+        log_tag: "FTMS",
+        label: "FTMS trainer",
+        service_uuid: FTMS_SERVICE_UUID,
+        not_found_backoff: Duration::from_secs(2),
+        reconnect_backoff: Duration::from_secs(2),
+    };
+    run_ble_sensor_loop(
+        shared_ble,
+        name_filter,
+        reading_tx,
+        enabled_rx,
+        target_rx,
+        spec,
+        |id, name| {
+            let (watts, cadence, speed_mps, hr) = if id == "sim-neo" {
+                (240.0, 86.0, 8.6, Some(136.0))
+            } else {
+                (275.0, 90.0, 9.2, None)
+            };
+            FtmsReading {
+                connected: true,
+                device_name: Some(name.to_string()),
+                speed_mps: Some(speed_mps),
+                cadence_rpm: Some(cadence),
+                power_w: Some(watts),
+                heart_rate_bpm: hr,
             }
-            continue;
-        }
-
-        let adapter = match shared_ble.get_adapter().await {
-            Ok(a) => a,
-            Err(err) => {
-                eprintln!("[FTMS] Adapter error: {err}");
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => {}
-                }
-                continue;
+        },
+        move |peripheral, device_name, tx| {
+            let mut session_sim_rx = sim_rx.clone();
+            async move { run_ftms_session(&peripheral, device_name, &tx, &mut session_sim_rx).await }
+        },
+        |peripheral| async move {
+            // Best-effort safety reset to 0% grade before disconnecting.
+            if let Some(cp) = peripheral
+                .characteristics()
+                .into_iter()
+                .find(|c| c.uuid == FTMS_CONTROL_POINT_UUID)
+            {
+                let zero = encode_sim_params(0.0, 0.0, 0.004, 0.49);
+                let _ = peripheral.write(&cp, &zero, WriteType::WithResponse).await;
             }
-        };
-
-        let found = tokio::select! {
-            res = find_peripheral_for_target(
-                &shared_ble,
-                &adapter,
-                FTMS_SERVICE_UUID,
-                name_filter.as_deref(),
-                &current_target,
-                "FTMS trainer",
-            ) => res,
-            _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => None,
-        };
-
-        if !*enabled_rx.borrow() || *target_rx.borrow() != current_target {
-            let _ = reading_tx.send(FtmsReading::default());
-            continue;
-        }
-
-        let Some((peripheral, device_name)) = found else {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => {}
-            }
-            continue;
-        };
-
-        let session_result = tokio::select! {
-            res = run_ftms_session(&peripheral, device_name, &reading_tx, &mut sim_rx) => Some(res),
-            _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => None,
-        };
-
-        if let Some(Err(err)) = session_result {
-            eprintln!("[FTMS] Session ended: {err}");
-        }
-
-        // Best-effort safety reset to 0% grade before disconnecting.
-        if let Some(cp) = peripheral
-            .characteristics()
-            .into_iter()
-            .find(|c| c.uuid == FTMS_CONTROL_POINT_UUID)
-        {
-            let zero = encode_sim_params(0.0, 0.0, 0.004, 0.49);
-            let _ = peripheral.write(&cp, &zero, WriteType::WithResponse).await;
-        }
-
-        let _ = reading_tx.send(FtmsReading::default());
-        let _ = peripheral.disconnect().await;
-
-        if *enabled_rx.borrow() && *target_rx.borrow() == current_target {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(2)) => {}
-                _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => {}
-            }
-        }
-    }
+        },
+    )
+    .await;
 }
 
 async fn run_ftms_session(
@@ -438,92 +344,35 @@ pub async fn run_hr_task(
     shared_ble: Arc<SharedBle>,
     name_filter: Option<String>,
     hr_tx: watch::Sender<HrReading>,
-    mut enabled_rx: watch::Receiver<bool>,
-    mut target_rx: watch::Receiver<NativeTargetConfig>,
+    enabled_rx: watch::Receiver<bool>,
+    target_rx: watch::Receiver<NativeTargetConfig>,
 ) {
-    loop {
-        if !wait_until_task_ready(&mut enabled_rx, &mut target_rx).await {
-            return;
-        }
-
-        let current_target = target_rx.borrow().clone();
-
-        if shared_ble.is_sim_mode() {
-            match &current_target {
-                NativeTargetConfig::Pinned { id, name } => {
-                    let bpm = if id == "sim-neo" { 136.0 } else { 154.0 };
-                    let _ = hr_tx.send(HrReading {
-                        connected: true,
-                        device_name: Some(name.clone()),
-                        bpm: Some(bpm),
-                    });
-                    wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target)
-                        .await;
-                    let _ = hr_tx.send(HrReading::default());
-                }
-                _ => {
-                    wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target)
-                        .await;
-                }
+    let spec = BleSensorLoopSpec {
+        log_tag: "HR",
+        label: "BLE Heart Rate",
+        service_uuid: HRS_SERVICE_UUID,
+        not_found_backoff: Duration::from_secs(5),
+        reconnect_backoff: Duration::from_secs(3),
+    };
+    run_ble_sensor_loop(
+        shared_ble,
+        name_filter,
+        hr_tx,
+        enabled_rx,
+        target_rx,
+        spec,
+        |id, name| {
+            let bpm = if id == "sim-neo" { 136.0 } else { 154.0 };
+            HrReading {
+                connected: true,
+                device_name: Some(name.to_string()),
+                bpm: Some(bpm),
             }
-            continue;
-        }
-
-        let adapter = match shared_ble.get_adapter().await {
-            Ok(a) => a,
-            Err(err) => {
-                eprintln!("[HR] Adapter error: {err}");
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                    _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => {}
-                }
-                continue;
-            }
-        };
-
-        let found = tokio::select! {
-            res = find_peripheral_for_target(
-                &shared_ble,
-                &adapter,
-                HRS_SERVICE_UUID,
-                name_filter.as_deref(),
-                &current_target,
-                "BLE Heart Rate",
-            ) => res,
-            _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => None,
-        };
-
-        if !*enabled_rx.borrow() || *target_rx.borrow() != current_target {
-            let _ = hr_tx.send(HrReading::default());
-            continue;
-        }
-
-        let Some((p, device_name)) = found else {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(5)) => {}
-                _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => {}
-            }
-            continue;
-        };
-
-        let session_result = tokio::select! {
-            res = run_hr_session(&p, device_name, &hr_tx) => Some(res),
-            _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => None,
-        };
-
-        if let Some(Err(err)) = session_result {
-            eprintln!("[HR] Session ended: {err}");
-        }
-        let _ = hr_tx.send(HrReading::default());
-        let _ = p.disconnect().await;
-
-        if *enabled_rx.borrow() && *target_rx.borrow() == current_target {
-            tokio::select! {
-                _ = tokio::time::sleep(Duration::from_secs(3)) => {}
-                _ = wait_until_stop_or_retarget(&mut enabled_rx, &mut target_rx, &current_target) => {}
-            }
-        }
-    }
+        },
+        |p, device_name, tx| async move { run_hr_session(&p, device_name, &tx).await },
+        |_| async {},
+    )
+    .await;
 }
 
 async fn run_hr_session(

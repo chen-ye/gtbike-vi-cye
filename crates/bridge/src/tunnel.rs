@@ -422,13 +422,8 @@ fn ensure_cloudflared(
         return Ok(None);
     }
 
-    if let Err(err) = fs::rename(&tmp_path, &dest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(format!(
-            "failed to move {} -> {}: {err}",
-            tmp_path.display(),
-            dest.display()
-        ));
+    if let Err(err) = crate::storage::rename_atomic(&tmp_path, &dest) {
+        return Err(err.to_string());
     }
 
     Ok(Some(dest))

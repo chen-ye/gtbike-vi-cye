@@ -6,12 +6,62 @@ use std::process::Command;
 
 use anyhow::{bail, Context};
 use clap::Subcommand;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::storage;
 
 pub const GTAVIMAP_BASE_URL: &str = "https://jeanropke.github.io/GTAVIMap";
+pub const OPEN_GTA6_ROUTES_URL: &str = "https://gta6.fbritoferreira.com/data/routes.json";
 pub const ROAD_GRAPH_FILE: &str = "road-graph.json";
 pub const ROAD_SHAPES_FILE: &str = "road-shapes.json";
 pub const REGIONS_FILE: &str = "regions.json";
 pub const TILE_VERSIONS_FILE: &str = "tile-versions.json";
+pub const LANDMARKS_FILE: &str = "landmarks.json";
+pub const HIGHWAY_SHIELDS_FILE: &str = "highway-shields.json";
+
+pub const GTAVIMAP_LANDMARK_SOURCES: [&str; 7] = [
+    "data/gtavi/native-scanning-collections.json",
+    "data/gtavi/native-1010-murals.json",
+    "data/gtavi/native-book-swaps.json",
+    "data/gtavi/native-exploration-challenges.json",
+    "data/gtavi/native-catalog-locations.json",
+    "data/gtavi/native-golf-courses.json",
+    "data/gtavi/native-minigolf-venues.json",
+];
+
+pub const CURATED_LANDMARK_GROUPS: [&str; 9] = [
+    "native_waink_landmarks",
+    "native_waink_curiosities",
+    "native_waink_sculptures",
+    "native_1010_murals",
+    "native_book_swaps",
+    "challenge_skyscrapers",
+    "native_meditations",
+    "native_golf_courses",
+    "native_minigolf_venues",
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactLandmark {
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HighwayShield {
+    #[serde(rename = "ref")]
+    pub route_ref: String,
+    pub kind: String,
+    pub x: f64,
+    pub y: f64,
+}
 
 #[derive(Subcommand, Debug)]
 pub enum MapAction {
@@ -20,7 +70,7 @@ pub enum MapAction {
         /// Target cache directory (defaults to ~/.config/gtbikevi/leonida-map)
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Re-download all 4 files even if already present
+        /// Re-download all files even if already present
         #[arg(long)]
         force: bool,
     },
@@ -101,6 +151,121 @@ fn curl_fetch_text(url: &str) -> anyhow::Result<String> {
         .with_context(|| format!("response from {url} was not valid UTF-8"))
 }
 
+fn non_empty_str<'a>(val: &'a Value, key: &str) -> Option<&'a str> {
+    val.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn round1(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn resolve_landmark_name(locales: &Value, marker_key: &str, group_key: &str) -> String {
+    if let Some(name) = non_empty_str(locales, &format!("base.{marker_key}.name")) {
+        return name.to_string();
+    }
+    if let Some(hint) = non_empty_str(locales, &format!("base.{marker_key}.hint")) {
+        return hint.to_string();
+    }
+    if let Some(group_name) = non_empty_str(locales, &format!("base.{group_key}.name")) {
+        return group_name.to_string();
+    }
+    group_key.to_string()
+}
+
+/// Filter GTAVIMap POI source JSON arrays strictly to the 9 curated scenic groups and
+/// resolve English display names (`base.<key>.name`, fallback `base.<key>.hint` / group name).
+pub fn build_landmarks_from_sources(group_docs: &[Value], locales: &Value) -> Vec<CompactLandmark> {
+    let mut out = Vec::new();
+    for doc in group_docs {
+        let Some(groups) = doc.as_array() else {
+            continue;
+        };
+        for group in groups {
+            let Some(group_key) = non_empty_str(group, "key") else {
+                continue;
+            };
+            if !CURATED_LANDMARK_GROUPS.contains(&group_key) {
+                continue;
+            }
+            let Some(markers) = group.get("markers").and_then(Value::as_array) else {
+                continue;
+            };
+            for marker in markers {
+                let Some(id) = non_empty_str(marker, "key") else {
+                    continue;
+                };
+                let (Some(x), Some(y)) = (
+                    marker.get("x").and_then(Value::as_f64),
+                    marker.get("y").and_then(Value::as_f64),
+                ) else {
+                    continue;
+                };
+                if !x.is_finite() || !y.is_finite() {
+                    continue;
+                }
+                let z = marker
+                    .get("z")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.0);
+                let screenshot = non_empty_str(marker, "screenshot").map(|raw| {
+                    if raw.starts_with("https://") || raw.starts_with("http://") {
+                        raw.to_string()
+                    } else {
+                        format!("https://map-tiles.b-cdn.net/{}", raw.trim_start_matches('/'))
+                    }
+                });
+                out.push(CompactLandmark {
+                    id: id.to_string(),
+                    name: resolve_landmark_name(locales, id, group_key),
+                    category: group_key.to_string(),
+                    x: round1(x),
+                    y: round1(y),
+                    z: round1(z),
+                    screenshot,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Convert Open GTA 6 Map (`CC BY 4.0`) highway shield coordinates from map units `(x, y)`
+/// into GTA VI metric world coordinates (`gx = x * 32 - 16384`, `gy = 16384 - y * 32`).
+pub fn convert_open_gta6_shields(raw: &Value) -> Vec<HighwayShield> {
+    let Some(items) = raw.as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(route_ref) = non_empty_str(item, "ref") else {
+            continue;
+        };
+        let Some(kind) = non_empty_str(item, "kind") else {
+            continue;
+        };
+        let (Some(x), Some(y)) = (
+            item.get("x").and_then(Value::as_f64),
+            item.get("y").and_then(Value::as_f64),
+        ) else {
+            continue;
+        };
+        if !x.is_finite() || !y.is_finite() {
+            continue;
+        }
+        out.push(HighwayShield {
+            route_ref: route_ref.to_string(),
+            kind: kind.to_string(),
+            x: round1(x * 32.0 - 16384.0),
+            y: round1(16384.0 - y * 32.0),
+        });
+    }
+    out
+}
+
 fn curl_download_json(url: &str, dest: &Path) -> anyhow::Result<usize> {
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
@@ -111,7 +276,7 @@ fn curl_download_json(url: &str, dest: &Path) -> anyhow::Result<usize> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "asset.json".to_string());
-    let tmp_path = dest.with_file_name(format!("{file_name}.tmp"));
+    let tmp_path = dest.with_file_name(format!("{file_name}.tmp.{}", std::process::id()));
 
     let status = Command::new(curl_bin())
         .args([
@@ -139,21 +304,104 @@ fn curl_download_json(url: &str, dest: &Path) -> anyhow::Result<usize> {
             return Err(err).with_context(|| format!("failed to read {}", tmp_path.display()));
         }
     };
-    if let Err(err) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+    if let Err(err) = serde_json::from_slice::<Value>(&bytes) {
         let _ = fs::remove_file(&tmp_path);
         bail!("downloaded JSON from {url} failed validation: {err}");
     }
-    if let Err(err) = fs::rename(&tmp_path, dest) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err).with_context(|| {
-            format!(
-                "failed to rename {} -> {}",
-                tmp_path.display(),
-                dest.display()
-            )
-        });
-    }
+    storage::rename_atomic(&tmp_path, dest)?;
     Ok(bytes.len())
+}
+
+fn sync_landmarks_best_effort(dir: &Path, report: &mut SyncReport) {
+    let dest = dir.join(LANDMARKS_FILE);
+    let locales_url = format!("{GTAVIMAP_BASE_URL}/locales/en.json");
+    eprintln!("[MAP] Downloading landmark locales from {locales_url}");
+    let locales: Value = match curl_fetch_text(&locales_url)
+        .and_then(|t| serde_json::from_str(&t).context("invalid locales/en.json"))
+    {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("[MAP] Warning: skipping {LANDMARKS_FILE} (locales fetch failed: {err})");
+            return;
+        }
+    };
+
+    let mut docs = Vec::with_capacity(GTAVIMAP_LANDMARK_SOURCES.len());
+    for rel in GTAVIMAP_LANDMARK_SOURCES {
+        let url = format!("{GTAVIMAP_BASE_URL}/{rel}");
+        match curl_fetch_text(&url)
+            .and_then(|t| serde_json::from_str::<Value>(&t).with_context(|| format!("invalid {rel}")))
+        {
+            Ok(doc) => docs.push(doc),
+            Err(err) => {
+                eprintln!("[MAP] Warning: failed to fetch landmark source {rel}: {err}");
+            }
+        }
+    }
+
+    let landmarks = build_landmarks_from_sources(&docs, &locales);
+    if landmarks.is_empty() {
+        eprintln!("[MAP] Warning: no curated landmarks collected; leaving {LANDMARKS_FILE} untouched");
+        return;
+    }
+    match serde_json::to_vec(&landmarks)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| {
+            storage::write_atomic(&dest, &bytes)
+                .map(|()| bytes.len())
+                .map_err(anyhow::Error::from)
+        })
+    {
+        Ok(size) => {
+            eprintln!(
+                "[MAP] Saved {LANDMARKS_FILE} ({} POIs, {size} B)",
+                landmarks.len()
+            );
+            report.downloaded.push(LANDMARKS_FILE.to_string());
+        }
+        Err(err) => {
+            eprintln!("[MAP] Warning: failed to write {LANDMARKS_FILE}: {err}");
+        }
+    }
+}
+
+fn sync_shields_best_effort(dir: &Path, report: &mut SyncReport) {
+    let dest = dir.join(HIGHWAY_SHIELDS_FILE);
+    eprintln!("[MAP] Downloading highway shields from {OPEN_GTA6_ROUTES_URL}");
+    let raw: Value = match curl_fetch_text(OPEN_GTA6_ROUTES_URL)
+        .and_then(|t| serde_json::from_str(&t).context("invalid routes.json"))
+    {
+        Ok(v) => v,
+        Err(err) => {
+            eprintln!("[MAP] Warning: skipping {HIGHWAY_SHIELDS_FILE} (fetch failed: {err})");
+            return;
+        }
+    };
+
+    let shields = convert_open_gta6_shields(&raw);
+    if shields.is_empty() {
+        eprintln!("[MAP] Warning: no highway shields parsed; leaving {HIGHWAY_SHIELDS_FILE} untouched");
+        return;
+    }
+    match serde_json::to_vec(&shields)
+        .map_err(anyhow::Error::from)
+        .and_then(|bytes| {
+            storage::write_atomic(&dest, &bytes)
+                .map(|()| bytes.len())
+                .map_err(anyhow::Error::from)
+        })
+    {
+        Ok(size) => {
+            eprintln!(
+                "[MAP] Saved {HIGHWAY_SHIELDS_FILE} ({} shields, {size} B)",
+                shields.len()
+            );
+            report.downloaded.push(HIGHWAY_SHIELDS_FILE.to_string());
+        }
+        Err(err) => {
+            eprintln!("[MAP] Warning: failed to write {HIGHWAY_SHIELDS_FILE}: {err}");
+        }
+    }
 }
 
 /// Download missing (or all, if `force` is true) Leonida map JSON assets into `dir`.
@@ -223,6 +471,18 @@ pub fn sync_map_cache(dir: &Path, force: bool) -> anyhow::Result<SyncReport> {
         report.downloaded.push(local_name.to_string());
     }
 
+    // Best-effort secondary enrichment: core road graph sync succeeds even if POIs/shields fail.
+    if force || !dir.join(LANDMARKS_FILE).is_file() {
+        sync_landmarks_best_effort(dir, &mut report);
+    } else {
+        report.skipped.push(LANDMARKS_FILE.to_string());
+    }
+    if force || !dir.join(HIGHWAY_SHIELDS_FILE).is_file() {
+        sync_shields_best_effort(dir, &mut report);
+    } else {
+        report.skipped.push(HIGHWAY_SHIELDS_FILE.to_string());
+    }
+
     Ok(report)
 }
 
@@ -282,5 +542,122 @@ mod tests {
         );
         assert_eq!(extract_road_graph_filename("const x = 1;"), None);
         assert_eq!(extract_road_shapes_filename("const x = 1;"), None);
+    }
+
+    #[test]
+    fn filters_curated_landmarks_and_resolves_name_hint_group_fallbacks() {
+        let locales = serde_json::json!({
+            "base.waink_sahara_arena.name": "Sahara Arena",
+            "base.waink_sahara_arena.hint": "Ignored hint when name exists",
+            "base.native_1010_murals.name": "1010 Murals",
+            "base.mural_1010_01.hint": "From the Parlor Apartments roof, photograph the colorful roof.",
+            "base.native_book_swaps.name": "Book Swaps",
+            "base.native_golf_courses.name": "Golf courses",
+            "base.challenge_helipads.name": "Helipads"
+        });
+        let docs = vec![
+            serde_json::json!([
+                {
+                    "key": "native_waink_landmarks",
+                    "markers": [
+                        {
+                            "key": "waink_sahara_arena",
+                            "x": -366.68,
+                            "y": 476.72,
+                            "z": 2.25,
+                            "screenshot": "media/gtavi/native_scan_aaf324b9.webp"
+                        },
+                        {
+                            "key": "bad_nan_marker",
+                            "x": "not-a-number",
+                            "y": 10.0
+                        }
+                    ]
+                },
+                {
+                    "key": "challenge_helipads",
+                    "markers": [
+                        { "key": "helipad_01", "x": -1360.0, "y": -2170.0, "z": 95.0 }
+                    ]
+                }
+            ]),
+            serde_json::json!([
+                {
+                    "key": "native_1010_murals",
+                    "markers": [
+                        { "key": "mural_1010_01", "x": -1330.59, "y": 741.26, "z": 43.68 }
+                    ]
+                },
+                {
+                    "key": "native_book_swaps",
+                    "markers": [
+                        { "key": "book_swap_missing_hint", "x": 10.0, "y": 20.0 }
+                    ]
+                },
+                {
+                    "key": "native_golf_courses",
+                    "markers": [
+                        { "key": "unknown_course", "x": 763.9, "y": 2308.8, "z": 8.5 }
+                    ]
+                }
+            ]),
+        ];
+
+        let out = build_landmarks_from_sources(&docs, &locales);
+        assert_eq!(out.len(), 4);
+        assert_eq!(out[0].id, "waink_sahara_arena");
+        assert_eq!(out[0].name, "Sahara Arena");
+        assert_eq!(out[0].category, "native_waink_landmarks");
+        assert_eq!(out[0].x, -366.7);
+        assert_eq!(out[0].y, 476.7);
+        assert_eq!(out[0].z, 2.3);
+        assert_eq!(
+            out[0].screenshot.as_deref(),
+            Some("https://map-tiles.b-cdn.net/media/gtavi/native_scan_aaf324b9.webp")
+        );
+
+        assert_eq!(out[1].id, "mural_1010_01");
+        assert_eq!(
+            out[1].name,
+            "From the Parlor Apartments roof, photograph the colorful roof."
+        );
+        assert_eq!(out[1].screenshot, None);
+
+        assert_eq!(out[2].id, "book_swap_missing_hint");
+        assert_eq!(out[2].name, "Book Swaps");
+        assert_eq!(out[2].z, 0.0);
+
+        assert_eq!(out[3].id, "unknown_course");
+        assert_eq!(out[3].name, "Golf courses");
+    }
+
+    #[test]
+    fn converts_open_gta6_shield_coordinates_to_metric_world_space() {
+        let raw = serde_json::json!([
+            { "ref": "I-297", "kind": "interstate", "x": 360.3, "y": 337.9 },
+            { "ref": "ORIGIN", "kind": "us", "x": 512.0, "y": 512.0 },
+            { "ref": "", "kind": "state", "x": 100.0, "y": 100.0 },
+            { "ref": "BAD", "kind": "toll", "x": null, "y": 100.0 }
+        ]);
+        let shields = convert_open_gta6_shields(&raw);
+        assert_eq!(shields.len(), 2);
+        assert_eq!(
+            shields[0],
+            HighwayShield {
+                route_ref: "I-297".to_string(),
+                kind: "interstate".to_string(),
+                x: -4854.4,
+                y: 5571.2,
+            }
+        );
+        assert_eq!(
+            shields[1],
+            HighwayShield {
+                route_ref: "ORIGIN".to_string(),
+                kind: "us".to_string(),
+                x: 0.0,
+                y: 0.0,
+            }
+        );
     }
 }
