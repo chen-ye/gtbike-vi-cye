@@ -63,10 +63,11 @@ jobs:
       - name: Build release plugin first (for GTBikeVI.exe embedding)
         run: cargo build --release -p gtbikevi-plugin
 
-      - name: Build release unified GTBikeVI.exe desktop/CLI app
-        run: cargo build --release -p gtbikevi-desktop
+      - name: Build release GTBikeVI.exe and per-user NSIS installer
+        working-directory: crates/desktop
+        run: bun x @tauri-apps/cli@2 build --bundles nsis --ci
 
-      - name: Stage standalone GTBikeVI.exe, GTBikeVI.asi, and SHA256SUMS.txt
+      - name: Stage NSIS installer, portable GTBikeVI.exe, GTBikeVI.asi, and SHA256SUMS.txt
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -75,13 +76,20 @@ jobs:
           }
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
 
+          $setupCandidates = @(Get-ChildItem -LiteralPath "target\release\bundle\nsis" -Filter "GTBikeVI_*_x64-setup.exe" -File)
+          if ($setupCandidates.Count -ne 1) {
+            throw "Expected exactly 1 NSIS installer in target\release\bundle\nsis, found $($setupCandidates.Count)"
+          }
+          $setupSrc = $setupCandidates[0]
+          $setupDst = "dist\$($setupSrc.Name)"
           $exeDst = "dist\GTBikeVI.exe"
           $asiDst = "dist\GTBikeVI.asi"
+          Copy-Item -LiteralPath $setupSrc.FullName -Destination $setupDst -Force
           Copy-Item -LiteralPath "target\release\GTBikeVI.exe" -Destination $exeDst -Force
           Copy-Item -LiteralPath "target\release\gtbikevi_plugin.dll" -Destination $asiDst -Force
 
           $lines = @()
-          foreach ($file in @($exeDst, $asiDst)) {
+          foreach ($file in @($setupDst, $exeDst, $asiDst)) {
             $name = Split-Path -Leaf $file
             $hash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant()
             $lines += "$hash  $name"
@@ -89,7 +97,7 @@ jobs:
           $sumsPath = "dist\SHA256SUMS.txt"
           [System.IO.File]::WriteAllText($sumsPath, ($lines -join "`n") + "`n", [System.Text.UTF8Encoding]::new($false))
 
-          Get-Item -LiteralPath $exeDst, $asiDst, $sumsPath | Format-Table Name, Length -AutoSize
+          Get-Item -LiteralPath $setupDst, $exeDst, $asiDst, $sumsPath | Format-Table Name, Length -AutoSize
 
       - name: Upload workflow artifact (manual dispatch)
         if: github.event_name == 'workflow_dispatch'
@@ -97,6 +105,7 @@ jobs:
         with:
           name: ${{ steps.meta.outputs.archive_name }}
           path: |
+            dist/GTBikeVI_*_x64-setup.exe
             dist/GTBikeVI.exe
             dist/GTBikeVI.asi
             dist/SHA256SUMS.txt
@@ -107,6 +116,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            dist/GTBikeVI_*_x64-setup.exe
             dist/GTBikeVI.exe
             dist/GTBikeVI.asi
             dist/SHA256SUMS.txt

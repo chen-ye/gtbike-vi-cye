@@ -24,11 +24,11 @@ Ride a Bluetooth smart trainer, heart rate monitor, and Elite Sterzo Smart steer
 
 - GTA VI running under VODKA (if launching through AmericasLauncher, set `LARP_NO_MODS=0`)
 - [ViceHook](https://github.com/0x000NULL/vicehook/releases) installed in VODKA's `mods\` folder
-- `GTBikeVI.exe` from [GitHub Releases](https://github.com/chen-ye/gtbike-vi-cye/releases/latest) (embeds the web UI and `GTBikeVI.asi`)
+- Either `GTBikeVI_*_x64-setup.exe` (per-user installer, recommended for `Start at Windows login`) or portable `GTBikeVI.exe` from [GitHub Releases](https://github.com/chen-ye/gtbike-vi-cye/releases/latest); both embed the web UI and `GTBikeVI.asi`
 
 ### 1. Launch and install the plugin
 
-1. Double-click `GTBikeVI.exe` to start in desktop mode (closes to the system tray and zeros trainer grade on quit). You can enable `Start at Windows login` in `#settings` to launch minimized to the tray.
+1. Run the installer (or double-click portable `GTBikeVI.exe`) to launch in desktop mode (closes to the system tray and zeros trainer grade on quit). You can enable `Start at Windows login` in `#settings` to launch minimized to the tray.
 2. On a fresh install, set your units, weight, and FTP on the Rider Setup screen.
 3. Open `#settings` and click `Install Plugin` to copy the embedded `GTBikeVI.asi` into VODKA's `mods\` folder.
 4. Launch GTA VI, press `F11` (or open `Menu` -> `Respawn Bike` in `#ride`) to mount a bike, and pedal.
