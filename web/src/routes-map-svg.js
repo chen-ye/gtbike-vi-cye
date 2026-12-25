@@ -139,6 +139,7 @@ export function buildSvgRoadPaths(roadsData, theme) {
  *   selectedLandmarkId?: string | null;
  *   svgRoads: SvgRoadPath[];
  *   activeGeom: RoutePoint[];
+ *   zoomGeom?: RoutePoint[];
  *   trail: RoutePoint[];
  *   svgRubberBand: RoutePoint[];
  *   svgLineHover: { x: number; y: number } | null;
@@ -173,6 +174,7 @@ export function renderSvgFallbackMap(params) {
     selectedLandmarkId,
     svgRoads,
     activeGeom,
+    zoomGeom = [],
     trail,
     svgRubberBand,
     svgLineHover,
@@ -187,6 +189,7 @@ export function renderSvgFallbackMap(params) {
   const geom = isEdit ? view.geometry : [];
   const geomPts = geom.map((p) => `${p.x.toFixed(1)},${(-p.y).toFixed(1)}`).join(' ');
   const activePts = activeGeom.map((p) => `${p.x.toFixed(1)},${(-p.y).toFixed(1)}`).join(' ');
+  const zoomPts = zoomGeom.map((p) => `${p.x.toFixed(1)},${(-p.y).toFixed(1)}`).join(' ');
   const trailPts = trail.map((p) => `${p.x.toFixed(1)},${(-p.y).toFixed(1)}`).join(' ');
   const rubberPts = svgRubberBand.map((p) => `${p.x.toFixed(1)},${(-p.y).toFixed(1)}`).join(' ');
   const scaleFactor = v.w / 1000;
@@ -467,8 +470,8 @@ export function renderSvgFallbackMap(params) {
                 <polyline
                   points=${geomPts}
                   fill="none"
-                  stroke="#0a0e14"
-                  stroke-opacity=${view.retainedPriorSnap ? '0.36' : '1'}
+                  stroke=${isDay ? '#f8fafc' : '#0b0f16'}
+                  stroke-opacity=${view.retainedPriorSnap ? '0.36' : '0.92'}
                   stroke-width=${(scaleFactor * 6.5).toFixed(1)}
                   stroke-linecap="round"
                   stroke-linejoin="round"
@@ -478,7 +481,7 @@ export function renderSvgFallbackMap(params) {
                   data-testid="svg-draft-route-stroke"
                   points=${geomPts}
                   fill="none"
-                  stroke=${isDay ? '#d97706' : '#f59e0b'}
+                  stroke=${isDay ? '#0f172a' : '#f8fafc'}
                   stroke-opacity=${view.retainedPriorSnap ? '0.42' : '1'}
                   stroke-width=${(scaleFactor * 3.2).toFixed(1)}
                   stroke-linecap="round"
@@ -528,6 +531,35 @@ export function renderSvgFallbackMap(params) {
                 >
                   <title>Drag or click to reshape</title>
                 </polyline>
+              `
+            : null
+        }
+
+        ${
+          zoomGeom.length >= 2
+            ? svg`
+                <g class="svg-zoom-highlight-group" style="pointer-events: none;">
+                  <polyline
+                    points=${zoomPts}
+                    fill="none"
+                    stroke=${isDay ? '#0f172a' : '#f8fafc'}
+                    stroke-opacity="0.45"
+                    stroke-width=${(scaleFactor * 10).toFixed(1)}
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                  <polyline
+                    class="svg-zoom-highlight"
+                    data-testid="svg-zoom-highlight"
+                    points=${zoomPts}
+                    fill="none"
+                    stroke=${isDay ? '#0284c7' : '#38bdf8'}
+                    stroke-opacity="0.96"
+                    stroke-width=${(scaleFactor * 4.8).toFixed(1)}
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                  />
+                </g>
               `
             : null
         }
@@ -612,27 +644,29 @@ export function renderSvgFallbackMap(params) {
             return svg`
               <circle
                 class="svg-anchor-dot"
+                data-anchor-index=${idx}
                 cx=${px.toFixed(1)}
                 cy=${(-py).toFixed(1)}
-                r=${(pinR * 0.45).toFixed(1)}
-                fill=${isDay ? '#d97706' : '#f59e0b'}
-                stroke="#0b0f16"
-                stroke-width=${(scaleFactor * 1.4).toFixed(1)}
-                @pointerdown=${(/** @type {PointerEvent} */ e) => e.stopPropagation()}
+                r=${(pinR * 0.5).toFixed(1)}
+                fill=${isDay ? '#0f172a' : '#f8fafc'}
+                stroke=${isDay ? '#f8fafc' : '#0b0f16'}
+                stroke-width=${(scaleFactor * 1.5).toFixed(1)}
+                @pointerdown=${(/** @type {PointerEvent} */ e) => params.onAnchorPointerDown(idx, e)}
                 @click=${(/** @type {MouseEvent} */ e) => {
                   e.stopPropagation();
                   params.onFocusAnchor(idx);
                 }}
               >
-                <title>Point ${labelNum} — click to select</title>
+                <title>Point ${labelNum} — drag to move</title>
               </circle>
             `;
           }
 
-          const strokeCol = isStart ? '#22c55e' : isEnd ? '#f43f5e' : '#f59e0b';
+          const strokeCol = isStart ? '#22c55e' : isEnd ? '#f43f5e' : isDay ? '#0f172a' : '#f8fafc';
           return svg`
             <g
               class="svg-anchor-handle"
+              data-anchor-index=${idx}
               transform="translate(${px.toFixed(1)}, ${(-py).toFixed(1)})"
               @pointerdown=${(/** @type {PointerEvent} */ e) => params.onAnchorPointerDown(idx, e)}
             >

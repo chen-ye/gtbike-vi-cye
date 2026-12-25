@@ -50,6 +50,15 @@
 
 /**
  * @typedef {{
+ *   undoStack: readonly RouteDraft[];
+ *   redoStack: readonly RouteDraft[];
+ *   lastCoalesceKey: string | null;
+ *   lastCoalesceAtMs: number;
+ * }} DraftHistory
+ */
+
+/**
+ * @typedef {{
  *   editingRouteId: string | null;
  *   name: string;
  *   controlPoints: readonly ControlPoint[];
@@ -475,6 +484,116 @@ export const EMPTY_DRAFT = Object.freeze({
   reverseRoute: false,
   routing: DEFAULT_ROUTING_OPTIONS,
 });
+
+export const DRAFT_HISTORY_LIMIT = 50;
+export const DRAFT_COALESCE_WINDOW_MS = 600;
+
+/** @type {Readonly<DraftHistory>} */
+export const EMPTY_DRAFT_HISTORY = Object.freeze({
+  undoStack: Object.freeze([]),
+  redoStack: Object.freeze([]),
+  lastCoalesceKey: null,
+  lastCoalesceAtMs: 0,
+});
+
+/**
+ * Record an immutable `RouteDraft` transition into undo/redo history.
+ * Coalesces consecutive edits with the same `coalesceKey` inside `DRAFT_COALESCE_WINDOW_MS`
+ * (e.g. slider drags) into a single undo step.
+ * @param {DraftHistory} history
+ * @param {RouteDraft} prevDraft
+ * @param {RouteDraft} nextDraft
+ * @param {{ coalesceKey?: string | null; nowMs?: number }} [opts]
+ * @returns {DraftHistory}
+ */
+export function recordDraftEdit(history, prevDraft, nextDraft, opts = {}) {
+  if (prevDraft === nextDraft) return history;
+  const nowMs =
+    typeof opts.nowMs === 'number' && Number.isFinite(opts.nowMs) ? opts.nowMs : Date.now();
+  const coalesceKey =
+    typeof opts.coalesceKey === 'string' && opts.coalesceKey ? opts.coalesceKey : null;
+  if (
+    coalesceKey !== null &&
+    history.lastCoalesceKey === coalesceKey &&
+    history.undoStack.length > 0 &&
+    nowMs - history.lastCoalesceAtMs <= DRAFT_COALESCE_WINDOW_MS
+  ) {
+    return {
+      undoStack: history.undoStack,
+      redoStack: Object.freeze([]),
+      lastCoalesceKey: coalesceKey,
+      lastCoalesceAtMs: nowMs,
+    };
+  }
+  const nextUndo =
+    history.undoStack.length >= DRAFT_HISTORY_LIMIT
+      ? [...history.undoStack.slice(history.undoStack.length - DRAFT_HISTORY_LIMIT + 1), prevDraft]
+      : [...history.undoStack, prevDraft];
+  return {
+    undoStack: nextUndo,
+    redoStack: Object.freeze([]),
+    lastCoalesceKey: coalesceKey,
+    lastCoalesceAtMs: nowMs,
+  };
+}
+
+/**
+ * Pop the most recent `RouteDraft` from `undoStack` and push `currentDraft` onto `redoStack`.
+ * Returns `null` when there is nothing to undo.
+ * @param {DraftHistory} history
+ * @param {RouteDraft} currentDraft
+ * @returns {{ history: DraftHistory; draft: RouteDraft } | null}
+ */
+export function undoDraft(history, currentDraft) {
+  if (history.undoStack.length === 0) return null;
+  const draft = history.undoStack[history.undoStack.length - 1];
+  const undoStack = history.undoStack.slice(0, -1);
+  const redoStack =
+    history.redoStack.length >= DRAFT_HISTORY_LIMIT
+      ? [
+          ...history.redoStack.slice(history.redoStack.length - DRAFT_HISTORY_LIMIT + 1),
+          currentDraft,
+        ]
+      : [...history.redoStack, currentDraft];
+  return {
+    draft,
+    history: {
+      undoStack,
+      redoStack,
+      lastCoalesceKey: null,
+      lastCoalesceAtMs: 0,
+    },
+  };
+}
+
+/**
+ * Pop the most recent undone `RouteDraft` from `redoStack` and push `currentDraft` onto `undoStack`.
+ * Returns `null` when there is nothing to redo.
+ * @param {DraftHistory} history
+ * @param {RouteDraft} currentDraft
+ * @returns {{ history: DraftHistory; draft: RouteDraft } | null}
+ */
+export function redoDraft(history, currentDraft) {
+  if (history.redoStack.length === 0) return null;
+  const draft = history.redoStack[history.redoStack.length - 1];
+  const redoStack = history.redoStack.slice(0, -1);
+  const undoStack =
+    history.undoStack.length >= DRAFT_HISTORY_LIMIT
+      ? [
+          ...history.undoStack.slice(history.undoStack.length - DRAFT_HISTORY_LIMIT + 1),
+          currentDraft,
+        ]
+      : [...history.undoStack, currentDraft];
+  return {
+    draft,
+    history: {
+      undoStack,
+      redoStack,
+      lastCoalesceKey: null,
+      lastCoalesceAtMs: 0,
+    },
+  };
+}
 
 /**
  * Append a new control point to the end of the draft.
@@ -1303,4 +1422,128 @@ export function projectPointOntoRoute(
   const sample = sampleRouteAtDistance(points, bestDistM, reverse);
   if (!sample) return null;
   return { ...sample, totalDistanceM: total, distToLineM };
+}
+
+/**
+ * Clamp a requested elevation zoom window `[startM, endM]` within `[0, totalDistM]`.
+ * Enforces a minimum span of `max(200 m, totalDistM * 0.01)` and returns `null` when
+ * the window covers essentially the entire route (unzoomed state).
+ * @param {number} startM
+ * @param {number} endM
+ * @param {number} totalDistM
+ * @returns {[number, number] | null}
+ */
+export function clampZoomWindow(startM, endM, totalDistM) {
+  if (
+    !Number.isFinite(startM) ||
+    !Number.isFinite(endM) ||
+    !Number.isFinite(totalDistM) ||
+    totalDistM <= 0
+  ) {
+    return null;
+  }
+  const minSpan = Math.min(totalDistM, Math.max(200, totalDistM * 0.01));
+  let lo = Math.max(0, Math.min(totalDistM, Math.min(startM, endM)));
+  let hi = Math.max(0, Math.min(totalDistM, Math.max(startM, endM)));
+  if (hi - lo < minSpan) {
+    const mid = (lo + hi) * 0.5;
+    lo = mid - minSpan * 0.5;
+    hi = mid + minSpan * 0.5;
+    if (lo < 0) {
+      hi = Math.min(totalDistM, hi - lo);
+      lo = 0;
+    } else if (hi > totalDistM) {
+      lo = Math.max(0, lo - (hi - totalDistM));
+      hi = totalDistM;
+    }
+  }
+  if (lo <= 0.5 && hi >= totalDistM - 0.5) {
+    return null;
+  }
+  return [lo, hi];
+}
+
+/**
+ * Shift an existing elevation zoom window by `deltaM`, clamped cleanly to `[0, totalDistM]`
+ * without shrinking its span.
+ * @param {[number, number]} win
+ * @param {number} deltaM
+ * @param {number} totalDistM
+ * @returns {[number, number] | null}
+ */
+export function panZoomWindow(win, deltaM, totalDistM) {
+  if (!Number.isFinite(deltaM) || !Number.isFinite(totalDistM) || totalDistM <= 0) {
+    return null;
+  }
+  const span = Math.max(0, Math.min(totalDistM, win[1] - win[0]));
+  if (span >= totalDistM - 0.5) return null;
+  const maxStart = Math.max(0, totalDistM - span);
+  const lo = Math.max(0, Math.min(maxStart, win[0] + deltaM));
+  return [lo, lo + span];
+}
+
+/**
+ * Slice a route polyline (already in effective display order) to the 2D distance range
+ * `[startM, endM]`, interpolating exact endpoints and computing summary stats.
+ * @param {readonly RoutePoint[]} points
+ * @param {number} startM
+ * @param {number} endM
+ * @returns {{
+ *   points: RoutePoint[];
+ *   startM: number;
+ *   endM: number;
+ *   totalDistanceM: number;
+ *   elevGainM: number;
+ *   avgGradePct: number;
+ *   minElevM: number;
+ *   maxElevM: number;
+ * } | null}
+ */
+export function sliceRouteByDistance(points, startM, endM) {
+  const table = buildRouteCum2d(points, false);
+  if (!table || !Number.isFinite(startM) || !Number.isFinite(endM)) return null;
+  const { ordered, cum, total } = table;
+  if (total <= 0) return null;
+
+  const lo = Math.max(0, Math.min(total, Math.min(startM, endM)));
+  const hi = Math.max(0, Math.min(total, Math.max(startM, endM)));
+  if (hi - lo < 1e-3) return null;
+
+  const pStart = interpAtDist2d(ordered, cum, total, lo);
+  const pEnd = interpAtDist2d(ordered, cum, total, hi);
+
+  /** @type {RoutePoint[]} */
+  const sliced = [{ x: pStart.x, y: pStart.y, z: pStart.elevM }];
+  for (let i = 1; i < ordered.length - 1; i += 1) {
+    if (cum[i] > lo + 1e-4 && cum[i] < hi - 1e-4) {
+      const p = ordered[i];
+      sliced.push({ x: p.x, y: p.y, z: Number.isFinite(p.z) ? p.z : 0 });
+    }
+  }
+  sliced.push({ x: pEnd.x, y: pEnd.y, z: pEnd.elevM });
+
+  let elevGainM = 0;
+  let minElevM = sliced[0].z;
+  let maxElevM = sliced[0].z;
+  for (let i = 1; i < sliced.length; i += 1) {
+    const z = sliced[i].z;
+    if (z < minElevM) minElevM = z;
+    if (z > maxElevM) maxElevM = z;
+    const dz = z - sliced[i - 1].z;
+    if (dz > 0) elevGainM += dz;
+  }
+
+  const distSpan = hi - lo;
+  const avgGradePct = ((pEnd.elevM - pStart.elevM) / distSpan) * 100;
+
+  return {
+    points: sliced,
+    startM: lo,
+    endM: hi,
+    totalDistanceM: distSpan,
+    elevGainM,
+    avgGradePct,
+    minElevM,
+    maxElevM,
+  };
 }

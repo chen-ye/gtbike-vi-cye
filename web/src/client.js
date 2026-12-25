@@ -852,7 +852,7 @@ export class BridgeClient extends EventTarget {
 
   /**
    * @param {string} id
-   * @param {{ loop_route?: boolean; reverse?: boolean }} [opts]
+   * @param {{ loop_route?: boolean; reverse?: boolean; start_mode?: 'start' | 'nearest' }} [opts]
    * @returns {Promise<ActiveRouteSummary>}
    */
   activateRoute(id, opts = {}) {
@@ -863,6 +863,7 @@ export class BridgeClient extends EventTarget {
         id,
         ...(opts.loop_route !== undefined ? { loop_route: opts.loop_route } : {}),
         ...(opts.reverse !== undefined ? { reverse: opts.reverse } : {}),
+        ...(opts.start_mode !== undefined ? { start_mode: opts.start_mode } : {}),
       }),
     });
   }

@@ -110,6 +110,17 @@ export function classifyZone(powerW, ftpW) {
 }
 
 /**
+ * Canonical grade color bands matching `gradeColor` and `crates/plugin/src/charts.rs`.
+ * @type {ReadonlyArray<{ id: 'descent' | 'flat' | 'moderate' | 'steep'; label: string; range: string; color: string }>}
+ */
+export const GRADE_BANDS = Object.freeze([
+  Object.freeze({ id: 'descent', label: 'Descent', range: '≤ -1%', color: '#22c55e' }),
+  Object.freeze({ id: 'flat', label: 'Flat / Rolling', range: '-1% to 3%', color: '#cbd5e1' }),
+  Object.freeze({ id: 'moderate', label: 'Climb', range: '3% to 8%', color: '#f59e0b' }),
+  Object.freeze({ id: 'steep', label: 'Steep', range: '≥ 8%', color: '#ef4444' }),
+]);
+
+/**
  * Exact slope grade palette matching `crates/plugin/src/charts.rs`.
  * @param {number} gradePct
  */

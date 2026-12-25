@@ -2,11 +2,15 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEFAULT_ROUTING_OPTIONS,
+  DRAFT_COALESCE_WINDOW_MS,
+  DRAFT_HISTORY_LIMIT,
   EMPTY_DRAFT,
+  EMPTY_DRAFT_HISTORY,
   SURFACE_CLASSES,
   anchorGeomIndices,
   appendControlPoint,
   buildRoadsGeoJson,
+  clampZoomWindow,
   deriveRouteView,
   derivedSnapFromSavedRoute,
   deserializeDraft,
@@ -22,7 +26,10 @@ import {
   moveControlPoint,
   normalizeRoutingOptions,
   orientSurfaceSpans,
+  panZoomWindow,
   projectPointOntoRoute,
+  recordDraftEdit,
+  redoDraft,
   removeControlPoint,
   reorderControlPoint,
   sampleRouteAtDistance,
@@ -31,10 +38,13 @@ import {
   setDraftName,
   setDraftReverse,
   setDraftRouting,
+  sliceRouteByDistance,
   summarizeRoutingOptions,
   summarizeSurface,
   undoControlPoint,
+  undoDraft,
 } from '../src/route-model.js';
+import { GRADE_BANDS, gradeColor } from '../src/telemetry-format.js';
 
 /**
  * @param {import('../src/route-model.js').RouteDraft} draft
@@ -819,4 +829,146 @@ test('sampleRouteAtDistance and projectPointOntoRoute handle forward, reversed, 
   assert.equal(sampleRouteAtDistance([], 10), null);
   assert.equal(sampleRouteAtDistance([pts[0]], 0), null);
   assert.equal(projectPointOntoRoute(pts, Number.NaN, 0), null);
+});
+
+test('clampZoomWindow, panZoomWindow, sliceRouteByDistance, and GRADE_BANDS stay exact', () => {
+  // clampZoomWindow normal, minSpan enforcement, full-range null, and invalid inputs
+  assert.deepEqual(clampZoomWindow(1000, 3000, 10000), [1000, 3000]);
+  assert.deepEqual(clampZoomWindow(3000, 1000, 10000), [1000, 3000]);
+  assert.equal(clampZoomWindow(0, 10000, 10000), null);
+  assert.equal(clampZoomWindow(-50, 10050, 10000), null);
+  assert.equal(clampZoomWindow(100, 500, 0), null);
+
+  // Min span on 10,000 m is max(200, 100) = 200 m
+  const tiny = clampZoomWindow(500, 520, 10000);
+  assert.ok(tiny);
+  assert.ok(Math.abs(tiny[1] - tiny[0] - 200) < 1e-6);
+  const tinyLeft = clampZoomWindow(0, 10, 10000);
+  assert.deepEqual(tinyLeft, [0, 200]);
+  const tinyRight = clampZoomWindow(9990, 10000, 10000);
+  assert.deepEqual(tinyRight, [9800, 10000]);
+
+  // Min span on 50,000 m is max(200, 500) = 500 m
+  const bigTiny = clampZoomWindow(2000, 2100, 50000);
+  assert.ok(bigTiny);
+  assert.ok(Math.abs(bigTiny[1] - bigTiny[0] - 500) < 1e-6);
+
+  // panZoomWindow shifts and clamps without shrinking span
+  assert.deepEqual(panZoomWindow([1000, 3000], 500, 10000), [1500, 3500]);
+  assert.deepEqual(panZoomWindow([1000, 3000], -5000, 10000), [0, 2000]);
+  assert.deepEqual(panZoomWindow([1000, 3000], 9000, 10000), [8000, 10000]);
+  assert.equal(panZoomWindow([0, 10000], 100, 10000), null);
+
+  // sliceRouteByDistance interpolates exact endpoints and computes stats
+  const profile = [
+    { x: 0, y: 0, z: 10 },
+    { x: 1000, y: 0, z: 60 }, // +50 m over 1000 m = +5%
+    { x: 2000, y: 0, z: 40 }, // -20 m over 1000 m = -2%
+    { x: 3000, y: 0, z: 120 }, // +80 m over 1000 m = +8%
+  ];
+  const slice = sliceRouteByDistance(profile, 500, 2500);
+  assert.ok(slice);
+  assert.equal(slice.startM, 500);
+  assert.equal(slice.endM, 2500);
+  assert.equal(slice.totalDistanceM, 2000);
+  assert.equal(slice.points.length, 4);
+  assert.equal(slice.points[0].x, 500);
+  assert.equal(slice.points[0].z, 35);
+  assert.equal(slice.points[3].x, 2500);
+  assert.equal(slice.points[3].z, 80);
+  // Gain: (60 - 35) + (80 - 40) = 25 + 40 = 65 m
+  assert.ok(Math.abs(slice.elevGainM - 65) < 1e-6);
+  // Avg grade: (80 - 35) / 2000 = 2.25%
+  assert.ok(Math.abs(slice.avgGradePct - 2.25) < 1e-6);
+  assert.equal(slice.minElevM, 35);
+  assert.equal(slice.maxElevM, 80);
+
+  // GRADE_BANDS matches gradeColor() verbatim across all boundaries
+  assert.equal(GRADE_BANDS.length, 4);
+  const byId = Object.fromEntries(GRADE_BANDS.map((b) => [b.id, b.color]));
+  assert.equal(gradeColor(-4), byId.descent);
+  assert.equal(gradeColor(-1), byId.descent);
+  assert.equal(gradeColor(-0.99), byId.flat);
+  assert.equal(gradeColor(0), byId.flat);
+  assert.equal(gradeColor(2.99), byId.flat);
+  assert.equal(gradeColor(3), byId.moderate);
+  assert.equal(gradeColor(7.99), byId.moderate);
+  assert.equal(gradeColor(8), byId.steep);
+  assert.equal(gradeColor(14), byId.steep);
+  assert.equal(gradeColor(Number.NaN), byId.flat);
+});
+
+test('recordDraftEdit, undoDraft, and redoDraft support full immutable history, coalescing, and 50-step cap', () => {
+  let history = EMPTY_DRAFT_HISTORY;
+  let draft = EMPTY_DRAFT;
+
+  const apply = (
+    /** @type {typeof EMPTY_DRAFT} */ next,
+    /** @type {{ coalesceKey?: string; nowMs?: number }} */ opts = {},
+  ) => {
+    history = recordDraftEdit(history, draft, next, opts);
+    draft = next;
+  };
+
+  // Append 3 points, move intermediate point #1, toggle Reverse, change Routing
+  apply(appendControlPoint(draft, 0, 0, 'a'), { nowMs: 100 });
+  apply(appendControlPoint(draft, 100, 0, 'b'), { nowMs: 200 });
+  apply(appendControlPoint(draft, 200, 0, 'c'), { nowMs: 300 });
+  apply(moveControlPoint(draft, 1, 100, 50), { nowMs: 400 });
+  apply(setDraftReverse(draft, true), { nowMs: 500 });
+
+  // Consecutive routing slider drags within 600ms coalesce into ONE undo step
+  apply(setDraftRouting(draft, { highway_penalty: 2.0 }), {
+    coalesceKey: 'routing:highway_penalty',
+    nowMs: 1000,
+  });
+  apply(setDraftRouting(draft, { highway_penalty: 3.5 }), {
+    coalesceKey: 'routing:highway_penalty',
+    nowMs: 1000 + DRAFT_COALESCE_WINDOW_MS - 100,
+  });
+  apply(setDraftRouting(draft, { highway_penalty: 5.0 }), {
+    coalesceKey: 'routing:highway_penalty',
+    nowMs: 1000 + DRAFT_COALESCE_WINDOW_MS - 50,
+  });
+  assert.equal(history.undoStack.length, 6);
+
+  // Undo reverts ALL coalesced slider drags back to default 1.0 in one step!
+  const u1 = undoDraft(history, draft);
+  assert.ok(u1);
+  assert.equal(u1.draft.routing.highway_penalty, 1.0);
+  history = u1.history;
+  draft = u1.draft;
+
+  // Redo restores 5.0
+  const r1 = redoDraft(history, draft);
+  assert.ok(r1);
+  assert.equal(r1.draft.routing.highway_penalty, 5.0);
+
+  // Undo back to before intermediate move (skipping routing + reverse)
+  const uRev = undoDraft(history, draft);
+  assert.ok(uRev);
+  assert.equal(uRev.draft.reverseRoute, false);
+  const uMove = undoDraft(uRev.history, uRev.draft);
+  assert.ok(uMove);
+  assert.equal(uMove.draft.controlPoints.length, 3);
+  assert.equal(uMove.draft.controlPoints[1].y, 0);
+  assert.equal(uMove.draft.controlPoints[2].id, 'c');
+
+  // New mutation clears redoStack
+  const clearedRedo = recordDraftEdit(uMove.history, uMove.draft, setDraftLoop(uMove.draft, true), {
+    nowMs: 5000,
+  });
+  assert.equal(clearedRedo.redoStack.length, 0);
+
+  // Cap at DRAFT_HISTORY_LIMIT (50)
+  let capHist = EMPTY_DRAFT_HISTORY;
+  let capDraft = EMPTY_DRAFT;
+  for (let i = 0; i < DRAFT_HISTORY_LIMIT + 15; i += 1) {
+    const next = appendControlPoint(capDraft, i * 10, 0, `p_${i}`);
+    capHist = recordDraftEdit(capHist, capDraft, next, { nowMs: 10_000 + i * 1000 });
+    capDraft = next;
+  }
+  assert.equal(capHist.undoStack.length, DRAFT_HISTORY_LIMIT);
+  assert.equal(undoDraft(EMPTY_DRAFT_HISTORY, EMPTY_DRAFT), null);
+  assert.equal(redoDraft(EMPTY_DRAFT_HISTORY, EMPTY_DRAFT), null);
 });

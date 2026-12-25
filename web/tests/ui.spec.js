@@ -1184,8 +1184,9 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
   await expect(page.getByTestId('route-point-1')).toContainText('Finish');
   await expect(page.getByTestId('route-profile-stats')).toBeVisible();
 
-  // Save the route -> appears in Saved Routes selector with 2D shape silhouette.
+  // Save the route -> saves AND exits Edit mode cleanly, appearing in Saved Routes with 2D shape silhouette.
   await page.getByTestId('btn-route-save').click();
+  await expect(page.getByTestId('routes-view-bar')).toBeVisible();
   await expect(page.getByTestId('saved-routes-list')).toContainText('Vice Beach Test Loop');
   await expect(page.locator('.route-shape-thumb').first()).toBeVisible();
 
@@ -1197,8 +1198,7 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
   await expect(page.getByTestId('route-active-progress-bar')).toBeVisible();
   await expect(page.getByTestId('saved-routes-list')).toContainText('Vice Beach Test Loop');
 
-  // Exit edit mode via Done -> view mode shows live rider progress cursor on active route profile.
-  await page.getByTestId('btn-exit-edit').click();
+  // View mode shows live rider progress cursor on active route profile and cleared draft storage.
   await expect(page.getByTestId('routes-view-bar')).toBeVisible();
   await expect(page.getByTestId('route-profile-progress-cursor')).toBeVisible();
   const storedAfterDone = await page.evaluate(() =>
@@ -1337,17 +1337,18 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
   await page.getByTestId('btn-hud-stop-route').click();
   await expect(page.getByTestId('hud-route-name')).toBeHidden();
 
-  // Return to #routes and verify Edit enters edit mode, Clear stays in edit mode, and Delete works.
+  // Return to #routes and verify Edit enters edit mode (no Clear button), Cancel discards draft, and Delete works.
   await page.getByTestId('nav-routes').click();
   await page.locator('[data-testid^="btn-route-load-"]').first().click();
   await expect(page.getByTestId('btn-exit-edit')).toBeVisible();
+  await expect(page.getByTestId('btn-exit-edit')).toHaveText('Cancel');
+  await expect(page.getByTestId('btn-route-save')).toHaveText('Save');
+  await expect(page.getByTestId('btn-route-clear')).toHaveCount(0);
   await expect(page.getByTestId('input-route-name')).toHaveValue('Vice Beach Test Loop');
 
-  // Clicking Clear explicitly wipes the persisted draft route while staying in edit mode.
-  await page.getByTestId('btn-route-clear').click();
-  await expect(page.getByTestId('btn-exit-edit')).toBeVisible();
-  await expect(page.getByTestId('route-points-list')).toHaveCount(0);
-  await expect(page.getByTestId('route-profile-chart')).toBeHidden();
+  // Clicking Cancel explicitly discards the draft and returns to view mode.
+  await page.getByTestId('btn-exit-edit').click();
+  await expect(page.getByTestId('routes-view-bar')).toBeVisible();
   const storedDraft = await page.evaluate(() =>
     window.localStorage.getItem('gtbikevi.routeDraft.v1'),
   );
@@ -1366,7 +1367,6 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
   await confirmBtn.click();
   await expect(page.getByTestId('saved-routes-empty')).toBeVisible();
 
-  await page.getByTestId('btn-exit-edit').click();
   await expect(page.getByTestId('routes-view-bar')).toBeVisible();
 
   expect(errors).toEqual([]);
@@ -1640,8 +1640,8 @@ test('Routes road-graph overlay toggle caches payload, shows legend, and renders
     )
     .not.toBe(firstRectFillBefore);
 
-  // Clear localStorage draft so state stays clean.
-  await page.getByTestId('btn-route-clear').click();
+  // Cancel edit mode so localStorage draft stays clean.
+  await page.getByTestId('btn-exit-edit').click();
   expect(errors).toEqual([]);
 });
 
@@ -2416,7 +2416,6 @@ test('Routes regions, shields attribution, Landmarks toggle lazy-fetch, popover,
   await expect(page.getByTestId('svg-landmarks-layer')).toBeVisible();
   expect(landmarksFetches).toBe(1);
 
-  await page.getByTestId('btn-route-clear').click();
   await page.getByTestId('btn-exit-edit').click();
   expect(errors).toEqual([]);
 });
@@ -2993,7 +2992,7 @@ test('Routes collapsible Routing controls snap/save options and Elevation Profil
 
   await page.reload();
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
-  await expect(page.getByTestId('routing-summary-badge')).toHaveText('Paved · Avoid Hwys');
+  await expect(page.getByTestId('routes-view-bar')).toBeVisible();
   await page.getByTestId('btn-route-load-rt-routing-test').click();
   await expect(page.getByTestId('routing-summary-badge')).toHaveText('Paved · Avoid Hwys');
 });
@@ -3139,8 +3138,8 @@ test('Zero-CLS audit for #routes floating toast, overlays, and #ride telemetry/S
     window.__clsEntries = [];
   });
 
-  const routingBtn = page.getByTestId('btn-toggle-routing');
-  const routingTopBefore = await routingBtn.evaluate((el) => el.getBoundingClientRect().top);
+  const savedHeading = page.locator('.routes-float-saved h2');
+  const savedTopBefore = await savedHeading.evaluate((el) => el.getBoundingClientRect().top);
 
   await page.getByTestId('input-route-name').fill('round and round');
   await page.getByTestId('btn-route-save').click();
@@ -3150,9 +3149,9 @@ test('Zero-CLS audit for #routes floating toast, overlays, and #ride telemetry/S
   await expect(toast).toContainText('Saved "round and round"');
   expect(await toast.evaluate((el) => getComputedStyle(el).position)).toBe('absolute');
 
-  // Verify the floating toast caused ZERO vertical shift in the Route Builder card.
-  const routingTopDuring = await routingBtn.evaluate((el) => el.getBoundingClientRect().top);
-  expect(Math.abs(routingTopDuring - routingTopBefore)).toBeLessThanOrEqual(0.5);
+  // Verify the floating toast caused ZERO vertical shift in the Saved Routes card.
+  const savedTopDuring = await savedHeading.evaluate((el) => el.getBoundingClientRect().top);
+  expect(Math.abs(savedTopDuring - savedTopBefore)).toBeLessThanOrEqual(0.5);
 
   // Switch Day/Night while toast is open, verify frosted Day toast glass.
   await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Day' }).click();
@@ -3161,11 +3160,11 @@ test('Zero-CLS audit for #routes floating toast, overlays, and #ride telemetry/S
   expect(dayToastBg).toContain('220, 252, 231');
   await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Night' }).click();
 
-  // Dismiss toast and verify routing section never moved.
+  // Dismiss toast and verify Saved Routes card never moved.
   await toast.getByRole('button', { name: 'Dismiss message' }).click();
   await expect(toast).toBeHidden();
-  const routingTopAfter = await routingBtn.evaluate((el) => el.getBoundingClientRect().top);
-  expect(Math.abs(routingTopAfter - routingTopBefore)).toBeLessThanOrEqual(0.5);
+  const savedTopAfter = await savedHeading.evaluate((el) => el.getBoundingClientRect().top);
+  expect(Math.abs(savedTopAfter - savedTopBefore)).toBeLessThanOrEqual(0.5);
 
   // Toggle Roads and Landmarks overlays on/off.
   await page.getByTestId('toggle-roads-layer').click();
@@ -3668,7 +3667,7 @@ test('#ride heading-up bearing, amber route + direction arrows, [x, y] trail bre
   );
   await expect(page.getByTestId('route-profile-stats')).not.toContainText('WP');
 
-  // Verify Edit draft route line uses Amber #f59e0b.
+  // Verify Edit draft route line uses Crisp White #f8fafc on Night map and #0f172a on Day map.
   await page.getByTestId('btn-new-route').click();
   const editSvgBox = await page.locator('.routes-svg-canvas').boundingBox();
   expect(editSvgBox).not.toBeNull();
@@ -3682,7 +3681,7 @@ test('#ride heading-up bearing, amber route + direction arrows, [x, y] trail bre
       editSvgBox.y + editSvgBox.height * 0.52,
     );
   }
-  await expect(page.getByTestId('svg-draft-route-stroke')).toHaveAttribute('stroke', '#f59e0b');
+  await expect(page.getByTestId('svg-draft-route-stroke')).toHaveAttribute('stroke', '#f8fafc');
   await page.getByTestId('btn-exit-edit').click();
 
   const routesZOrder = await page.evaluate(() => {
@@ -3718,6 +3717,533 @@ test('#ride heading-up bearing, amber route + direction arrows, [x, y] trail bre
     await page.mouse.up();
   }
   await expect(centerBtn).toHaveAttribute('aria-pressed', 'false');
+
+  expect(errors).toEqual([]);
+});
+
+test('#routes white Edit draft (Night/Day), direct intermediate dot drag (>12 anchors), full-width zoomable elevation + minimap brush, and zero-CLS grade legend', async ({
+  page,
+}) => {
+  /** @type {string[]} */
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') errors.push(msg.text());
+  });
+
+  // Build a 14-anchor route with realistic climbs across 13 km so zoom/minimap/dot-drag are exercised cleanly.
+  const anchors = Array.from({ length: 14 }, (_, i) => ({
+    x: -2600 + i * 400,
+    y: Math.sin(i * 0.55) * 420,
+    z: 10 + Math.max(0, Math.sin(i * 0.6)) * 180 + i * 10,
+  }));
+  const geometry = Array.from({ length: 66 }, (_, i) => {
+    const t = i / 65;
+    const x = -2600 + t * 5200;
+    const y = Math.sin(t * 13 * 0.55) * 420;
+    const z = 10 + Math.max(0, Math.sin(t * 13 * 0.6)) * 180 + t * 130;
+    return { x, y, z };
+  });
+
+  await page.route('**/api/routes/snap', async (route) => {
+    const req = JSON.parse(route.request().postData() ?? '{}');
+    const pts = Array.isArray(req.anchors) ? req.anchors : [];
+    const respGeom = pts.map(
+      (/** @type {{ x: number; y: number }} */ p, /** @type {number} */ idx) => ({
+        x: p.x,
+        y: p.y,
+        z: 15 + Math.max(0, Math.sin(idx * 0.7)) * 140 + idx * 8,
+      }),
+    );
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        anchors: respGeom,
+        waypoints: respGeom,
+        geometry: respGeom,
+        total_distance_m: 6400,
+        elev_gain_m: 380,
+        profile_samples: [20, 80, 180, 120, 220, 90],
+        snapped_to_graph: true,
+      }),
+    });
+  });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.addInitScript(
+    (seed) => {
+      // @ts-ignore
+      window.__forceSvgMap = true;
+      window.localStorage.setItem('gtbikevi.routeDraft.v1', JSON.stringify(seed.draft));
+      // Track CLS continuously.
+      // @ts-ignore
+      window.__clsScore = 0;
+      const obs = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) {
+          // @ts-ignore
+          if (!entry.hadRecentInput) window.__clsScore += entry.value;
+        }
+      });
+      obs.observe({ type: 'layout-shift', buffered: true });
+
+      /** @type {Array<(msg: string) => void>} */
+      const listeners = [];
+      // @ts-ignore
+      window.__pushSnap = (/** @type {Record<string, unknown>} */ snap) => {
+        for (const fn of listeners) fn(JSON.stringify(snap));
+      };
+      // @ts-ignore
+      window.WebSocket = class MockWS extends EventTarget {
+        constructor(
+          /** @type {string | URL} */ url,
+          /** @type {string | string[] | undefined} */ p,
+        ) {
+          super();
+          this.url = String(url);
+          this.protocol = typeof p === 'string' ? p : '';
+          this.readyState = 0;
+          this.bufferedAmount = 0;
+          this.extensions = '';
+          this.binaryType = 'blob';
+          /** @type {((ev: Event) => void) | null} */
+          this.onopen = null;
+          /** @type {((ev: MessageEvent) => void) | null} */
+          this.onmessage = null;
+          /** @type {((ev: CloseEvent) => void) | null} */
+          this.onclose = null;
+          /** @type {((ev: Event) => void) | null} */
+          this.onerror = null;
+          const deliver = (/** @type {string} */ data) => {
+            const ev = new MessageEvent('message', { data });
+            this.onmessage?.(ev);
+            this.dispatchEvent(ev);
+          };
+          listeners.push(deliver);
+          setTimeout(() => {
+            this.readyState = 1;
+            const openEv = new Event('open');
+            this.onopen?.(openEv);
+            this.dispatchEvent(openEv);
+            deliver(JSON.stringify({ type: 'welcome', client_id: 'c-upgrade' }));
+          }, 10);
+        }
+        send() {}
+        close() {
+          this.readyState = 3;
+        }
+      };
+    },
+    {
+      draft: {
+        editingRouteId: null,
+        name: 'Upgrade Test Route',
+        loopRoute: false,
+        reverseRoute: false,
+        controlPoints: anchors.map((a, i) => ({ id: `cp_seed_${i}`, x: a.x, y: a.y })),
+      },
+    },
+  );
+
+  // Also test View mode full-width expansion with a mocked active route.
+  await page.route('**/api/routes/active-upgrade-id', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        id: 'active-upgrade-id',
+        name: 'Leonida Ridge Loop',
+        description: '',
+        loop_route: false,
+        reverse: false,
+        anchors,
+        waypoints: geometry,
+        geometry,
+        total_distance_m: 5800,
+        elev_gain_m: 410,
+        profile_samples: [20, 120, 240, 110, 190, 80],
+        updated_at_unix_s: 1700000000,
+      }),
+    });
+  });
+
+  await page.goto('/#routes');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('routes-svg-map')).toBeVisible();
+
+  // 0. Route Builder UX: Route Name in top header, Cancel/Save present, NO Clear button, flattened Routing.
+  await expect(page.locator('.routes-builder-head [data-testid="input-route-name"]')).toBeVisible();
+  await expect(page.getByTestId('btn-exit-edit')).toHaveText('Cancel');
+  await expect(page.getByTestId('btn-route-save')).toHaveText('Save');
+  await expect(page.getByTestId('btn-route-clear')).toHaveCount(0);
+  await expect(page.getByTestId('btn-route-undo')).toBeDisabled();
+  await expect(page.getByTestId('btn-route-redo')).toBeDisabled();
+
+  await page.getByTestId('btn-toggle-routing').click();
+  const routingBodyBorder = await page
+    .getByTestId('routing-panel')
+    .evaluate((el) => getComputedStyle(el).borderTopWidth);
+  expect(routingBodyBorder).toBe('0px');
+  await page.getByTestId('btn-toggle-routing').click();
+
+  // 1. Edit draft palette: Night = #f8fafc, Day = #0f172a, elevation draft curve stroke = #f8fafc
+  await expect(page.getByTestId('svg-draft-route-stroke')).toHaveAttribute('stroke', '#f8fafc');
+  await expect(page.getByTestId('elev-draft-curve').first()).toHaveAttribute('stroke', '#f8fafc');
+  const dotFillNight = await page
+    .locator('.svg-anchor-dot[data-anchor-index="5"]')
+    .getAttribute('fill');
+  expect(dotFillNight).toBe('#f8fafc');
+
+  // Switch to Day map -> Near-Black draft route stroke #0f172a and dot fill #0f172a
+  await page.getByTestId('seg-map-theme').getByRole('button').click();
+  await expect(page.getByTestId('svg-draft-route-stroke')).toHaveAttribute('stroke', '#0f172a');
+  const dotFillDay = await page
+    .locator('.svg-anchor-dot[data-anchor-index="5"]')
+    .getAttribute('fill');
+  expect(dotFillDay).toBe('#0f172a');
+  // Switch back to Night map
+  await page.getByTestId('seg-map-theme').getByRole('button').click();
+  await expect(page.getByTestId('svg-draft-route-stroke')).toHaveAttribute('stroke', '#f8fafc');
+
+  // 2. Direct drag on an intermediate anchor dot (>12 anchors) without clicking to promote first
+  const dot = page.locator('.svg-anchor-dot[data-anchor-index="5"]');
+  await expect(dot).toBeVisible();
+  const dotBox = await dot.boundingBox();
+  expect(dotBox).not.toBeNull();
+  const anchorCountBefore = await page.evaluate(() => {
+    const raw = window.localStorage.getItem('gtbikevi.routeDraft.v1');
+    return raw ? JSON.parse(raw).controlPoints.length : 0;
+  });
+  const cp5Before = await page.evaluate(() => {
+    const raw = window.localStorage.getItem('gtbikevi.routeDraft.v1');
+    return raw ? JSON.parse(raw).controlPoints[5] : null;
+  });
+  if (dotBox) {
+    const cx = dotBox.x + dotBox.width * 0.5;
+    const cy = dotBox.y + dotBox.height * 0.5;
+    await page.mouse.move(cx, cy);
+    await page.mouse.down();
+    await page.mouse.move(cx + 35, cy - 60, { steps: 6 });
+    await page.mouse.up();
+  }
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const raw = window.localStorage.getItem('gtbikevi.routeDraft.v1');
+        const cp = raw ? JSON.parse(raw).controlPoints[5] : null;
+        return cp ? `${cp.x},${cp.y}` : '';
+      }),
+    )
+    .not.toBe(`${cp5Before?.x},${cp5Before?.y}`);
+  const anchorCountAfter = await page.evaluate(() => {
+    const raw = window.localStorage.getItem('gtbikevi.routeDraft.v1');
+    return raw ? JSON.parse(raw).controlPoints.length : 0;
+  });
+  expect(
+    anchorCountAfter,
+    'direct dot drag must move existing anchor without adding a new one',
+  ).toBe(anchorCountBefore);
+
+  // 2b. Real immutable Undo/Redo: Undo reverts intermediate dot #5 (NOT trimming last anchor #13!), Redo restores it.
+  await expect(page.getByTestId('btn-route-undo')).toBeEnabled();
+  await page.getByTestId('btn-route-undo').click();
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const raw = window.localStorage.getItem('gtbikevi.routeDraft.v1');
+        const parsed = raw ? JSON.parse(raw) : null;
+        return parsed
+          ? `${parsed.controlPoints.length}:${parsed.controlPoints[5].x},${parsed.controlPoints[5].y}`
+          : '';
+      }),
+    )
+    .toBe(`${anchorCountBefore}:${cp5Before?.x},${cp5Before?.y}`);
+  await expect(page.getByTestId('btn-route-redo')).toBeEnabled();
+  await page.getByTestId('btn-route-redo').click();
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const raw = window.localStorage.getItem('gtbikevi.routeDraft.v1');
+        const cp = raw ? JSON.parse(raw).controlPoints[5] : null;
+        return cp ? `${cp.x},${cp.y}` : '';
+      }),
+    )
+    .not.toBe(`${cp5Before?.x},${cp5Before?.y}`);
+
+  // Routing change + Ctrl+Z reverts routing cleanly.
+  await page.getByTestId('btn-toggle-routing').click();
+  await page.getByTestId('seg-routing-surface').getByRole('button', { name: 'Dirt' }).click();
+  await expect(page.getByTestId('routing-summary-badge')).toHaveText('Dirt');
+  await page.keyboard.press('Control+z');
+  await expect(page.getByTestId('routing-summary-badge')).toHaveText('Default');
+  await page.getByTestId('btn-toggle-routing').click();
+
+  // 3. Exit Edit mode via Cancel & verify View mode full-width Elevation Profile (>800px at 1440px)
+  await page.getByTestId('btn-exit-edit').click();
+  await page.evaluate(
+    (payload) => {
+      // @ts-ignore
+      window.__pushSnap({
+        ts_ms: Date.now(),
+        active_route: {
+          id: 'active-upgrade-id',
+          name: 'Leonida Ridge Loop',
+          loop_route: false,
+          reverse: false,
+          current_wp: 1,
+          total_wps: payload.geometry.length,
+          distance_done_m: 1400,
+          distance_remaining_m: 4400,
+          total_distance_m: 5800,
+          finished: false,
+          profile_samples: [20, 120, 240, 110, 190, 80],
+        },
+        game_state: 'BIKE',
+        pos_x: -1200,
+        pos_y: 0,
+        pos_z: 40,
+        heading_rad: 0,
+      });
+    },
+    { geometry },
+  );
+  await expect(page.getByTestId('route-profile-chart')).toBeVisible();
+  await expect(page.getByTestId('svg-active-route-stroke')).toHaveAttribute('stroke', '#38bdf8');
+
+  const profileBoxOpen = await page.locator('.routes-float-profile').boundingBox();
+  expect(profileBoxOpen).not.toBeNull();
+  expect(profileBoxOpen?.width ?? 0).toBeGreaterThan(800);
+
+  // Collapse Saved Routes -> Elevation Profile expands even wider!
+  await page.getByTestId('btn-toggle-saved').click();
+  await expect
+    .poll(async () => (await page.locator('.routes-float-profile').boundingBox())?.width ?? 0)
+    .toBeGreaterThan((profileBoxOpen?.width ?? 0) + 200);
+  await page.getByTestId('btn-toggle-saved').click();
+
+  // 4. Drag-to-zoom on main Elevation Profile -> minimap, highlight slice, Reset Zoom
+  const chartSvg = page.locator('.routes-elevation-svg');
+  const cBox = await chartSvg.boundingBox();
+  expect(cBox).not.toBeNull();
+  if (cBox) {
+    await page.mouse.move(cBox.x + cBox.width * 0.25, cBox.y + cBox.height * 0.5);
+    await page.mouse.down();
+    await page.mouse.move(cBox.x + cBox.width * 0.6, cBox.y + cBox.height * 0.5, { steps: 6 });
+    await expect(page.getByTestId('elev-zoom-sel-band')).toBeVisible();
+    await expect(page.getByTestId('elev-zoom-sel-readout')).toBeVisible();
+    await page.mouse.up();
+  }
+  await expect(page.getByTestId('elevation-minimap')).toBeVisible();
+  await expect(page.getByTestId('btn-elevation-reset-zoom')).toBeVisible();
+  await expect(page.getByTestId('svg-zoom-highlight')).toBeVisible();
+
+  // Pan via overview minimap brush -> moves brush rect X position
+  const brush = page.getByTestId('elevation-minimap-brush');
+  const brushXBefore = Number(await brush.getAttribute('x'));
+  const bBox = await brush.boundingBox();
+  expect(bBox).not.toBeNull();
+  if (bBox) {
+    const bx = bBox.x + bBox.width * 0.5;
+    const by = bBox.y + bBox.height * 0.5;
+    await page.mouse.move(bx, by);
+    await page.mouse.down();
+    await page.mouse.move(bx + 120, by, { steps: 5 });
+    await page.mouse.up();
+  }
+  await expect
+    .poll(async () => Number(await brush.getAttribute('x')))
+    .toBeGreaterThan(brushXBefore + 20);
+
+  // Reset Zoom hides minimap, Reset Zoom button, and highlight slice
+  await page.getByTestId('btn-elevation-reset-zoom').click();
+  await expect(page.getByTestId('elevation-minimap')).toHaveCount(0);
+  await expect(page.getByTestId('btn-elevation-reset-zoom')).toHaveCount(0);
+  await expect(page.getByTestId('svg-zoom-highlight')).toHaveCount(0);
+
+  // 5. Grade Color Bands popover opens with all 4 bands, 0 CLS, and closes on Escape
+  // @ts-ignore
+  const clsBefore = await page.evaluate(() => window.__clsScore ?? 0);
+  const legendBtn = page.getByTestId('btn-grade-legend');
+  await legendBtn.click();
+  await expect(legendBtn).toHaveAttribute('aria-expanded', 'true');
+  const popover = page.getByTestId('grade-legend-popover');
+  await expect(popover).toBeVisible();
+  await expect(popover.locator('[data-grade-band]')).toHaveCount(4);
+  await expect(popover).toContainText('≤ -1%');
+  await expect(popover).toContainText('-1% to 3%');
+  await expect(popover).toContainText('3% to 8%');
+  await expect(popover).toContainText('≥ 8%');
+  // @ts-ignore
+  const clsAfter = await page.evaluate(() => window.__clsScore ?? 0);
+  expect(clsAfter - clsBefore).toBeLessThan(0.005);
+
+  await page.keyboard.press('Escape');
+  await expect(popover).toHaveCount(0);
+  await expect(legendBtn).toHaveAttribute('aria-expanded', 'false');
+
+  expect(errors).toEqual([]);
+});
+
+test('#routes Ride shows Join Closest vs Route to Start when far from start and sends start_mode: nearest', async ({
+  page,
+}) => {
+  /** @type {string[]} */
+  const errors = [];
+  /** @type {Array<Record<string, unknown>>} */
+  const activateBodies = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') errors.push(msg.text());
+  });
+
+  const routeGeom = [
+    { x: -2000, y: 0, z: 10 },
+    { x: -1000, y: 0, z: 20 },
+    { x: 0, y: 0, z: 30 },
+    { x: 1000, y: 0, z: 25 },
+  ];
+
+  await page.route('**/api/routes', async (route) => {
+    if (route.request().method() === 'GET') {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          routes: [
+            {
+              id: 'rt-join-test',
+              name: 'Coastal Join Loop',
+              description: '',
+              loop_route: false,
+              reverse: false,
+              waypoint_count: 4,
+              anchor_count: 2,
+              total_distance_m: 3000,
+              elev_gain_m: 45,
+              profile_samples: [10, 80, 160, 120],
+              updated_at_unix_s: 1700000000,
+            },
+          ],
+        }),
+      });
+      return;
+    }
+    await route.continue();
+  });
+
+  await page.route('**/api/routes/rt-join-test', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        id: 'rt-join-test',
+        name: 'Coastal Join Loop',
+        description: '',
+        loop_route: false,
+        reverse: false,
+        anchors: [
+          { x: -2000, y: 0, z: 10 },
+          { x: 1000, y: 0, z: 25 },
+        ],
+        waypoints: routeGeom,
+        geometry: routeGeom,
+        total_distance_m: 3000,
+        elev_gain_m: 45,
+        profile_samples: [10, 80, 160, 120],
+        updated_at_unix_s: 1700000000,
+      }),
+    });
+  });
+
+  await page.route('**/api/routes/activate', async (route) => {
+    const body = JSON.parse(route.request().postData() ?? '{}');
+    activateBodies.push(body);
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        id: 'rt-join-test',
+        name: 'Coastal Join Loop',
+        loop_route: false,
+        reverse: false,
+        current_wp: 2,
+        total_wps: 4,
+        distance_done_m: 0,
+        distance_remaining_m: 1000,
+        total_distance_m: 3000,
+        finished: false,
+        profile_samples: [10, 80, 160, 120],
+      }),
+    });
+  });
+
+  await page.addInitScript(() => {
+    // @ts-ignore
+    window.__forceSvgMap = true;
+    // @ts-ignore
+    window.WebSocket = class MockWS extends EventTarget {
+      constructor(/** @type {string | URL} */ url, /** @type {string | string[] | undefined} */ p) {
+        super();
+        this.url = String(url);
+        this.protocol = typeof p === 'string' ? p : '';
+        this.readyState = 0;
+        this.bufferedAmount = 0;
+        this.extensions = '';
+        this.binaryType = 'blob';
+        /** @type {((ev: Event) => void) | null} */
+        this.onopen = null;
+        /** @type {((ev: MessageEvent) => void) | null} */
+        this.onmessage = null;
+        /** @type {((ev: CloseEvent) => void) | null} */
+        this.onclose = null;
+        /** @type {((ev: Event) => void) | null} */
+        this.onerror = null;
+        setTimeout(() => {
+          this.readyState = 1;
+          this.onopen?.(new Event('open'));
+          this.dispatchEvent(new Event('open'));
+          const deliver = (/** @type {Record<string, unknown>} */ msg) => {
+            const ev = new MessageEvent('message', { data: JSON.stringify(msg) });
+            this.onmessage?.(ev);
+            this.dispatchEvent(ev);
+          };
+          deliver({ type: 'welcome', client_id: 'c-join' });
+          // Rider is 2000m from route start (-2000, 0), but only 150m from midpoint (0, 0)!
+          deliver({
+            ts_ms: Date.now(),
+            game_state: 'BIKE',
+            pos_x: 0,
+            pos_y: 150,
+            pos_z: 30,
+            heading_rad: 0,
+          });
+        }, 10);
+      }
+      send() {}
+      close() {
+        this.readyState = 3;
+      }
+    };
+  });
+
+  await page.goto('/#routes');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('saved-routes-list')).toContainText('Coastal Join Loop');
+
+  // Click Ride while far from start -> shows Join Closest & Route to Start inline choice.
+  await page.getByTestId('btn-route-start-rt-join-test').click();
+  await expect(page.getByTestId('route-start-choice-rt-join-test')).toBeVisible();
+  await expect(page.getByTestId('btn-start-nearest')).toContainText('Join Closest');
+  await expect(page.getByTestId('btn-start-from-start')).toContainText('Route to Start');
+
+  // Click Join Closest -> sends start_mode: "nearest".
+  await page.getByTestId('btn-start-nearest').click();
+  await expect.poll(() => activateBodies.length).toBe(1);
+  expect(activateBodies[0]).toMatchObject({
+    id: 'rt-join-test',
+    start_mode: 'nearest',
+  });
+  await expect(page.getByTestId('route-start-choice-rt-join-test')).toHaveCount(0);
 
   expect(errors).toEqual([]);
 });

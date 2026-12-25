@@ -126,6 +126,7 @@ import { buildRoadsGeoJson, surfaceClassByKey } from './route-model.js';
  */
 
 export const ANCHOR_CLUSTER_THRESHOLD = 12;
+const DOT_DRAG_THRESHOLD_PX = 4;
 
 /** @type {GeoJSON.FeatureCollection<GeoJSON.MultiLineString>} */
 const EMPTY_MULTI_LINE_FC = { type: 'FeatureCollection', features: [] };
@@ -286,6 +287,10 @@ export function buildMapStyle(theme, tileVersions) {
         data: EMPTY_LINE_FC,
       },
       'route-rubberband': {
+        type: 'geojson',
+        data: EMPTY_LINE_FC,
+      },
+      'route-zoom-highlight': {
         type: 'geojson',
         data: EMPTY_LINE_FC,
       },
@@ -469,7 +474,7 @@ export function buildMapStyle(theme, tileVersions) {
         source: 'route-line',
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
-          'line-color': '#0b0f16',
+          'line-color': isDay ? '#f8fafc' : '#0b0f16',
           'line-width': 7,
           'line-opacity': 0.86,
         },
@@ -480,8 +485,30 @@ export function buildMapStyle(theme, tileVersions) {
         source: 'route-line',
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
-          'line-color': isDay ? '#d97706' : '#f59e0b',
+          'line-color': isDay ? '#0f172a' : '#f8fafc',
           'line-width': 3.5,
+          'line-opacity': 0.96,
+        },
+      },
+      {
+        id: 'route-zoom-highlight-casing',
+        type: 'line',
+        source: 'route-zoom-highlight',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': isDay ? '#0f172a' : '#f8fafc',
+          'line-width': 10,
+          'line-opacity': 0.45,
+        },
+      },
+      {
+        id: 'route-zoom-highlight-stroke',
+        type: 'line',
+        source: 'route-zoom-highlight',
+        layout: { 'line-cap': 'round', 'line-join': 'round' },
+        paint: {
+          'line-color': isDay ? '#0284c7' : '#38bdf8',
+          'line-width': 5,
           'line-opacity': 0.96,
         },
       },
@@ -492,7 +519,7 @@ export function buildMapStyle(theme, tileVersions) {
         source: 'route-line',
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
-          'line-color': isDay ? '#d97706' : '#f59e0b',
+          'line-color': isDay ? '#0f172a' : '#f8fafc',
           'line-width': 18,
           'line-opacity': 0.01,
         },
@@ -519,19 +546,19 @@ export function buildMapStyle(theme, tileVersions) {
             ['linear'],
             ['zoom'],
             8.5,
-            1.5,
+            2,
             10.5,
-            2.5,
+            3.2,
             12.5,
-            4,
+            4.5,
             14.5,
-            5.5,
+            6,
           ],
-          'circle-color': isDay ? '#d97706' : '#f59e0b',
-          'circle-opacity': ['interpolate', ['linear'], ['zoom'], 8.5, 0.35, 11, 0.85],
-          'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 9, 0.5, 13, 1.5],
-          'circle-stroke-color': '#0b0f16',
-          'circle-stroke-opacity': ['interpolate', ['linear'], ['zoom'], 8.5, 0.35, 11, 0.85],
+          'circle-color': isDay ? '#0f172a' : '#f8fafc',
+          'circle-opacity': ['interpolate', ['linear'], ['zoom'], 8.5, 0.48, 11, 0.92],
+          'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 9, 0.75, 13, 1.8],
+          'circle-stroke-color': isDay ? '#f8fafc' : '#0b0f16',
+          'circle-stroke-opacity': ['interpolate', ['linear'], ['zoom'], 8.5, 0.5, 11, 0.92],
         },
       },
       {
@@ -541,10 +568,10 @@ export function buildMapStyle(theme, tileVersions) {
         filter: ['==', ['get', 'index'], -1],
         paint: {
           'circle-radius': ['interpolate', ['linear'], ['zoom'], 8.5, 4.5, 11.5, 6.5, 14.5, 8],
-          'circle-color': '#fcd34d',
+          'circle-color': isDay ? '#334155' : '#e2e8f0',
           'circle-opacity': 0.95,
           'circle-stroke-width': 2,
-          'circle-stroke-color': '#f8fafc',
+          'circle-stroke-color': isDay ? '#0f172a' : '#f8fafc',
         },
       },
       {
@@ -616,6 +643,13 @@ export class RoutesMapLibreController {
   #onMapLineTouchEnd = null;
   /** @type {(() => void) | null} */
   #onMapLineTouchCancel = null;
+  /** @type {((ev: MouseEvent) => void) | null} */
+  #onDotDragMove = null;
+  /** @type {((ev: MouseEvent) => void) | null} */
+  #onDotDragUp = null;
+  /** @type {Array<GeoJSON.Feature<GeoJSON.Point>>} */
+  #currentDotFeatures = [];
+  #suppressNextDotClick = false;
   #styleReady = false;
   #tileLoaded = false;
   #landmarksAllowOverlap = false;
@@ -902,23 +936,124 @@ export class RoutesMapLibreController {
       if (this.#cb.getViewMode() !== 'edit') return;
       const idx = ev.features?.[0]?.properties?.index;
       if (typeof idx === 'number' && Number.isFinite(idx)) {
-        map.getCanvas().style.cursor = 'pointer';
+        const curKind = this.#cb.getInteraction().kind;
+        if (curKind !== 'dragging-anchor' && curKind !== 'shaping-leg') {
+          map.getCanvas().style.cursor = 'grab';
+        }
         this.#cb.onHoverAnchor(idx);
       }
     });
 
     map.on('mouseleave', 'route-anchors-dots-layer', () => {
-      if (this.#cb.getInteraction().kind !== 'shaping-leg') {
+      const curKind = this.#cb.getInteraction().kind;
+      if (curKind !== 'shaping-leg' && curKind !== 'dragging-anchor') {
         map.getCanvas().style.cursor = '';
       }
-      this.#cb.onHoverAnchor(null);
+      if (curKind !== 'dragging-anchor') {
+        this.#cb.onHoverAnchor(null);
+      }
+    });
+
+    map.on('mousedown', 'route-anchors-dots-layer', (ev) => {
+      if (
+        this.#cb.getViewMode() !== 'edit' ||
+        ev.originalEvent.button !== 0 ||
+        (ev.originalEvent.target instanceof Element &&
+          ev.originalEvent.target.closest('.map-anchor-pin'))
+      ) {
+        return;
+      }
+      const idx = ev.features?.[0]?.properties?.index;
+      if (typeof idx !== 'number' || !Number.isFinite(idx)) return;
+
+      const cur = expireCooldown(this.#cb.getInteraction(), Date.now());
+      this.#cb.setInteraction(cur);
+      const [startGx, startGy] = lngLatToGame(ev.lngLat.lng, ev.lngLat.lat);
+      const { prev, next: nextAnchor } = this.#cb.neighborAnchors(idx);
+      const next = startAnchorDrag(cur, {
+        index: idx,
+        startX: ev.originalEvent.clientX,
+        startY: ev.originalEvent.clientY,
+        x: startGx,
+        y: startGy,
+        prev,
+        next: nextAnchor,
+      });
+      if (next === cur) return;
+
+      ev.preventDefault();
+      ev.originalEvent.stopPropagation();
+      this.#suppressNextDotClick = false;
+      this.#cb.transitionInteraction(next);
+      map.dragPan.disable();
+      this.updateLineHoverMarker(null, false);
+      this.#cb.onRouteHoverPoint?.(null, null);
+      let focusedDuringDrag = false;
+
+      this.#onDotDragMove = (moveEv) => {
+        const active = this.#cb.getInteraction();
+        if (active.kind !== 'dragging-anchor' || active.index !== idx) return;
+        const distPx = Math.hypot(moveEv.clientX - active.startX, moveEv.clientY - active.startY);
+        if (!active.moved && distPx < DOT_DRAG_THRESHOLD_PX) return;
+
+        const rect = map.getCanvas().getBoundingClientRect();
+        const ll = map.unproject([moveEv.clientX - rect.left, moveEv.clientY - rect.top]);
+        const [mx, my] = lngLatToGame(ll.lng, ll.lat);
+        const nextState = moveAnchorDrag(active, { x: mx, y: my, moved: true });
+        this.#cb.transitionInteraction(nextState);
+        if (nextState.kind !== 'dragging-anchor') return;
+
+        map.getCanvas().style.cursor = 'grabbing';
+        if (!focusedDuringDrag) {
+          focusedDuringDrag = true;
+          this.#cb.onFocusAnchor(idx);
+        }
+        this.#updateDotFeaturePosition(idx, mx, my);
+        this.syncRubberBand(this.#cb.rubberBandPts(nextState.prev, mx, my, nextState.next));
+      };
+
+      this.#onDotDragUp = () => {
+        const active = this.#cb.getInteraction();
+        if (active.kind !== 'dragging-anchor' || active.index !== idx) {
+          this.cleanupLegShapeListeners();
+          return;
+        }
+        const wasMoved = active.moved;
+        if (wasMoved) {
+          this.#suppressNextDotClick = true;
+          const { state: committed, effect } = commitInteraction(active, Date.now());
+          if (effect.type === 'move-anchor') {
+            if (this.#cb.onMoveAnchor(effect.index, effect.x, effect.y)) {
+              this.#cb.onClearMarkersDirty();
+            }
+          }
+          this.#cb.onHoverAnchor(null);
+          this.#cb.transitionInteraction(committed);
+        } else {
+          this.#suppressNextDotClick = true;
+          this.#cb.cancelInteraction();
+          this.#cb.onFocusAnchor(idx);
+          this.#cb.onHoverAnchor(null);
+        }
+        this.cleanupLegShapeListeners();
+      };
+
+      window.addEventListener('mousemove', this.#onDotDragMove);
+      window.addEventListener('mouseup', this.#onDotDragUp, { once: true });
     });
 
     map.on('click', 'route-anchors-dots-layer', (ev) => {
       if (this.#cb.getViewMode() !== 'edit') return;
+      ev.originalEvent?.stopPropagation();
+      if (this.#suppressNextDotClick) {
+        this.#suppressNextDotClick = false;
+        return;
+      }
+      const cooled = expireCooldown(this.#cb.getInteraction(), Date.now());
+      this.#cb.setInteraction(cooled);
+      if (!canAppendOnClick(cooled, Date.now())) return;
       const idx = ev.features?.[0]?.properties?.index;
       if (typeof idx === 'number' && Number.isFinite(idx)) {
-        ev.originalEvent?.stopPropagation();
         this.#cb.onFocusAnchor(idx);
         this.#cb.onHoverAnchor(null);
       }
@@ -1045,11 +1180,19 @@ export class RoutesMapLibreController {
     if (this.#onMapLineTouchCancel) {
       window.removeEventListener('touchcancel', this.#onMapLineTouchCancel);
     }
+    if (this.#onDotDragMove) {
+      window.removeEventListener('mousemove', this.#onDotDragMove);
+    }
+    if (this.#onDotDragUp) {
+      window.removeEventListener('mouseup', this.#onDotDragUp);
+    }
     this.#onMapLineMove = null;
     this.#onMapLineUp = null;
     this.#onMapLineTouchMove = null;
     this.#onMapLineTouchEnd = null;
     this.#onMapLineTouchCancel = null;
+    this.#onDotDragMove = null;
+    this.#onDotDragUp = null;
     if (this.#map) {
       this.#map.dragPan.enable();
       this.#map.getCanvas().style.cursor = '';
@@ -1344,6 +1487,39 @@ export class RoutesMapLibreController {
     }
   }
 
+  /** @param {RoutePoint[]} pts */
+  syncZoomHighlightOverlay(pts) {
+    if (!this.#map || !this.#styleReady) return;
+    const src = this.#map.getSource('route-zoom-highlight');
+    if (src && 'setData' in src && typeof src.setData === 'function') {
+      src.setData(pointsToLineFc(pts));
+    }
+  }
+
+  /**
+   * Live-update a single clustered anchor dot coordinate during direct WebGL dot dragging.
+   * @param {number} index
+   * @param {number} x
+   * @param {number} y
+   */
+  #updateDotFeaturePosition(index, x, y) {
+    if (!this.#map || !this.#styleReady || this.#currentDotFeatures.length === 0) return;
+    const dotSrc = this.#map.getSource('route-anchors-dots');
+    if (!dotSrc || !('setData' in dotSrc) || typeof dotSrc.setData !== 'function') return;
+    const updated = this.#currentDotFeatures.map((feat) =>
+      feat.properties?.index === index
+        ? {
+            ...feat,
+            geometry: {
+              type: /** @type {'Point'} */ ('Point'),
+              coordinates: gameToLngLat(x, y),
+            },
+          }
+        : feat,
+    );
+    dotSrc.setData({ type: 'FeatureCollection', features: updated });
+  }
+
   /**
    * @param {{ x: number; y: number } | null} pt
    * @param {boolean} dragging
@@ -1388,6 +1564,7 @@ export class RoutesMapLibreController {
     }
     if (this.#cb.getViewMode() !== 'edit') {
       this.#clearAllMarkers();
+      this.#currentDotFeatures = [];
       const dotSrc = this.#styleReady ? this.#map.getSource('route-anchors-dots') : null;
       if (dotSrc && 'setData' in dotSrc && typeof dotSrc.setData === 'function') {
         dotSrc.setData(EMPTY_POINT_FC);
@@ -1532,6 +1709,7 @@ export class RoutesMapLibreController {
       }
     }
 
+    this.#currentDotFeatures = dotFeatures;
     const dotSrc = this.#styleReady ? this.#map.getSource('route-anchors-dots') : null;
     if (dotSrc && 'setData' in dotSrc && typeof dotSrc.setData === 'function') {
       dotSrc.setData(
@@ -1592,6 +1770,8 @@ export class RoutesMapLibreController {
     this.#resizeObserver?.disconnect();
     this.#resizeObserver = null;
     this.#clearAllMarkers();
+    this.#currentDotFeatures = [];
+    this.#suppressNextDotClick = false;
     this.#lineHoverMarker?.remove();
     this.#lineHoverMarker = null;
     this.#riderMarker?.remove();

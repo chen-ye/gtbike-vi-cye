@@ -36,9 +36,11 @@ import {
   DEFAULT_ROUTING_OPTIONS,
   DRAFT_STORAGE_KEY,
   EMPTY_DRAFT,
+  EMPTY_DRAFT_HISTORY,
   HIGHWAY_PRESETS,
   anchorGeomIndices,
   appendControlPoint,
+  clampZoomWindow,
   deriveRouteView,
   derivedSnapFromSavedRoute,
   deserializeDraft,
@@ -53,7 +55,10 @@ import {
   isDefaultRoutingOptions,
   moveControlPoint,
   normalizeRoutingOptions,
+  panZoomWindow,
   projectPointOntoRoute,
+  recordDraftEdit,
+  redoDraft,
   removeControlPoint,
   reorderControlPoint,
   sampleRouteAtDistance,
@@ -62,9 +67,10 @@ import {
   setDraftName,
   setDraftReverse,
   setDraftRouting,
+  sliceRouteByDistance,
   summarizeRoutingOptions,
   summarizeSurface,
-  undoControlPoint,
+  undoDraft,
 } from './route-model.js';
 import {
   renderChevronIcon,
@@ -86,7 +92,7 @@ import {
   RoutesMapLibreController,
   roadColorForTheme,
 } from './routes-maplibre.js';
-import { formatDistance, formatElevation } from './telemetry-format.js';
+import { formatDistance, formatElevation, formatNextWpDist } from './telemetry-format.js';
 
 export { gameToLngLat, lngLatToGame };
 
@@ -106,6 +112,7 @@ export { gameToLngLat, lngLatToGame };
  * @typedef {import('./ride-store.js').RideSessionStore} RideSessionStore
  * @typedef {import('./route-interaction.js').MapInteraction} MapInteraction
  * @typedef {import('./route-model.js').RouteDraft} RouteDraft
+ * @typedef {import('./route-model.js').DraftHistory} DraftHistory
  * @typedef {import('./route-model.js').DerivedSnap} DerivedSnap
  * @typedef {import('./route-model.js').DisplayControlPoint} DisplayControlPoint
  * @typedef {import('./route-model.js').RouteSample} RouteSample
@@ -279,6 +286,12 @@ export class GtbRoutesView extends LitElement {
     mapSyncing: { state: true },
     mapSyncError: { state: true },
     followingRider: { state: true },
+    elevZoomWindow: { state: true },
+    elevZoomSelect: { state: true },
+    elevChartWidth: { state: true },
+    gradeLegendOpen: { state: true },
+    draftHistory: { state: true },
+    startChoice: { state: true },
   };
 
   /** @type {RoutesMapLibreController} */
@@ -336,6 +349,18 @@ export class GtbRoutesView extends LitElement {
   #onKeyDown;
   /** @type {() => void} */
   #onWindowBlur;
+  /** @type {(ev: PointerEvent) => void} */
+  #onWindowPointerDown;
+  /** @type {ResizeObserver | null} */
+  #elevResizeObserver = null;
+  /** @type {Element | null} */
+  #elevObservedEl = null;
+  #elevRouteKey = '';
+  #gradeLegendPinned = false;
+  /** @type {{ startClientX: number; startM: number; active: boolean; viewStartM: number; viewEndM: number; padLeft: number; plotW: number; svgW: number; pointerId: number } | null} */
+  #elevPlotDrag = null;
+  /** @type {{ mode: 'pan' | 'left' | 'right' | 'jump'; startClientX: number; startWin: [number, number]; total2d: number; padLeft: number; plotW: number; svgW: number } | null} */
+  #elevMiniDrag = null;
 
   constructor() {
     super();
@@ -419,6 +444,16 @@ export class GtbRoutesView extends LitElement {
     /** @type {string | null} */
     this.mapSyncError = null;
     this.followingRider = false;
+    /** @type {[number, number] | null} */
+    this.elevZoomWindow = null;
+    /** @type {[number, number] | null} */
+    this.elevZoomSelect = null;
+    this.elevChartWidth = 560;
+    this.gradeLegendOpen = false;
+    /** @type {DraftHistory} */
+    this.draftHistory = EMPTY_DRAFT_HISTORY;
+    /** @type {{ route: RouteSummary; distToStartM: number; distToNearestM: number } | null} */
+    this.startChoice = null;
     this.svgView = defaultSvgView();
     this.#routeView = deriveRouteView(this.draft, this.derivedSnap);
 
@@ -487,6 +522,7 @@ export class GtbRoutesView extends LitElement {
         this.#mapCtrl.syncTrailOverlay(this.trail);
         this.#mapCtrl.syncActiveRouteOverlay(this.#activeOverlayGeometry());
         this.#mapCtrl.syncRouteLayer(this.#routeView);
+        this.#mapCtrl.syncZoomHighlightOverlay(this.#zoomOverlayGeometry());
         this.#mapCtrl.syncRouteHoverCursor(this.hoverRouteSample);
         if (canSyncMarkers(this.#interaction)) {
           this.#markersDirty = false;
@@ -512,14 +548,40 @@ export class GtbRoutesView extends LitElement {
 
     this.#onKeyDown = (ev) => {
       if (!this.active) return;
+      if (this.viewMode === 'edit' && (ev.ctrlKey || ev.metaKey)) {
+        const target = ev.target instanceof Element ? ev.target : null;
+        const isTextEntry = Boolean(
+          target?.closest('input, textarea, select, [contenteditable="true"]'),
+        );
+        if (!isTextEntry) {
+          const lower = ev.key.toLowerCase();
+          if (lower === 'z' && !ev.shiftKey) {
+            ev.preventDefault();
+            this.#undoDraftEdit();
+            return;
+          }
+          if ((lower === 'z' && ev.shiftKey) || lower === 'y') {
+            ev.preventDefault();
+            this.#redoDraftEdit();
+            return;
+          }
+        }
+      }
       if (ev.key === 'Escape') {
         this.#cancelInteraction();
         this.#disarmDelete();
+        if (this.startChoice) {
+          this.startChoice = null;
+        }
         if (this.selectedLandmark) {
           this.selectedLandmark = null;
         }
         if (this.recordingsOpen) {
           this.recordingsOpen = false;
+        }
+        if (this.gradeLegendOpen) {
+          this.#gradeLegendPinned = false;
+          this.gradeLegendOpen = false;
         }
         if (this.feedback) {
           this.feedback = null;
@@ -528,6 +590,18 @@ export class GtbRoutesView extends LitElement {
     };
     this.#onWindowBlur = () => {
       this.#cancelInteraction();
+    };
+    this.#onWindowPointerDown = (ev) => {
+      if (!this.gradeLegendOpen) return;
+      const target = ev.target instanceof Element ? ev.target : null;
+      if (
+        target?.closest('[data-testid="btn-grade-legend"]') ||
+        target?.closest('[data-testid="grade-legend-popover"]')
+      ) {
+        return;
+      }
+      this.#gradeLegendPinned = false;
+      this.gradeLegendOpen = false;
     };
   }
 
@@ -539,6 +613,7 @@ export class GtbRoutesView extends LitElement {
     super.connectedCallback();
     window.addEventListener('keydown', this.#onKeyDown);
     window.addEventListener('blur', this.#onWindowBlur);
+    window.addEventListener('pointerdown', this.#onWindowPointerDown);
     window.addEventListener('hashchange', this.#onHashChange);
     this.#applyHashParams(window.location.hash, true);
     this.#urlStateHydrated = true;
@@ -551,7 +626,13 @@ export class GtbRoutesView extends LitElement {
   disconnectedCallback() {
     window.removeEventListener('keydown', this.#onKeyDown);
     window.removeEventListener('blur', this.#onWindowBlur);
+    window.removeEventListener('pointerdown', this.#onWindowPointerDown);
     window.removeEventListener('hashchange', this.#onHashChange);
+    this.#elevResizeObserver?.disconnect();
+    this.#elevResizeObserver = null;
+    this.#elevObservedEl = null;
+    this.#elevPlotDrag = null;
+    this.#elevMiniDrag = null;
     this.#clearUrlSyncTimer();
     this.#clearRoutingSnapTimer();
     this.#clearFeedbackTimer();
@@ -851,6 +932,25 @@ export class GtbRoutesView extends LitElement {
 
     // Memoize RouteView ONCE per update cycle instead of recomputing throughout render().
     this.#routeView = deriveRouteView(this.draft, this.derivedSnap, { snapping: this.snapping });
+
+    // Auto-reset elevation zoom window when the displayed route identity or direction changes.
+    const activeRoute = this.snapshot?.active_route ?? null;
+    const isDraftProf =
+      this.viewMode === 'edit' &&
+      this.#routeView.displayPoints.length >= 2 &&
+      this.#routeView.geometry.length >= 2;
+    const nextElevKey = isDraftProf
+      ? `draft:${this.draft.editingRouteId ?? ''}:${this.draft.reverseRoute ? 'r' : 'f'}:${this.#routeView.geometry.length}:${Math.round(this.#routeView.totalDistanceM)}`
+      : activeRoute
+        ? `active:${activeRoute.id}:${activeRoute.reverse ? 'r' : 'f'}:${this.#activeOverlayGeometry().length}:${Math.round(activeRoute.total_distance_m)}`
+        : '';
+    if (nextElevKey !== this.#elevRouteKey) {
+      this.#elevRouteKey = nextElevKey;
+      if (this.elevZoomWindow !== null) this.elevZoomWindow = null;
+      if (this.elevZoomSelect !== null) this.elevZoomSelect = null;
+      this.#elevPlotDrag = null;
+      this.#elevMiniDrag = null;
+    }
   }
 
   /** @param {Map<string, unknown>} changed */
@@ -935,7 +1035,16 @@ export class GtbRoutesView extends LitElement {
       }
       if (changed.has('activeRouteDef')) {
         this.#mapCtrl.syncActiveRouteOverlay(this.#activeOverlayGeometry());
+        this.#mapCtrl.syncZoomHighlightOverlay(this.#zoomOverlayGeometry());
         this.#maybeAutoFrame();
+      }
+      if (
+        changed.has('elevZoomWindow') ||
+        changed.has('draft') ||
+        changed.has('derivedSnap') ||
+        changed.has('viewMode')
+      ) {
+        this.#mapCtrl.syncZoomHighlightOverlay(this.#zoomOverlayGeometry());
       }
       if (changed.has('trail')) {
         this.#mapCtrl.syncTrailOverlay(this.trail);
@@ -968,6 +1077,7 @@ export class GtbRoutesView extends LitElement {
     if (changed.has('mapTheme') || changed.has('roadsState') || changed.has('landmarksState')) {
       this.#scheduleUrlStateSync(true);
     }
+    this.#syncElevationResizeObserver();
   }
 
   async #loadInitialData() {
@@ -1133,7 +1243,7 @@ export class GtbRoutesView extends LitElement {
     this.#interaction = next;
     if (prev.kind === next.kind) return;
 
-    if (prev.kind === 'shaping-leg') {
+    if (prev.kind === 'shaping-leg' || prev.kind === 'dragging-anchor') {
       this.#mapCtrl.cleanupLegShapeListeners();
       this.svgLineHover = null;
     }
@@ -1267,6 +1377,284 @@ export class GtbRoutesView extends LitElement {
     if (!def || def.geometry.length < 2) return [];
     const reverse = this.snapshot?.active_route?.reverse ?? def.reverse;
     return reverse ? [...def.geometry].reverse() : def.geometry;
+  }
+
+  #zoomOverlayGeometry() {
+    const win = this.elevZoomWindow;
+    if (!win) return [];
+    const geom = this.#displayedRouteGeometry();
+    if (geom.length < 2) return [];
+    return sliceRouteByDistance(geom, win[0], win[1])?.points ?? [];
+  }
+
+  #syncElevationResizeObserver() {
+    const well = this.querySelector('.routes-profile-well');
+    if (well === this.#elevObservedEl) return;
+    this.#elevResizeObserver?.disconnect();
+    this.#elevObservedEl = well;
+    if (!well) return;
+    const measure = () => {
+      const w = Math.round(well.getBoundingClientRect().width);
+      if (w >= 160 && Math.abs(w - this.elevChartWidth) >= 2) {
+        this.elevChartWidth = w;
+      }
+    };
+    measure();
+    if (typeof ResizeObserver !== 'undefined') {
+      this.#elevResizeObserver = new ResizeObserver(measure);
+      this.#elevResizeObserver.observe(well);
+    }
+  }
+
+  /**
+   * @param {[number, number] | null} win
+   */
+  #fitZoomWindow(win) {
+    const geom = this.#displayedRouteGeometry();
+    if (geom.length < 2) return;
+    if (!win) {
+      this.#fitPoints(geom);
+      return;
+    }
+    const sliced = sliceRouteByDistance(geom, win[0], win[1]);
+    if (sliced && sliced.points.length >= 2) {
+      this.#fitPoints(sliced.points);
+    }
+  }
+
+  #resetElevZoom() {
+    if (this.elevZoomWindow === null && this.elevZoomSelect === null) return;
+    this.elevZoomWindow = null;
+    this.elevZoomSelect = null;
+    this.#elevPlotDrag = null;
+    this.#elevMiniDrag = null;
+    this.#fitZoomWindow(null);
+  }
+
+  /**
+   * Map a clientX coordinate over an elevation/minimap SVG to a distance in meters.
+   * @param {SVGSVGElement} el
+   * @param {number} clientX
+   * @param {number} startM
+   * @param {number} endM
+   * @param {number} padLeft
+   * @param {number} plotW
+   * @param {number} svgW
+   */
+  #clientXToDistM(el, clientX, startM, endM, padLeft, plotW, svgW) {
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || plotW <= 0) return startM;
+    const relX = ((clientX - rect.left) / rect.width) * svgW;
+    const frac = Math.max(0, Math.min(1, (relX - padLeft) / plotW));
+    return startM + frac * (endM - startM);
+  }
+
+  /**
+   * @param {PointerEvent} ev
+   * @param {number} total2d
+   * @param {number} viewStartM
+   * @param {number} viewEndM
+   * @param {number} padLeft
+   * @param {number} plotW
+   * @param {number} svgW
+   */
+  #onElevPlotPointerDown(ev, total2d, viewStartM, viewEndM, padLeft, plotW, svgW) {
+    if (ev.button !== 0 || total2d <= 0) return;
+    const el = /** @type {SVGSVGElement} */ (ev.currentTarget);
+    const startM = this.#clientXToDistM(el, ev.clientX, viewStartM, viewEndM, padLeft, plotW, svgW);
+    try {
+      el.setPointerCapture(ev.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointer ids.
+    }
+    this.#elevPlotDrag = {
+      startClientX: ev.clientX,
+      startM,
+      active: false,
+      viewStartM,
+      viewEndM,
+      padLeft,
+      plotW,
+      svgW,
+      pointerId: ev.pointerId,
+    };
+    this.#setHoverFromDistance(startM);
+  }
+
+  /**
+   * @param {PointerEvent} ev
+   * @param {number} total2d
+   * @param {number} viewStartM
+   * @param {number} viewEndM
+   * @param {number} padLeft
+   * @param {number} plotW
+   * @param {number} svgW
+   */
+  #onElevPlotPointerMove(ev, total2d, viewStartM, viewEndM, padLeft, plotW, svgW) {
+    if (total2d <= 0) return;
+    const el = /** @type {SVGSVGElement} */ (ev.currentTarget);
+    const drag = this.#elevPlotDrag;
+    const startM = drag ? drag.viewStartM : viewStartM;
+    const endM = drag ? drag.viewEndM : viewEndM;
+    const curM = this.#clientXToDistM(
+      el,
+      ev.clientX,
+      startM,
+      endM,
+      drag ? drag.padLeft : padLeft,
+      drag ? drag.plotW : plotW,
+      drag ? drag.svgW : svgW,
+    );
+    if (!drag) {
+      this.#setHoverFromDistance(curM);
+      return;
+    }
+    if (!drag.active && Math.abs(ev.clientX - drag.startClientX) >= 8) {
+      drag.active = true;
+    }
+    if (drag.active) {
+      this.#clearHoverSampleIfSource('elevation');
+      this.elevZoomSelect = [Math.min(drag.startM, curM), Math.max(drag.startM, curM)];
+    } else {
+      this.#setHoverFromDistance(curM);
+    }
+  }
+
+  /**
+   * @param {PointerEvent} ev
+   * @param {number} total2d
+   */
+  #onElevPlotPointerUp(ev, total2d) {
+    const drag = this.#elevPlotDrag;
+    this.#elevPlotDrag = null;
+    if (drag && ev.currentTarget instanceof Element) {
+      try {
+        ev.currentTarget.releasePointerCapture(drag.pointerId);
+      } catch {
+        // Ignore if capture already released.
+      }
+    }
+    const sel = this.elevZoomSelect;
+    this.elevZoomSelect = null;
+    if (!drag?.active || !sel || total2d <= 0) return;
+    const nextWin = clampZoomWindow(sel[0], sel[1], total2d);
+    this.elevZoomWindow = nextWin;
+    this.#fitZoomWindow(nextWin);
+  }
+
+  #onElevPlotPointerCancel() {
+    this.#elevPlotDrag = null;
+    this.elevZoomSelect = null;
+  }
+
+  /**
+   * @param {PointerEvent} ev
+   * @param {'pan' | 'left' | 'right' | 'jump'} mode
+   * @param {number} total2d
+   * @param {number} padLeft
+   * @param {number} plotW
+   * @param {number} svgW
+   */
+  #onElevMinimapPointerDown(ev, mode, total2d, padLeft, plotW, svgW) {
+    if (ev.button !== 0 || !this.elevZoomWindow || total2d <= 0) return;
+    const el = ev.currentTarget instanceof Element ? ev.currentTarget.closest('svg') : null;
+    if (!(el instanceof SVGSVGElement)) return;
+    try {
+      el.setPointerCapture(ev.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointer ids.
+    }
+    let startWin = /** @type {[number, number]} */ ([
+      this.elevZoomWindow[0],
+      this.elevZoomWindow[1],
+    ]);
+    let effectiveMode = mode;
+    if (mode === 'jump') {
+      const targetM = this.#clientXToDistM(el, ev.clientX, 0, total2d, padLeft, plotW, svgW);
+      const centerM = (startWin[0] + startWin[1]) * 0.5;
+      const jumped = panZoomWindow(startWin, targetM - centerM, total2d);
+      if (jumped) {
+        startWin = jumped;
+        this.elevZoomWindow = jumped;
+      }
+      effectiveMode = 'pan';
+    }
+    this.#elevMiniDrag = {
+      mode: effectiveMode,
+      startClientX: ev.clientX,
+      startWin,
+      total2d,
+      padLeft,
+      plotW,
+      svgW,
+    };
+  }
+
+  /**
+   * @param {PointerEvent} ev
+   * @param {number} total2d
+   * @param {number} padLeft
+   * @param {number} plotW
+   * @param {number} svgW
+   */
+  #onElevMinimapPointerMove(ev, total2d, padLeft, plotW, svgW) {
+    const drag = this.#elevMiniDrag;
+    if (!drag || total2d <= 0) return;
+    const el = /** @type {SVGSVGElement} */ (ev.currentTarget);
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || plotW <= 0) return;
+    const dxSvg = ((ev.clientX - drag.startClientX) / rect.width) * drag.svgW;
+    const deltaM = (dxSvg / drag.plotW) * drag.total2d;
+    const minSpan = Math.min(drag.total2d, Math.max(200, drag.total2d * 0.01));
+
+    if (drag.mode === 'pan') {
+      this.elevZoomWindow = panZoomWindow(drag.startWin, deltaM, drag.total2d);
+    } else if (drag.mode === 'left') {
+      const nextLo = Math.max(0, Math.min(drag.startWin[1] - minSpan, drag.startWin[0] + deltaM));
+      this.elevZoomWindow = clampZoomWindow(nextLo, drag.startWin[1], drag.total2d) ?? [
+        0,
+        drag.total2d,
+      ];
+    } else if (drag.mode === 'right') {
+      const nextHi = Math.min(
+        drag.total2d,
+        Math.max(drag.startWin[0] + minSpan, drag.startWin[1] + deltaM),
+      );
+      this.elevZoomWindow = clampZoomWindow(drag.startWin[0], nextHi, drag.total2d) ?? [
+        0,
+        drag.total2d,
+      ];
+    }
+    void padLeft;
+    void svgW;
+  }
+
+  #onElevMinimapPointerUp() {
+    const drag = this.#elevMiniDrag;
+    this.#elevMiniDrag = null;
+    if (drag && this.elevZoomWindow) {
+      this.#fitZoomWindow(this.elevZoomWindow);
+    }
+  }
+
+  #onElevMinimapPointerCancel() {
+    this.#elevMiniDrag = null;
+  }
+
+  #toggleGradeLegend() {
+    if (this.#gradeLegendPinned) {
+      this.#gradeLegendPinned = false;
+      this.gradeLegendOpen = false;
+    } else {
+      this.#gradeLegendPinned = true;
+      this.gradeLegendOpen = true;
+    }
+  }
+
+  /** @param {boolean} open */
+  #hoverGradeLegend(open) {
+    if (this.#gradeLegendPinned) return;
+    this.gradeLegendOpen = open;
   }
 
   #toggleRoads() {
@@ -1451,23 +1839,32 @@ export class GtbRoutesView extends LitElement {
     }
   }
 
-  /** @param {number} x @param {number} y @param {string} [name] */
-  #appendAnchor(x, y, name) {
-    const next = appendControlPoint(this.draft, x, y, undefined, name);
-    if (next === this.draft) return;
+  /**
+   * Commit an immutable `RouteDraft` mutation onto `draftHistory` and trigger reactive re-snap.
+   * @param {RouteDraft} next
+   * @param {{ coalesceKey?: string | null }} [opts]
+   * @returns {boolean}
+   */
+  #commitDraft(next, opts) {
+    if (next === this.draft) return false;
+    this.draftHistory = recordDraftEdit(this.draftHistory, this.draft, next, opts);
     this.#loadSeq += 1;
     this.feedback = null;
     this.draft = next;
+    return true;
+  }
+
+  /** @param {number} x @param {number} y @param {string} [name] */
+  #appendAnchor(x, y, name) {
+    const next = appendControlPoint(this.draft, x, y, undefined, name);
+    if (!this.#commitDraft(next)) return;
     this.focusedAnchorIdx = next.controlPoints.length - 1;
   }
 
   /** @param {number} index @param {number} x @param {number} y @returns {boolean} */
   #updateAnchorPosition(index, x, y) {
     const next = moveControlPoint(this.draft, index, x, y);
-    if (next === this.draft) return false;
-    this.#loadSeq += 1;
-    this.feedback = null;
-    this.draft = next;
+    if (!this.#commitDraft(next)) return false;
     this.focusedAnchorIdx = index;
     return true;
   }
@@ -1476,11 +1873,8 @@ export class GtbRoutesView extends LitElement {
   #insertAnchor(index, x, y) {
     const clamped = Math.max(0, Math.min(this.draft.controlPoints.length, index));
     const next = insertControlPoint(this.draft, index, x, y);
-    if (next === this.draft) return false;
-    this.#loadSeq += 1;
-    this.feedback = null;
+    if (!this.#commitDraft(next)) return false;
     this.hoveredAnchorIdx = null;
-    this.draft = next;
     this.focusedAnchorIdx = clamped;
     return true;
   }
@@ -1488,22 +1882,16 @@ export class GtbRoutesView extends LitElement {
   /** @param {number} index @param {-1 | 1} delta */
   #moveAnchor(index, delta) {
     const next = reorderControlPoint(this.draft, index, delta);
-    if (next === this.draft) return;
-    this.#loadSeq += 1;
-    this.feedback = null;
+    if (!this.#commitDraft(next)) return;
     this.hoveredAnchorIdx = null;
-    this.draft = next;
     this.focusedAnchorIdx = index + delta;
   }
 
   /** @param {number} index */
   #removeAnchor(index) {
     const next = removeControlPoint(this.draft, index);
-    if (next === this.draft) return;
-    this.#loadSeq += 1;
-    this.feedback = null;
+    if (!this.#commitDraft(next)) return;
     this.hoveredAnchorIdx = null;
-    this.draft = next;
     if (this.focusedAnchorIdx === index) {
       this.focusedAnchorIdx = null;
     } else if (this.focusedAnchorIdx !== null && this.focusedAnchorIdx > index) {
@@ -1525,20 +1913,42 @@ export class GtbRoutesView extends LitElement {
     }
   }
 
-  #undoAnchor() {
-    const next = undoControlPoint(this.draft);
-    if (next === this.draft) return;
+  /** @param {RouteDraft} targetDraft @param {DraftHistory} nextHistory */
+  #applyHistoryState(targetDraft, nextHistory) {
+    this.#cancelInteraction();
+    this.#clearRoutingSnapTimer();
     this.#loadSeq += 1;
+    this.#snapSeq += 1;
+    this.#pendingSnap = null;
+    this.#failedSnapKey = null;
     this.feedback = null;
     this.hoveredAnchorIdx = null;
-    this.draft = next;
-    if (this.focusedAnchorIdx !== null && this.focusedAnchorIdx >= next.controlPoints.length) {
+    this.hoverRouteSample = null;
+    this.draftHistory = nextHistory;
+    this.draft = targetDraft;
+    if (
+      this.focusedAnchorIdx !== null &&
+      this.focusedAnchorIdx >= targetDraft.controlPoints.length
+    ) {
       this.focusedAnchorIdx = null;
     }
   }
 
+  #undoDraftEdit() {
+    const res = undoDraft(this.draftHistory, this.draft);
+    if (!res) return;
+    this.#applyHistoryState(res.draft, res.history);
+  }
+
+  #redoDraftEdit() {
+    const res = redoDraft(this.draftHistory, this.draft);
+    if (!res) return;
+    this.#applyHistoryState(res.draft, res.history);
+  }
+
   #enterEditMode() {
     this.viewMode = enterEditMode();
+    this.draftHistory = EMPTY_DRAFT_HISTORY;
     this.builderCollapsed = false;
     this.mobileTab = 'builder';
     this.mobileSheetCollapsed = false;
@@ -1548,6 +1958,7 @@ export class GtbRoutesView extends LitElement {
 
   #exitEditMode() {
     this.#clearBuilder();
+    this.draftHistory = EMPTY_DRAFT_HISTORY;
     this.recordingsOpen = false;
     this.viewMode = exitEditMode();
   }
@@ -1562,6 +1973,7 @@ export class GtbRoutesView extends LitElement {
     this.#failedSnapKey = null;
     this.#pendingSnap = null;
     this.draft = EMPTY_DRAFT;
+    this.draftHistory = EMPTY_DRAFT_HISTORY;
     this.derivedSnap = null;
     this.snapping = false;
     this.feedback = null;
@@ -1575,28 +1987,21 @@ export class GtbRoutesView extends LitElement {
 
   /** @param {boolean} loop */
   #setLoopRoute(loop) {
-    const next = setDraftLoop(this.draft, loop);
-    if (next === this.draft) return;
-    this.#loadSeq += 1;
-    this.draft = next;
+    this.#commitDraft(setDraftLoop(this.draft, loop));
   }
 
   /** @param {boolean} reverse */
   #setReverseRoute(reverse) {
     const next = setDraftReverse(this.draft, reverse);
-    if (next === this.draft) return;
-    this.#loadSeq += 1;
+    if (!this.#commitDraft(next)) return;
     this.hoverRouteSample = null;
-    this.draft = next;
   }
 
   /** @param {Partial<RoutingOptions>} patch */
   #setRoutingOptions(patch) {
+    const keys = Object.keys(patch).sort().join(',');
     const next = setDraftRouting(this.draft, patch);
-    if (next === this.draft) return;
-    this.#loadSeq += 1;
-    this.feedback = null;
-    this.draft = next;
+    this.#commitDraft(next, { coalesceKey: keys ? `routing:${keys}` : null });
   }
 
   /**
@@ -1664,11 +2069,9 @@ export class GtbRoutesView extends LitElement {
         ...(snapData?.surface ? { surface: snapData.surface } : {}),
         ...(snapData?.surface_spans?.length ? { surface_spans: snapData.surface_spans } : {}),
       });
-      this.draft = {
-        ...this.draft,
-        editingRouteId: saved.id,
-        name: this.draft.name === nameAtSaveStart ? saved.name : this.draft.name,
-      };
+      this.#clearBuilder();
+      this.recordingsOpen = false;
+      this.viewMode = exitEditMode();
       this.feedback = { tone: 'ok', text: `Saved "${saved.name}"` };
       await this.#refreshRoutes();
     } catch (err) {
@@ -1701,6 +2104,7 @@ export class GtbRoutesView extends LitElement {
     this.focusedAnchorIdx = null;
     this.hoveredAnchorIdx = null;
     this.hoverRouteSample = null;
+    this.draftHistory = EMPTY_DRAFT_HISTORY;
     this.viewMode = enterEditMode();
     this.builderCollapsed = false;
     this.mobileTab = 'builder';
@@ -1730,14 +2134,53 @@ export class GtbRoutesView extends LitElement {
   }
 
   /** @param {RouteSummary} route */
-  async #startRoute(route) {
+  async #onRideRouteClick(route) {
     if (!this.client) return;
+    this.#disarmDelete();
+    this.startChoice = null;
+    const riderPos = resolveRiderMarkerPos(this.snapshot, this.trail);
+    if (!riderPos) {
+      await this.#startRoute(route, 'start');
+      return;
+    }
+    try {
+      const def = await this.client.getRoute(route.id);
+      const rawPts = def.geometry.length >= 2 ? def.geometry : def.waypoints;
+      if (rawPts.length < 2) {
+        await this.#startRoute(route, 'start');
+        return;
+      }
+      const isEditingThis = this.draft.editingRouteId === route.id;
+      const rev = isEditingThis ? this.draft.reverseRoute : route.reverse;
+      const pts = rev ? [...rawPts].reverse() : rawPts;
+      const distToStartM = Math.hypot(pts[0].x - riderPos.x, pts[0].y - riderPos.y);
+      if (Number.isFinite(distToStartM) && distToStartM > 120) {
+        const proj = projectPointOntoRoute(pts, riderPos.x, riderPos.y, false);
+        const distToNearestM =
+          proj && Number.isFinite(proj.distToLineM) ? proj.distToLineM : distToStartM;
+        this.startChoice = { route, distToStartM, distToNearestM };
+        return;
+      }
+    } catch {
+      // Fall back to direct start if fetching route geometry fails.
+    }
+    await this.#startRoute(route, 'start');
+  }
+
+  /**
+   * @param {RouteSummary} route
+   * @param {'start' | 'nearest'} [startMode]
+   */
+  async #startRoute(route, startMode = 'start') {
+    if (!this.client) return;
+    this.startChoice = null;
     this.feedback = null;
     try {
       const isEditingThis = this.draft.editingRouteId === route.id;
       await this.client.activateRoute(route.id, {
         loop_route: isEditingThis ? this.draft.loopRoute : route.loop_route,
         reverse: isEditingThis ? this.draft.reverseRoute : route.reverse,
+        start_mode: startMode,
       });
       this.feedback = { tone: 'ok', text: `Started "${route.name}"` };
       await this.#refreshRoutes();
@@ -1965,7 +2408,7 @@ export class GtbRoutesView extends LitElement {
     switch (cur.kind) {
       case 'dragging-anchor': {
         const moved =
-          cur.moved || Math.hypot(ev.clientX - cur.startX, ev.clientY - cur.startY) >= 5;
+          cur.moved || Math.hypot(ev.clientX - cur.startX, ev.clientY - cur.startY) >= 4;
         if (!moved) return;
         const pt = svgClientToWorld(el, this.svgView, ev.clientX, ev.clientY);
         if (!pt) return;
@@ -2693,6 +3136,7 @@ export class GtbRoutesView extends LitElement {
     const isEdit = this.viewMode === 'edit';
     const hasRideTrail = this.trail.length >= 2 || (snap?.trackpoints ?? 0) >= 2;
     const activeGeom = this.#activeOverlayGeometry();
+    const zoomGeom = this.#zoomOverlayGeometry();
 
     return html`
       <div
@@ -2709,7 +3153,11 @@ export class GtbRoutesView extends LitElement {
           hidden
           @change=${(/** @type {Event} */ e) => this.#onGpxFileSelected(e)}
         />
-        <div class="routes-map-frame" data-testid="routes-map-frame">
+        <div
+          class="routes-map-frame"
+          data-testid="routes-map-frame"
+          data-map-theme=${this.mapTheme}
+        >
           ${
             this.engineState === 'maplibre'
               ? html`<div class="routes-maplibre-host" data-testid="routes-maplibre"></div>`
@@ -2725,6 +3173,7 @@ export class GtbRoutesView extends LitElement {
                   selectedLandmarkId: this.selectedLandmark?.landmark.id ?? null,
                   svgRoads: this.#getSvgRoadPaths(),
                   activeGeom,
+                  zoomGeom,
                   trail: this.trail,
                   svgRubberBand: this.svgRubberBand,
                   svgLineHover: this.svgLineHover,
@@ -2905,8 +3354,28 @@ export class GtbRoutesView extends LitElement {
             activeGeom,
             graphLoaded: Boolean(this.mapConfig?.graph_loaded),
             isImperial,
+            chartWidth: this.elevChartWidth,
+            zoomWindow: this.elevZoomWindow,
+            zoomSelect: this.elevZoomSelect,
+            gradeLegendOpen: this.gradeLegendOpen,
             hoverSample: this.hoverRouteSample,
             onHoverDistance: (distM) => this.#setHoverFromDistance(distM),
+            onPlotPointerDown: (ev, total2d, v0, v1, padL, pW, sW) =>
+              this.#onElevPlotPointerDown(ev, total2d, v0, v1, padL, pW, sW),
+            onPlotPointerMove: (ev, total2d, v0, v1, padL, pW, sW) =>
+              this.#onElevPlotPointerMove(ev, total2d, v0, v1, padL, pW, sW),
+            onPlotPointerUp: (ev, total2d) => this.#onElevPlotPointerUp(ev, total2d),
+            onPlotPointerCancel: () => this.#onElevPlotPointerCancel(),
+            onPlotDoubleClick: () => this.#resetElevZoom(),
+            onResetZoom: () => this.#resetElevZoom(),
+            onMinimapPointerDown: (ev, mode, total2d, padL, pW, sW) =>
+              this.#onElevMinimapPointerDown(ev, mode, total2d, padL, pW, sW),
+            onMinimapPointerMove: (ev, total2d, padL, pW, sW) =>
+              this.#onElevMinimapPointerMove(ev, total2d, padL, pW, sW),
+            onMinimapPointerUp: () => this.#onElevMinimapPointerUp(),
+            onMinimapPointerCancel: () => this.#onElevMinimapPointerCancel(),
+            onGradeLegendToggle: () => this.#toggleGradeLegend(),
+            onGradeLegendHover: (open) => this.#hoverGradeLegend(open),
           })}
           ${this.#renderFeedbackToast()}
           ${this.#renderLandmarkPopover()}
@@ -2954,7 +3423,7 @@ export class GtbRoutesView extends LitElement {
                       data-testid="btn-exit-edit-mobile"
                       @click=${() => this.#exitEditMode()}
                     >
-                      Done
+                      Cancel
                     </button>
                     <button
                       type="button"
@@ -3034,9 +3503,25 @@ export class GtbRoutesView extends LitElement {
                     class="routes-card routes-float-builder ${this.builderCollapsed ? 'is-collapsed' : ''}"
                     aria-label="Route builder"
                   >
-                    <div class="routes-card-head">
-                      <div class="routes-card-title">
-                        <h2>Route Builder</h2>
+                    <div class="routes-card-head routes-builder-head">
+                      <input
+                        type="text"
+                        class="route-name-input is-header"
+                        data-testid="input-route-name"
+                        aria-label="Route name"
+                        placeholder="Untitled route…"
+                        .value=${this.draft.name}
+                        @input=${(/** @type {Event} */ e) => {
+                          const next = setDraftName(
+                            this.draft,
+                            /** @type {HTMLInputElement} */ (e.currentTarget).value,
+                          );
+                          if (next === this.draft) return;
+                          this.#loadSeq += 1;
+                          this.draft = next;
+                        }}
+                      />
+                      <div class="routes-card-head-actions">
                         ${
                           this.snapping
                             ? html`<span class="status-token is-warn">SNAPPING</span>`
@@ -3046,16 +3531,6 @@ export class GtbRoutesView extends LitElement {
                                 ? html`<span class="status-token is-warn" data-testid="routes-unsnapped-badge" title="Some off-road segments fell back to straight lines">Off-road</span>`
                                 : null
                         }
-                      </div>
-                      <div class="routes-card-head-actions">
-                        <button
-                          type="button"
-                          class="keycap compact routes-done-btn"
-                          data-testid="btn-exit-edit"
-                          @click=${() => this.#exitEditMode()}
-                        >
-                          Done
-                        </button>
                         <button
                           type="button"
                           class="routes-collapse-btn"
@@ -3073,6 +3548,25 @@ export class GtbRoutesView extends LitElement {
                     </div>
 
             <div class="routes-card-body">
+              <div class="routes-builder-commit-bar">
+                <button
+                  type="button"
+                  class="keycap compact"
+                  data-testid="btn-exit-edit"
+                  @click=${() => this.#exitEditMode()}
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  class="keycap compact primary"
+                  data-testid="btn-route-save"
+                  ?disabled=${pointCount < 2 || this.saving || this.snapping}
+                  @click=${() => this.#saveCurrentRoute()}
+                >
+                  ${this.saving ? 'Saving…' : 'Save'}
+                </button>
+              </div>
               ${this.#renderMapDownloadBanner(false)}
               <div class="routes-builder-switches">
                 <div
@@ -3129,19 +3623,21 @@ export class GtbRoutesView extends LitElement {
                   type="button"
                   class="keycap compact"
                   data-testid="btn-route-undo"
-                  ?disabled=${pointCount === 0}
-                  @click=${() => this.#undoAnchor()}
+                  title="Undo (Ctrl+Z)"
+                  ?disabled=${this.draftHistory.undoStack.length === 0}
+                  @click=${() => this.#undoDraftEdit()}
                 >
                   Undo
                 </button>
                 <button
                   type="button"
                   class="keycap compact"
-                  data-testid="btn-route-clear"
-                  ?disabled=${pointCount === 0 && !this.draft.editingRouteId}
-                  @click=${() => this.#clearBuilder()}
+                  data-testid="btn-route-redo"
+                  title="Redo (Ctrl+Shift+Z)"
+                  ?disabled=${this.draftHistory.redoStack.length === 0}
+                  @click=${() => this.#redoDraftEdit()}
                 >
-                  Clear
+                  Redo
                 </button>
                 <button
                   type="button"
@@ -3159,35 +3655,6 @@ export class GtbRoutesView extends LitElement {
                   @click=${() => this.#toggleRecordingsDrawer()}
                 >
                   From Ride
-                </button>
-              </div>
-
-              <div class="routes-save-row">
-                <input
-                  type="text"
-                  class="route-name-input"
-                  data-testid="input-route-name"
-                  aria-label="Route name"
-                  placeholder="Route name…"
-                  .value=${this.draft.name}
-                  @input=${(/** @type {Event} */ e) => {
-                    const next = setDraftName(
-                      this.draft,
-                      /** @type {HTMLInputElement} */ (e.currentTarget).value,
-                    );
-                    if (next === this.draft) return;
-                    this.#loadSeq += 1;
-                    this.draft = next;
-                  }}
-                />
-                <button
-                  type="button"
-                  class="keycap compact primary"
-                  data-testid="btn-route-save"
-                  ?disabled=${pointCount < 2 || this.saving || this.snapping}
-                  @click=${() => this.#saveCurrentRoute()}
-                >
-                  ${this.saving ? 'Saving…' : this.draft.editingRouteId ? 'Update' : 'Save Route'}
                 </button>
               </div>
 
@@ -3419,31 +3886,67 @@ export class GtbRoutesView extends LitElement {
                                           Cancel
                                         </button>
                                       `
-                                    : html`
-                                        <div class="route-card-actions-main">
-                                          ${
-                                            isActive
-                                              ? html`
-                                                  <button
-                                                    type="button"
-                                                    class="keycap compact danger"
-                                                    data-testid="btn-route-stop-${r.id}"
-                                                    @click=${() => this.#stopRoute()}
-                                                  >
-                                                    Stop
-                                                  </button>
-                                                `
-                                              : html`
-                                                  <button
-                                                    type="button"
-                                                    class="keycap compact primary"
-                                                    data-testid="btn-route-start-${r.id}"
-                                                    @click=${() => this.#startRoute(r)}
-                                                  >
-                                                    Ride
-                                                  </button>
-                                                `
-                                          }
+                                    : this.startChoice?.route.id === r.id
+                                      ? html`
+                                          <div
+                                            class="route-start-choice"
+                                            data-testid="route-start-choice-${r.id}"
+                                          >
+                                            <button
+                                              type="button"
+                                              class="keycap compact primary"
+                                              data-testid="btn-start-nearest"
+                                              @click=${() => this.#startRoute(r, 'nearest')}
+                                            >
+                                              Join Closest · ${formatNextWpDist(this.startChoice.distToNearestM, isImperial)}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              class="keycap compact"
+                                              data-testid="btn-start-from-start"
+                                              @click=${() => this.#startRoute(r, 'start')}
+                                            >
+                                              Route to Start · ${formatNextWpDist(this.startChoice.distToStartM, isImperial)}
+                                            </button>
+                                            <button
+                                              type="button"
+                                              class="route-icon-btn"
+                                              data-testid="btn-start-choice-cancel"
+                                              aria-label="Cancel start choice"
+                                              title="Cancel"
+                                              @click=${() => {
+                                                this.startChoice = null;
+                                              }}
+                                            >
+                                              ×
+                                            </button>
+                                          </div>
+                                        `
+                                      : html`
+                                          <div class="route-card-actions-main">
+                                            ${
+                                              isActive
+                                                ? html`
+                                                    <button
+                                                      type="button"
+                                                      class="keycap compact danger"
+                                                      data-testid="btn-route-stop-${r.id}"
+                                                      @click=${() => this.#stopRoute()}
+                                                    >
+                                                      Stop
+                                                    </button>
+                                                  `
+                                                : html`
+                                                    <button
+                                                      type="button"
+                                                      class="keycap compact primary"
+                                                      data-testid="btn-route-start-${r.id}"
+                                                      @click=${() => this.#onRideRouteClick(r)}
+                                                    >
+                                                      Ride
+                                                    </button>
+                                                  `
+                                            }
                                           <button
                                             type="button"
                                             class="keycap compact ${isEditing ? 'is-selected' : ''}"
