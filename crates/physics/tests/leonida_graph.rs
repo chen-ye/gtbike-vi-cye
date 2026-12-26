@@ -4,7 +4,8 @@
 use std::collections::{HashMap, HashSet};
 
 use gtbikevi_physics::{
-    RoadGraph, RouteAnchor, RouteDefinition, RouteWarningKind, RoutingOptions, ROAD_CLASS_HIGHWAY,
+    BikeKind, RoadClass, RoadGraph, RouteAnchor, RouteDefinition, RouteWarningKind,
+    RoutingOptions, ROAD_CLASS_HIGHWAY,
 };
 
 fn find_node_near(g: &RoadGraph, x: f32, y: f32, max_dist_m: f32) -> Option<usize> {
@@ -271,6 +272,7 @@ fn real_leonida_road_graph_load_and_snap() {
                     false,
                     RoutingOptions {
                         avoid_stunt_jumps: false,
+                        prefer_bike_lanes: false,
                         ..Default::default()
                     },
                 )
@@ -582,4 +584,208 @@ fn real_leonida_audit_saved_routes_read_only() {
             );
         }
     }
+}
+
+fn measure_route_bike_coverage(g: &RoadGraph, route: &gtbikevi_physics::SnappedRoute) -> (f64, f64, f64) {
+    let mut bike_m = 0.0f64;
+    let mut hwy_bike_m = 0.0f64;
+    let mut total_m = 0.0f64;
+    for seg in route.geometry.windows(2) {
+        let a = seg[0];
+        let b = seg[1];
+        let dx = (b.x - a.x) as f64;
+        let dy = (b.y - a.y) as f64;
+        let dz = (b.z - a.z) as f64;
+        let len = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !len.is_finite() || len <= 1e-4 {
+            continue;
+        }
+        total_m += len;
+        let mx = (a.x + b.x) * 0.5;
+        let my = (a.y + b.y) * 0.5;
+        let mz = (a.z + b.z) * 0.5;
+        let cands = g.snap_edge_candidates(mx, my, 12.0, 6);
+        let best = cands
+            .into_iter()
+            .filter(|c| (c.proj_pos[2] - mz).abs() <= 6.0)
+            .min_by(|l, r| l.snap_dist_m.total_cmp(&r.snap_dist_m));
+        if let Some(c) = best {
+            let u = c.u as u32;
+            let v = c.v as u32;
+            if g.edge_bike_kind(u, v).is_some() {
+                bike_m += len;
+                if g.edge_class_typed(u, v) == RoadClass::Highway {
+                    hwy_bike_m += len;
+                }
+            }
+        }
+    }
+    let pct = if total_m > 0.0 {
+        100.0 * bike_m / total_m
+    } else {
+        0.0
+    };
+    (bike_m, hwy_bike_m, pct)
+}
+
+#[test]
+fn real_leonida_prefer_bike_lanes_and_highway_override() {
+    let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) else {
+        return;
+    };
+    let map_dir = std::path::PathBuf::from(home)
+        .join(".config")
+        .join("gtbikevi")
+        .join("leonida-map");
+    if !map_dir.join("road-graph.json").exists() {
+        return;
+    }
+    let g = RoadGraph::load_from_dir(&map_dir).expect("leonida road graph must load");
+    if !g.has_bike_meta() {
+        return;
+    }
+
+    // 1. Real Leonida expressway/highway edge with bit 23 bike lane (bda=1 && bit 23):
+    //    Nodes around (-914.3, -1600.7) -> (-1166.2, -1499.5).
+    let hw_bike_anchors = [
+        RouteAnchor { x: -921.6, y: -1598.5, z: None, name: Some("HwyBikeA".into()) },
+        RouteAnchor { x: -1154.8, y: -1514.6, z: None, name: Some("HwyBikeB".into()) },
+    ];
+    let hw_node_a = find_node_near(&g, -921.6, -1598.5, 2.0).expect("hwy bike node A");
+    let hw_node_b = find_node_near(&g, -950.4, -1589.1, 2.0).expect("hwy bike node B");
+    assert_eq!(g.edge_class_typed(hw_node_a as u32, hw_node_b as u32), RoadClass::Highway);
+    assert_eq!(g.edge_bike_kind(hw_node_a as u32, hw_node_b as u32), Some(BikeKind::BikeLane));
+
+    let avoid_hw_bike = g
+        .snap_route_with_options(
+            &hw_bike_anchors,
+            false,
+            RoutingOptions {
+                highway_penalty: 4.0,
+                prefer_bike_lanes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let avoid_hw_nobike = g
+        .snap_route_with_options(
+            &hw_bike_anchors,
+            false,
+            RoutingOptions {
+                highway_penalty: 4.0,
+                prefer_bike_lanes: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let (hb_m, hb_hwy_m, hb_pct) = measure_route_bike_coverage(&g, &avoid_hw_bike);
+    let (hn_m, hn_hwy_m, hn_pct) = measure_route_bike_coverage(&g, &avoid_hw_nobike);
+    eprintln!(
+        "Hwy+BikeLane corridor (avoid_highways=4.0): prefer=true dist={:.1}m hwy={:.1}m bike={:.1}m (hwy_bike={:.1}m, {hb_pct:.1}%) | prefer=false dist={:.1}m hwy={:.1}m bike={:.1}m (hwy_bike={:.1}m, {hn_pct:.1}%)",
+        avoid_hw_bike.total_distance_m,
+        avoid_hw_bike.surface.highway_m,
+        hb_m,
+        hb_hwy_m,
+        avoid_hw_nobike.total_distance_m,
+        avoid_hw_nobike.surface.highway_m,
+        hn_m,
+        hn_hwy_m,
+    );
+    assert!(avoid_hw_bike.snapped_to_graph);
+    assert!(hb_hwy_m > 100.0, "expected real highway bike-lane override to keep highway bike corridor");
+
+    // 2. Real Leonida corridors comparing prefer_bike_lanes=true vs false.
+    let corridors = [
+        ("Vice Beach (1502,1381->1341,2575)", 1502.0f32, 1381.0f32, 1341.0f32, 2575.0f32, true),
+        ("Vice Beach (1881,1424->1540,115)", 1881.0, 1424.0, 1540.0, 115.0, true),
+        ("Downtown (-592,1290->488,-445)", -592.0, 1290.0, 488.0, -445.0, true),
+        ("Keys (-2744,-6273->-5209,-7269)", -2744.0, -6273.0, -5209.0, -7269.0, true),
+        ("Permit Keys (avoid derelict)", -6104.0, -6970.0, -5166.0, -7342.0, false),
+        ("Abismo Key (avoid derelict)", -4087.0, -7214.0, -3361.0, -6791.0, false),
+    ];
+
+    for (name, ax, ay, bx, by, expect_shift) in corridors {
+        let anchors = [
+            RouteAnchor { x: ax, y: ay, z: None, name: Some("A".into()) },
+            RouteAnchor { x: bx, y: by, z: None, name: Some("B".into()) },
+        ];
+        let on = g
+            .snap_route_with_options(&anchors, false, RoutingOptions::default())
+            .unwrap();
+        let off = g
+            .snap_route_with_options(
+                &anchors,
+                false,
+                RoutingOptions {
+                    prefer_bike_lanes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let (on_bike_m, _, on_pct) = measure_route_bike_coverage(&g, &on);
+        let (off_bike_m, _, off_pct) = measure_route_bike_coverage(&g, &off);
+        let detour_ratio = on.total_distance_m / off.total_distance_m.max(1.0);
+        let on_derelict = on
+            .warnings
+            .iter()
+            .filter(|w| w.kind == RouteWarningKind::DerelictBridgeGap)
+            .count();
+        eprintln!(
+            "{name}: off={:.1}m bike={:.1}m ({off_pct:.1}%) hwy={:.0}m | on={:.1}m bike={:.1}m ({on_pct:.1}%) hwy={:.0}m | ratio={detour_ratio:.3}x derelict={on_derelict}",
+            off.total_distance_m,
+            off_bike_m,
+            off.surface.highway_m,
+            on.total_distance_m,
+            on_bike_m,
+            on.surface.highway_m,
+        );
+        assert!(on.snapped_to_graph && off.snapped_to_graph);
+        assert!(
+            on_bike_m + 1.0 >= off_bike_m,
+            "{name}: prefer_bike_lanes=true reduced bike coverage ({on_bike_m:.1}m < {off_bike_m:.1}m)"
+        );
+        if expect_shift {
+            assert!(
+                on_bike_m > off_bike_m + 100.0,
+                "{name}: expected prefer_bike_lanes=true to increase bike coverage ({on_bike_m:.1}m vs {off_bike_m:.1}m)"
+            );
+        }
+        assert!(
+            detour_ratio <= 1.25 + 1e-2,
+            "{name}: admissible 1.25x penalty exceeded bound (ratio={detour_ratio:.3}x)"
+        );
+        if name.contains("avoid derelict") {
+            assert_eq!(on_derelict, 0, "{name}: must keep 0 derelict warnings");
+        }
+    }
+
+    // 3. Abismo Key bonus check: with avoid_stunt_jumps=false, prefer_bike_lanes=true still favors
+    //    the intact 850.7 m 100% bike-lane bridge over the 840.4 m derelict span (840.4 * 1.25 > 850.7).
+    let abismo_anchors = [
+        RouteAnchor { x: -4087.0, y: -7214.0, z: None, name: Some("A".into()) },
+        RouteAnchor { x: -3361.0, y: -6791.0, z: None, name: Some("B".into()) },
+    ];
+    let abismo_allow_with_bike = g
+        .snap_route_with_options(
+            &abismo_anchors,
+            false,
+            RoutingOptions {
+                avoid_stunt_jumps: false,
+                prefer_bike_lanes: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let abismo_derelict = abismo_allow_with_bike
+        .warnings
+        .iter()
+        .filter(|w| w.kind == RouteWarningKind::DerelictBridgeGap)
+        .count();
+    let (ab_bike_m, _, ab_pct) = measure_route_bike_coverage(&g, &abismo_allow_with_bike);
+    eprintln!(
+        "Abismo Key (avoid_stunt_jumps=false, prefer_bike_lanes=true): dist={:.1}m bike={ab_bike_m:.1}m ({ab_pct:.1}%) derelict={abismo_derelict}",
+        abismo_allow_with_bike.total_distance_m
+    );
+    assert_eq!(abismo_derelict, 0);
+    assert!(ab_pct > 95.0);
 }

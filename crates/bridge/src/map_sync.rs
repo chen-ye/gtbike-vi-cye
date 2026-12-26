@@ -429,16 +429,86 @@ fn sync_shields_best_effort(dir: &Path, report: &mut SyncReport) {
     }
 }
 
-fn has_road_meta_v2(path: &Path) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RoadMetaStatus {
+    MissingOrLegacy,
+    V2Other,
+    V2LocalRpf,
+}
+
+fn inspect_road_meta(path: &Path) -> RoadMetaStatus {
     #[derive(Deserialize)]
-    struct MetaVersionOnly {
+    struct MetaHeader {
         version: u32,
+        #[serde(default)]
+        source_kind: Option<String>,
     }
     let Ok(file) = fs::File::open(path) else {
-        return false;
+        return RoadMetaStatus::MissingOrLegacy;
     };
-    serde_json::from_reader::<_, MetaVersionOnly>(std::io::BufReader::new(file))
-        .is_ok_and(|m| m.version == gtbikevi_physics::ROAD_META_VERSION)
+    match serde_json::from_reader::<_, MetaHeader>(std::io::BufReader::new(file)) {
+        Ok(m) if m.version == gtbikevi_physics::ROAD_META_VERSION => {
+            if matches!(m.source_kind.as_deref(), Some("local" | "local_rpf")) {
+                RoadMetaStatus::V2LocalRpf
+            } else {
+                RoadMetaStatus::V2Other
+            }
+        }
+        _ => RoadMetaStatus::MissingOrLegacy,
+    }
+}
+
+fn check_remote_fallback_allowed(
+    remote_only: bool,
+    existing_local_rpf: bool,
+    need_remote_road_files: bool,
+    local_failure: Option<&str>,
+) -> anyhow::Result<()> {
+    if remote_only || !existing_local_rpf || !need_remote_road_files {
+        return Ok(());
+    }
+    match local_failure {
+        Some(err) => bail!(
+            "local road network rebuild failed ({err}); refusing to overwrite existing local_rpf road graph with GTAVIMap (pass --remote-only to replace it)"
+        ),
+        None => bail!(
+            "local GTA VI files or vicerpf are unavailable; refusing to overwrite existing local_rpf road graph with GTAVIMap (pass --remote-only to replace it)"
+        ),
+    }
+}
+
+fn download_asset_with<F>(
+    dir: &Path,
+    local_name: &str,
+    url: &str,
+    remote_only: bool,
+    download: F,
+) -> anyhow::Result<usize>
+where
+    F: FnOnce(&str, &Path) -> anyhow::Result<usize>,
+{
+    let dest = dir.join(local_name);
+    let size = download(url, &dest)?;
+    if remote_only && local_name == ROAD_GRAPH_FILE {
+        let meta_path = dir.join(ROAD_META_FILE);
+        match fs::remove_file(&meta_path) {
+            Ok(()) => {
+                eprintln!(
+                    "[MAP] Removed stale {ROAD_META_FILE} after replacing {ROAD_GRAPH_FILE} from GTAVIMap"
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to remove stale {} after remote sync",
+                        meta_path.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(size)
 }
 
 /// Sync Leonida map assets into `dir`, optionally forcing remote GTAVIMap downloads only.
@@ -451,13 +521,16 @@ pub fn sync_map_cache_with_options(
         .with_context(|| format!("failed to create map directory {}", dir.display()))?;
 
     let mut report = SyncReport::default();
+    let meta_status = inspect_road_meta(&dir.join(ROAD_META_FILE));
+    let existing_local_rpf = meta_status == RoadMetaStatus::V2LocalRpf;
     let mut need_graph = force || !dir.join(ROAD_GRAPH_FILE).is_file();
     let mut need_shapes = force || !dir.join(ROAD_SHAPES_FILE).is_file();
-    let need_meta_v2 = force || !has_road_meta_v2(&dir.join(ROAD_META_FILE));
+    let need_meta_v2 = force || meta_status == RoadMetaStatus::MissingOrLegacy;
     let need_regions = force || !dir.join(REGIONS_FILE).is_file();
     let need_tile_versions = force || !dir.join(TILE_VERSIONS_FILE).is_file();
 
     let mut downloads: Vec<(&'static str, String)> = Vec::new();
+    let mut local_failure: Option<String> = None;
 
     if !remote_only && (need_graph || need_shapes || need_meta_v2) {
         let sources = crate::road_builder::detect_local_build_sources(None, None);
@@ -483,13 +556,24 @@ pub fn sync_map_cache_with_options(
                     need_shapes = false;
                 }
                 Err(err) => {
-                    eprintln!(
-                        "[MAP] Warning: local road network build failed ({err}); falling back to GTAVIMap where needed."
-                    );
+                    let msg = err.to_string();
+                    if !existing_local_rpf {
+                        eprintln!(
+                            "[MAP] Warning: local road network build failed ({msg}); falling back to GTAVIMap where needed."
+                        );
+                    }
+                    local_failure = Some(msg);
                 }
             }
         }
     }
+
+    check_remote_fallback_allowed(
+        remote_only,
+        existing_local_rpf,
+        need_graph || need_shapes,
+        local_failure.as_deref(),
+    )?;
 
     if need_graph || need_shapes {
         let index_url = format!("{GTAVIMAP_BASE_URL}/");
@@ -542,9 +626,8 @@ pub fn sync_map_cache_with_options(
     }
 
     for (local_name, url) in downloads {
-        let dest = dir.join(local_name);
         eprintln!("[MAP] Downloading {local_name} from {url}");
-        let size = curl_download_json(&url, &dest)?;
+        let size = download_asset_with(dir, local_name, &url, remote_only, curl_download_json)?;
         eprintln!("[MAP] Saved {local_name} ({size} B)");
         report.downloaded.push(local_name.to_string());
     }
@@ -737,5 +820,131 @@ mod tests {
                 y: 0.0,
             }
         );
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "gtbikevi-map-sync-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .expect("clock")
+                    .as_nanos()
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            Self(path)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn inspect_road_meta_classifies_local_other_and_legacy() {
+        let tmp = TempDir::new("inspect-meta");
+        let meta = tmp.0.join(ROAD_META_FILE);
+
+        assert_eq!(inspect_road_meta(&meta), RoadMetaStatus::MissingOrLegacy);
+
+        fs::write(&meta, "{bad json").unwrap();
+        assert_eq!(inspect_road_meta(&meta), RoadMetaStatus::MissingOrLegacy);
+
+        fs::write(&meta, r#"{"version":1,"source_kind":"local"}"#).unwrap();
+        assert_eq!(inspect_road_meta(&meta), RoadMetaStatus::MissingOrLegacy);
+
+        fs::write(&meta, r#"{"version":2,"source_kind":"gtavimap"}"#).unwrap();
+        assert_eq!(inspect_road_meta(&meta), RoadMetaStatus::V2Other);
+
+        fs::write(&meta, r#"{"version":2}"#).unwrap();
+        assert_eq!(inspect_road_meta(&meta), RoadMetaStatus::V2Other);
+
+        fs::write(&meta, r#"{"version":2,"source_kind":null}"#).unwrap();
+        assert_eq!(inspect_road_meta(&meta), RoadMetaStatus::V2Other);
+
+        fs::write(&meta, r#"{"version":2,"source_kind":"local"}"#).unwrap();
+        assert_eq!(inspect_road_meta(&meta), RoadMetaStatus::V2LocalRpf);
+
+        fs::write(&meta, r#"{"version":2,"source_kind":"local_rpf"}"#).unwrap();
+        assert_eq!(inspect_road_meta(&meta), RoadMetaStatus::V2LocalRpf);
+    }
+
+    #[test]
+    fn check_remote_fallback_protects_existing_local_rpf() {
+        let err_unavail = check_remote_fallback_allowed(false, true, true, None)
+            .expect_err("auto must refuse GTAVIMap overwrite when local build unavailable");
+        let msg_unavail = err_unavail.to_string();
+        assert!(msg_unavail.contains("local_rpf"), "{msg_unavail}");
+        assert!(msg_unavail.contains("--remote-only"), "{msg_unavail}");
+
+        let err_failed = check_remote_fallback_allowed(false, true, true, Some("vicerpf exited 1"))
+            .expect_err("auto must refuse GTAVIMap overwrite when local build fails");
+        let msg_failed = err_failed.to_string();
+        assert!(msg_failed.contains("vicerpf exited 1"), "{msg_failed}");
+        assert!(msg_failed.contains("--remote-only"), "{msg_failed}");
+
+        assert!(check_remote_fallback_allowed(false, true, false, None).is_ok());
+        assert!(check_remote_fallback_allowed(false, true, false, Some("ignored")).is_ok());
+        assert!(check_remote_fallback_allowed(false, false, true, None).is_ok());
+        assert!(check_remote_fallback_allowed(false, false, true, Some("build failed")).is_ok());
+        assert!(check_remote_fallback_allowed(true, true, true, None).is_ok());
+    }
+
+    #[test]
+    fn download_asset_with_cleans_stale_road_meta_only_on_remote_graph_success() {
+        let tmp = TempDir::new("download-cleanup");
+        let meta = tmp.0.join(ROAD_META_FILE);
+        let graph = tmp.0.join(ROAD_GRAPH_FILE);
+        let orig_meta = r#"{"version":2,"source_kind":"local"}"#;
+        fs::write(&meta, orig_meta).unwrap();
+        fs::write(&graph, r#"{"regions":{"main":{}}}"#).unwrap();
+
+        // Failed remote_only graph download must leave stale road-meta.json untouched.
+        let err = download_asset_with(&tmp.0, ROAD_GRAPH_FILE, "http://example/g.json", true, |_, _| {
+            bail!("simulated network failure")
+        });
+        assert!(err.is_err());
+        assert_eq!(fs::read_to_string(&meta).unwrap(), orig_meta);
+
+        // Successful shapes download under remote_only must not remove road-meta.json.
+        let size = download_asset_with(&tmp.0, ROAD_SHAPES_FILE, "http://example/s.json", true, |_, dest| {
+            fs::write(dest, "{}")?;
+            Ok(2)
+        })
+        .unwrap();
+        assert_eq!(size, 2);
+        assert!(meta.is_file());
+
+        // Non-remote_only graph download must not remove road-meta.json.
+        download_asset_with(&tmp.0, ROAD_GRAPH_FILE, "http://example/g.json", false, |_, dest| {
+            fs::write(dest, r#"{"regions":{}}"#)?;
+            Ok(14)
+        })
+        .unwrap();
+        assert!(meta.is_file());
+
+        // Successful remote_only graph download removes stale road-meta.json after writing graph.
+        download_asset_with(&tmp.0, ROAD_GRAPH_FILE, "http://example/g.json", true, |_, dest| {
+            fs::write(dest, r#"{"regions":{"remote":{}}}"#)?;
+            Ok(24)
+        })
+        .unwrap();
+        assert!(!meta.exists());
+        assert_eq!(
+            fs::read_to_string(&graph).unwrap(),
+            r#"{"regions":{"remote":{}}}"#
+        );
+
+        // Succeeds cleanly when road-meta.json is already absent.
+        download_asset_with(&tmp.0, ROAD_GRAPH_FILE, "http://example/g.json", true, |_, dest| {
+            fs::write(dest, "{}")?;
+            Ok(2)
+        })
+        .unwrap();
     }
 }

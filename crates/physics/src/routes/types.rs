@@ -41,6 +41,7 @@ pub(super) const ANCHOR_WP_DEDUP_M: f32 = 2.0;
 pub const DEFAULT_PROFILE_SAMPLES: usize = 24;
 pub(super) const RAIL_EDGE_PENALTY: f32 = 10.0;
 pub(super) const DERELICT_SPAN_PENALTY: f32 = 50.0;
+pub(super) const NON_BIKE_LANE_PENALTY: f32 = 1.25;
 pub(super) const DERELICT_SNAP_BIAS_M: f64 = 25.0;
 pub(super) const DERELICT_NEARBY_INTACT_M: f64 = 40.0;
 pub(super) const STUNT_JUMP_WARN_RADIUS_M: f64 = 25.0;
@@ -487,6 +488,8 @@ pub struct RoutingOptions {
     pub uturn_penalty_m: f64,
     #[serde(default = "default_true")]
     pub avoid_stunt_jumps: bool,
+    #[serde(default = "default_true")]
+    pub prefer_bike_lanes: bool,
 }
 
 impl Default for RoutingOptions {
@@ -499,6 +502,7 @@ impl Default for RoutingOptions {
             backtrack_penalty: DEFAULT_BACKTRACK_PENALTY,
             uturn_penalty_m: DEFAULT_UTURN_PENALTY_M,
             avoid_stunt_jumps: true,
+            prefer_bike_lanes: true,
         }
     }
 }
@@ -534,6 +538,7 @@ impl RoutingOptions {
                 500.0,
             ),
             avoid_stunt_jumps: self.avoid_stunt_jumps,
+            prefer_bike_lanes: self.prefer_bike_lanes,
         }
     }
 

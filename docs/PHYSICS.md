@@ -191,7 +191,7 @@ Each in-game bicycle (or physics variant sharing a base `spawn_model`) maps to a
 
 ## Coasting and braking
 
-Sources: `crates/physics/src/trainer.rs`, `crates/plugin/src/lib.rs`.
+Sources: `crates/physics/src/trainer.rs`, `crates/plugin/src/autopilot.rs`.
 
 ### Zero-effort auto-brake
 
@@ -220,8 +220,8 @@ $$C_{rr,\text{eff}} = \text{base\_crr} + \text{BRAKING\_CRR\_SCALE} \cdot 10.0 \
   - Stopped on flat ground (`|smoothed_grade| <= 1.5%`): releases brake.
 - **`road_follower` and manual steering (`!in_air`):**
   - Explicit brake (`cmd.brake > 0.05`): applies `cmd.brake.clamp(0.15, 1.0)`.
-  - Zero-effort slowdown (`cmd.power_w <= 1.0 && cmd.cadence_rpm <= 1.0 && actual_speed > cmd.target_speed_mps + 0.5`): applies `((actual_speed - cmd.target_speed_mps - 0.35) * 0.45).clamp(0.15, 0.90)`.
-  - Otherwise, if `(cmd.cadence_rpm > 0.0 || cmd.power_w > 5.0) && applied_speed > 0.1`, applies `VH_PEDAL_GAS` (`0`) at `0.4` for `60 ms` to drive the pedaling animation.
+  - Zero-effort slowdown (`cmd.power_w <= 1.0 && cmd.cadence_rpm <= 1.0 && actual_speed > coast_ceil`, where `coast_ceil = target_speed_mps + max(0.2 * target_speed_mps, 0.5)`): applies `((actual_speed - coast_ceil) * 0.45).clamp(0.0, 0.90)` (smooth ramp from `0.0` above the `20%` / `0.5 m/s` margin, with no step jump).
+  - Otherwise, if `cmd.cadence_rpm > 5.0 && applied_speed > 0.1`, applies `VH_PEDAL_GAS` (`0`) at `0.4` for `60 ms` to drive the pedaling animation; if `cmd.cadence_rpm <= 5.0 && applied_speed > 0.1`, sends `VH_PEDAL_GAS` at `0.0` to release pedaling during flywheel spindown or coasting.
 
 ## Smart-trainer FTMS feedback and safety
 
@@ -271,7 +271,7 @@ Physical trainers never hold stale or mocked climbs:
 
 ## In-game speed and steering controllers
 
-Sources: `crates/plugin/src/lib.rs`, `crates/physics/src/sterzo.rs`, `crates/bridge/src/ble_sterzo.rs`, `crates/bridge/src/vicehook_pipe.rs`.
+Sources: `crates/plugin/src/autopilot.rs`, `crates/plugin/src/lib.rs`, `crates/physics/src/sterzo.rs`, `crates/bridge/src/ble_sterzo.rs`, `crates/bridge/src/vicehook_pipe.rs`.
 
 The plugin applies active vehicle control only when `override_enabled && on_bike && (cmd.flags & cmd_flags::ACTIVE) != 0` and the latest `CommandPacket` is at most `1000 ms` old. While active, it enforces `SET_ENTITY_INVINCIBLE(me, true)`, `SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE(me, 1)`, and `CLEAR_PLAYER_WANTED_LEVEL(me)`.
 
@@ -345,13 +345,13 @@ Selected when autopilot is enabled without `AUTO_NATIVE_AI` and `target_speed_mp
 
 - **Sterzo override:** When `STERZO_OK && NATIVE_STEER` and `|cmd.steer_norm| > 0.08` (`> 8%`), the plugin bypasses road probing and writes `VEHICLE::SET_VEHICLE_STEER_BIAS(veh, (-cmd.steer_norm).clamp(-1.0, 1.0))`.
 - **10 Hz node probing (`pick_autopilot_target`, `100 ms` interval):**
-  - Lookahead distance: `(max(target_speed_mps, actual_speed) * 2.0).clamp(14.0, 30.0)` m.
+  - Lookahead distance (`compute_lookahead_m`): base `(max(target_speed_mps, actual_speed) * 2.0).clamp(14.0, 30.0)` m, scaled down linearly for `|auto_steer| > 0.15` by `1.0 - 0.55 * clamp((|auto_steer| - 0.15) / 0.85, 0.0, 1.0)` (down to `0.45×` at full lock), clamped to `[10.0, 30.0]` m so Stage 1 (`0.9×`) and Stage 2 (`0.85×`) probes stay above the `4.5 m` node floor.
   - Stage 1 probes five forward rays: `0 rad` and `±0.42 rad` at `lookahead`, plus `±0.84 rad` at `0.9 * lookahead`.
   - Stage 2 probes `±1.26 rad` at `0.85 * lookahead` if Stage 1 finds no valid node or if an active waypoint lies `> 0.85 rad` off the current heading.
   - Valid nodes must be `4.5..=65.0 m` away horizontally, within `±8.0 m` vertically, with forward dot product `>= 0.15`.
   - Candidate score sums directional alignment (`fwd_dot` alone in free roam, or `1.2 * wp_dot + 0.45 * fwd_dot` when a waypoint is `> 18.0 m` away), straight-ray bonus (`+0.22` free roam / `+0.15` waypoint), lane-direction bonus (`+0.25` when raw road heading dot product `> 0.30`), and continuity bonus (`+0.30 * max(dot(to_node, prev_dir), 0)`).
   - Off-road recovery probes `[pos, +45 m fwd, +45 m left, +45 m right, +80 m fwd]` (accepting `3.0..=95.0 m` horizontal, `±12.0 m` vertical) and selects the closest road node. If no road nodes exist, it falls back directly to the active waypoint.
-- **Steering smoothing:** Heading error blends `0.75 * bearing_err + 0.25 * road_heading_err` when distance to target is `< 22.0 m` (pure bearing error beyond `22.0 m`), divided by `steer_denom = 0.72 + min(target_speed_mps * 0.045, 0.45)`. The output smooths via `0.78 * auto_steer + 0.22 * desired_steer` with a per-frame slew limit of `±0.055`, then writes `VEHICLE::SET_VEHICLE_STEER_BIAS`.
+- **Steering smoothing (`step_auto_steer`):** Heading error blends `0.75 * bearing_err + 0.25 * road_heading_err` when distance to target is `< 22.0 m` (pure bearing error beyond `22.0 m`), divided by `steer_denom = 0.72 + min(target_speed_mps * 0.045, 0.45)`. With `dt` clamped to `[0.001, 0.1]` s and `frames = dt / (1 / 60)`, the output blends with `alpha = 1.0 - 0.78^frames` (exact `0.22` at `60 Hz`) and rate-clamps `delta` to `±0.055 * frames` (exact `±0.055` at `60 Hz`, `3.30/s`), then writes `VEHICLE::SET_VEHICLE_STEER_BIAS`.
 - **Corner speed cap:** When `|auto_steer| > 0.45`, the plugin limits target speed to:
   $$\text{turn\_cap} = \max\!\left(11.0 - (|\text{auto\_steer}| - 0.45) \cdot 9.0,\ 5.5\right)\text{ m/s}$$
   and writes `min(target_speed_mps, turn_cap)` directly via `VEHICLE::SET_VEHICLE_FORWARD_SPEED(veh, applied_speed, false)` when `!in_air`.

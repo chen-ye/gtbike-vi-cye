@@ -21,6 +21,18 @@ pub const AI_CRUISE_MPS: f32 = 20.0;
 
 const ROUTE_SNAP_MAX_DIST_M: f32 = 1.5;
 const ROUTE_SNAP_TTL: Duration = Duration::from_millis(500);
+const DT_REF_60HZ: f32 = 1.0 / 60.0;
+const STEER_DT_MIN_S: f32 = 0.001;
+const STEER_DT_MAX_S: f32 = 0.1;
+const STEER_KEEP_60HZ: f32 = 0.78;
+const STEER_MAX_DELTA_60HZ: f32 = 0.055;
+const LOOKAHEAD_MIN_M: f32 = 10.0;
+const LOOKAHEAD_STRAIGHT_MIN_M: f32 = 14.0;
+const LOOKAHEAD_MAX_M: f32 = 30.0;
+const LOOKAHEAD_CURVATURE_DEADZONE: f32 = 0.15;
+const LOOKAHEAD_CURVATURE_SHRINK: f32 = 0.55;
+const COAST_MARGIN_FRAC: f32 = 0.2;
+const COAST_MARGIN_MIN_MPS: f32 = 0.5;
 const COM_ASSIST_VEL_ALIGN_MIN_MPS: f32 = 2.0;
 const COM_ASSIST_YAW_FULL_RAD_S: f32 = 0.05;
 const COM_ASSIST_YAW_ZERO_RAD_S: f32 = 0.12;
@@ -124,6 +136,7 @@ pub struct RoadFollowerState {
     pub auto_target: Option<AutoTarget>,
     pub auto_steer: f32,
     pub last_auto_probe: Instant,
+    pub last_steer_at: Instant,
 }
 
 impl RoadFollowerState {
@@ -132,6 +145,7 @@ impl RoadFollowerState {
             auto_target: None,
             auto_steer: 0.0,
             last_auto_probe: now - Duration::from_secs(1),
+            last_steer_at: now - Duration::from_secs_f32(DT_REF_60HZ),
         }
     }
 }
@@ -339,15 +353,16 @@ pub fn compute_speed_control(inp: &SpeedControlInput) -> SpeedControlDecision {
         inp.target_speed_mps
     };
     let forward_speed_mps = (!inp.in_air).then_some(applied_speed);
-    let zero_effort_braking = inp.power_w <= 1.0
-        && inp.cadence_rpm <= 1.0
-        && inp.actual_speed_mps > inp.target_speed_mps + 0.5;
+    let coast_margin = (COAST_MARGIN_FRAC * inp.target_speed_mps).max(COAST_MARGIN_MIN_MPS);
+    let coast_ceil = inp.target_speed_mps + coast_margin;
+    let zero_effort_braking =
+        inp.power_w <= 1.0 && inp.cadence_rpm <= 1.0 && inp.actual_speed_mps > coast_ceil;
     let (pedal_brake, pedal_gas) = if inp.brake > 0.05 || zero_effort_braking {
         let brk = (!inp.in_air).then(|| {
             if inp.brake > 0.05 {
                 inp.brake.clamp(0.15, 1.0)
             } else {
-                ((inp.actual_speed_mps - inp.target_speed_mps - 0.35) * 0.45).clamp(0.15, 0.90)
+                ((inp.actual_speed_mps - coast_ceil) * 0.45).clamp(0.0, 0.90)
             }
         });
         (brk, None)
@@ -443,15 +458,60 @@ fn align_road_dir(rhdg: f32, fwd: (f32, f32)) -> (f32, f32) {
     }
 }
 
+/// Compute road-node probe lookahead distance in meters, modestly shrinking into sharp bends.
+pub fn compute_lookahead_m(speed_mps: f32, abs_steer: f32) -> f32 {
+    let speed = if speed_mps.is_finite() {
+        speed_mps.max(0.0)
+    } else {
+        0.0
+    };
+    let base = (speed * 2.0).clamp(LOOKAHEAD_STRAIGHT_MIN_M, LOOKAHEAD_MAX_M);
+    let steer_mag = if abs_steer.is_finite() {
+        abs_steer.abs().clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let curve = ((steer_mag - LOOKAHEAD_CURVATURE_DEADZONE)
+        / (1.0 - LOOKAHEAD_CURVATURE_DEADZONE))
+        .clamp(0.0, 1.0);
+    let scale = 1.0 - LOOKAHEAD_CURVATURE_SHRINK * curve;
+    (base * scale).clamp(LOOKAHEAD_MIN_M, LOOKAHEAD_MAX_M)
+}
+
+/// Advance road-follower steering with `dt`-normalized IIR blend and slew clamp (`60 Hz` parity).
+pub fn step_auto_steer(current_steer: f32, desired_steer: f32, dt_s: f32) -> f32 {
+    let dt = if dt_s.is_finite() {
+        dt_s.clamp(STEER_DT_MIN_S, STEER_DT_MAX_S)
+    } else {
+        DT_REF_60HZ
+    };
+    let frames = dt / DT_REF_60HZ;
+    let alpha = 1.0 - STEER_KEEP_60HZ.powf(frames);
+    let max_delta = STEER_MAX_DELTA_60HZ * frames;
+    let cur = if current_steer.is_finite() {
+        current_steer.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let des = if desired_steer.is_finite() {
+        desired_steer.clamp(-1.0, 1.0)
+    } else {
+        cur
+    };
+    let delta = ((des - cur) * alpha).clamp(-max_delta, max_delta);
+    (cur + delta).clamp(-1.0, 1.0)
+}
+
 fn pick_autopilot_target(
     pos: Vector3,
     fwd: (f32, f32),
     speed_mps: f32,
+    abs_steer: f32,
     waypoint: Option<(f32, f32)>,
     prev_dir: Option<(f32, f32)>,
 ) -> Option<AutoTarget> {
     let (px, py, pz) = (pos.x, pos.y, pos.z);
-    let lookahead = (speed_mps * 2.0).clamp(14.0, 30.0);
+    let lookahead = compute_lookahead_m(speed_mps, abs_steer);
     let wp_dir = waypoint.and_then(|(wx, wy)| {
         let d = (wx - px).hypot(wy - py);
         if d > 18.0 {
@@ -868,6 +928,7 @@ impl AutopilotController {
                         pos,
                         fwd,
                         cmd.target_speed_mps.max(frame.actual_speed_mps),
+                        rf.auto_steer.abs(),
                         wp,
                         prev_dir,
                     );
@@ -899,9 +960,9 @@ impl AutopilotController {
                     (0.0, 0.0)
                 };
 
-                let blended = rf.auto_steer * 0.78 + desired_steer * 0.22;
-                let delta = (blended - rf.auto_steer).clamp(-0.055, 0.055);
-                rf.auto_steer = (rf.auto_steer + delta).clamp(-1.0, 1.0);
+                let dt_steer = frame.now.duration_since(rf.last_steer_at).as_secs_f32();
+                rf.last_steer_at = frame.now;
+                rf.auto_steer = step_auto_steer(rf.auto_steer, desired_steer, dt_steer);
                 VEHICLE::SET_VEHICLE_STEER_BIAS(frame.veh, rf.auto_steer);
                 self.applied_steer_bias = true;
                 steer_applied_this_frame = true;
@@ -1195,14 +1256,14 @@ mod tests {
         assert_eq!(dec.pedal_gas, Some(0.4));
         assert!(dec.pedal_brake.is_none());
 
-        // Zero-effort overspeed triggers proportional brake.
+        // Zero-effort overspeed triggers proportional brake above the 20% / 0.5 m/s coast margin.
         inp.auto_steer = 0.0;
         inp.power_w = 0.0;
         inp.cadence_rpm = 0.0;
-        inp.target_speed_mps = 6.0;
-        inp.actual_speed_mps = 8.0;
+        inp.target_speed_mps = 6.0; // coast_ceil = 7.2
+        inp.actual_speed_mps = 8.0; // excess = 0.8 -> 0.8 * 0.45 = 0.36
         let dec = compute_speed_control(&inp);
-        assert!(dec.pedal_brake.unwrap() > 0.5);
+        assert!((dec.pedal_brake.unwrap() - 0.36).abs() < 1e-4);
         assert!(dec.pedal_gas.is_none());
 
         // Flywheel spindown (power > 5 W but cadence <= 5 RPM) explicitly releases ACT_GAS to 0.0.
@@ -1323,6 +1384,105 @@ mod tests {
         assert!(u.z.abs() < 1e-5);
         assert!(unit_vec3(Vector3::new(0.0, 0.0, 0.0)).is_none());
         assert!(unit_vec3(Vector3::new(f32::NAN, 1.0, 0.0)).is_none());
+    }
+
+    #[test]
+    fn road_follower_lookahead_scales_with_curvature_and_holds_floor() {
+        // Straight / small corrections preserve exact (speed * 2.0).clamp(14.0, 30.0) behavior.
+        assert!((compute_lookahead_m(5.0, 0.0) - 14.0).abs() < 1e-5);
+        assert!((compute_lookahead_m(10.0, 0.15) - 20.0).abs() < 1e-5);
+        assert!((compute_lookahead_m(18.0, 0.0) - 30.0).abs() < 1e-5);
+
+        // High curvature shrinks smoothly toward 10.0-13.5 m without dropping below 10.0 m.
+        let mid = compute_lookahead_m(15.0, 0.575);
+        assert!((mid - 21.75).abs() < 1e-4);
+        assert!((compute_lookahead_m(15.0, 1.0) - 13.5).abs() < 1e-4);
+        assert!((compute_lookahead_m(10.0, 1.0) - 10.0).abs() < 1e-4);
+        assert!((compute_lookahead_m(5.0, 1.0) - 10.0).abs() < 1e-4);
+        assert!(compute_lookahead_m(5.0, -1.0) >= 10.0);
+
+        // Non-finite inputs fall back safely.
+        assert!((compute_lookahead_m(f32::NAN, f32::NAN) - 14.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn road_follower_steer_dt_parity_and_frame_rate_invariance() {
+        // Exact 60 Hz parity with legacy 0.78/0.22 blend and +-0.055 slew clamp.
+        let s1 = step_auto_steer(0.0, 0.2, DT_REF_60HZ);
+        assert!((s1 - 0.044).abs() < 1e-6);
+        let s_clamped = step_auto_steer(0.0, 1.0, DT_REF_60HZ);
+        assert!((s_clamped - 0.055).abs() < 1e-6);
+        let s_neg_clamped = step_auto_steer(0.0, -1.0, DT_REF_60HZ);
+        assert!((s_neg_clamped + 0.055).abs() < 1e-6);
+
+        // Unsaturated IIR convergence matches across 30/60/120/240 Hz over 0.5 s.
+        let simulate = |hz: usize, desired: f32, seconds: f32| {
+            let dt = 1.0 / hz as f32;
+            let steps = (seconds * hz as f32).round() as usize;
+            let mut steer = 0.0_f32;
+            for _ in 0..steps {
+                steer = step_auto_steer(steer, desired, dt);
+            }
+            steer
+        };
+        let iir_30 = simulate(30, 0.2, 0.5);
+        let iir_60 = simulate(60, 0.2, 0.5);
+        let iir_120 = simulate(120, 0.2, 0.5);
+        let iir_240 = simulate(240, 0.2, 0.5);
+        assert!((iir_30 - iir_60).abs() < 1e-5);
+        assert!((iir_120 - iir_60).abs() < 1e-5);
+        assert!((iir_240 - iir_60).abs() < 1e-5);
+
+        // Slew-limited ramp matches across 30/60/120/240 Hz over 0.1 s (3.30 / s -> 0.33).
+        let slew_30 = simulate(30, 1.0, 0.1);
+        let slew_60 = simulate(60, 1.0, 0.1);
+        let slew_120 = simulate(120, 1.0, 0.1);
+        let slew_240 = simulate(240, 1.0, 0.1);
+        assert!((slew_30 - 0.33).abs() < 1e-4);
+        assert!((slew_60 - 0.33).abs() < 1e-4);
+        assert!((slew_120 - 0.33).abs() < 1e-4);
+        assert!((slew_240 - 0.33).abs() < 1e-4);
+
+        // dt clamp prevents unbounded jump after a stall frame.
+        let stalled = step_auto_steer(0.0, 1.0, 5.0);
+        let clamped_max = step_auto_steer(0.0, 1.0, STEER_DT_MAX_S);
+        assert!((stalled - clamped_max).abs() < 1e-6);
+        assert!((stalled - 0.33).abs() < 1e-5);
+    }
+
+    #[test]
+    fn road_follower_coast_before_brake_margin_and_smooth_ramp() {
+        let mut inp = base_speed_input();
+        inp.native_ai_active = false;
+        inp.auto_steer = 0.0;
+        inp.power_w = 0.0;
+        inp.cadence_rpm = 0.0;
+
+        // 15 m/s target -> +20% margin = +3.0 m/s -> coast_ceil = 18.0 m/s.
+        inp.target_speed_mps = 15.0;
+        inp.actual_speed_mps = 17.5; // +16.7% coasts
+        assert!(compute_speed_control(&inp).pedal_brake.is_none());
+        inp.actual_speed_mps = 18.0; // exact threshold still coasts
+        assert!(compute_speed_control(&inp).pedal_brake.is_none());
+        inp.actual_speed_mps = 18.02; // just past threshold: smooth ramp from 0.0 (no jump)
+        assert!((compute_speed_control(&inp).pedal_brake.unwrap() - 0.009).abs() < 1e-4);
+        inp.actual_speed_mps = 18.5; // +23.3%: excess = 0.5 -> 0.225
+        assert!((compute_speed_control(&inp).pedal_brake.unwrap() - 0.225).abs() < 1e-4);
+
+        // Low-speed 2.5 m/s still holds the 0.5 m/s floor (coast_ceil = 3.0 m/s).
+        inp.target_speed_mps = 2.5;
+        inp.actual_speed_mps = 2.95;
+        assert!(compute_speed_control(&inp).pedal_brake.is_none());
+        inp.actual_speed_mps = 3.0;
+        assert!(compute_speed_control(&inp).pedal_brake.is_none());
+        inp.actual_speed_mps = 3.2; // excess = 0.2 -> 0.09
+        assert!((compute_speed_control(&inp).pedal_brake.unwrap() - 0.09).abs() < 1e-4);
+
+        // Explicit brake remains immediate even inside the coast margin.
+        inp.target_speed_mps = 15.0;
+        inp.actual_speed_mps = 15.0;
+        inp.brake = 0.4;
+        assert!((compute_speed_control(&inp).pedal_brake.unwrap() - 0.4).abs() < 1e-4);
     }
 
     #[test]

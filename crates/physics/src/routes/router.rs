@@ -11,11 +11,12 @@ use super::geometry::{
 };
 use super::graph::RoadGraph;
 use super::types::{
-    grid_cell, undirected_edge_key, AStarScratch, AStarState, EdgeSnapCandidate, EndpointOption,
-    LegRoute, RoadClass, RouteAnchor, RoutePoint, RouteWarning, RouteWarningKind, RoutingOptions,
-    SnappedRoute, SurfaceBreakdown, SurfacePreference, SurfaceSpan, DEFAULT_PROFILE_SAMPLES,
-    DEFAULT_WP_HEADING_DEG, DEFAULT_WP_MAX_SPACING_M, DEFAULT_WP_MIN_SPACING_M, DERELICT_SPAN_PENALTY, ENDPOINT_EPS_M, PREFER_DIRT_PAVED_PENALTY,
-    PREFER_PAVED_DIRT_PENALTY, RAIL_EDGE_PENALTY, SNAP_MAX_DIST_M,
+    grid_cell, undirected_edge_key, AStarScratch, AStarState, BikeKind, EdgeSnapCandidate,
+    EndpointOption, LegRoute, RoadClass, RouteAnchor, RoutePoint, RouteWarning, RouteWarningKind,
+    RoutingOptions, SnappedRoute, SurfaceBreakdown, SurfacePreference, SurfaceSpan,
+    DEFAULT_PROFILE_SAMPLES, DEFAULT_WP_HEADING_DEG, DEFAULT_WP_MAX_SPACING_M,
+    DEFAULT_WP_MIN_SPACING_M, DERELICT_SPAN_PENALTY, ENDPOINT_EPS_M, NON_BIKE_LANE_PENALTY,
+    PREFER_DIRT_PAVED_PENALTY, PREFER_PAVED_DIRT_PENALTY, RAIL_EDGE_PENALTY, SNAP_MAX_DIST_M,
     STUNT_JUMP_DERELICT_SUPPRESS_M, STUNT_JUMP_WARN_RADIUS_M, UTURN_DOT_THRESHOLD,
     VITERBI_K_LONG, VITERBI_K_SHORT, VITERBI_LONG_ROUTE_ANCHORS,
 };
@@ -30,6 +31,7 @@ struct EdgeCostModel<'a> {
     earlier_leg_backtrack_penalty: f32,
     uturn_penalty_m: f32,
     avoid_stunt_jumps: bool,
+    prefer_bike_lanes: bool,
     prev_leg_edges: Option<&'a HashSet<u64>>,
     earlier_leg_edges: Option<&'a HashSet<u64>>,
     start_node: Option<usize>,
@@ -60,6 +62,7 @@ impl<'a> EdgeCostModel<'a> {
             earlier_leg_backtrack_penalty,
             uturn_penalty_m: opts.uturn_penalty_m as f32,
             avoid_stunt_jumps: opts.avoid_stunt_jumps,
+            prefer_bike_lanes: opts.prefer_bike_lanes,
             prev_leg_edges,
             earlier_leg_edges,
             start_node,
@@ -77,6 +80,7 @@ impl<'a> EdgeCostModel<'a> {
             earlier_leg_backtrack_penalty: self.earlier_leg_backtrack_penalty,
             uturn_penalty_m: self.uturn_penalty_m,
             avoid_stunt_jumps: self.avoid_stunt_jumps,
+            prefer_bike_lanes: self.prefer_bike_lanes,
             prev_leg_edges: self.prev_leg_edges,
             earlier_leg_edges: self.earlier_leg_edges,
             start_node,
@@ -93,6 +97,7 @@ impl<'a> EdgeCostModel<'a> {
         if self.avoid_stunt_jumps && graph.is_derelict_span(u, v) {
             mult *= DERELICT_SPAN_PENALTY;
         }
+        let bike_kind = graph.edge_bike_kind(u, v);
         match graph.edge_class_typed(u, v) {
             RoadClass::Rail => {
                 mult *= RAIL_EDGE_PENALTY;
@@ -108,9 +113,20 @@ impl<'a> EdgeCostModel<'a> {
                 }
             }
             RoadClass::Highway => {
-                mult *= self.highway_penalty;
+                // Bike-designated highway/expressway corridors override `avoid_highways`,
+                // while paved bike lanes still respect `PreferDirt`.
+                if bike_kind.is_none() {
+                    mult *= self.highway_penalty;
+                } else if self.surface_preference == SurfacePreference::PreferDirt
+                    && !matches!(bike_kind, Some(BikeKind::UnpavedTrail))
+                {
+                    mult *= PREFER_DIRT_PAVED_PENALTY;
+                }
             }
             RoadClass::Water => {}
+        }
+        if self.prefer_bike_lanes && graph.has_bike_meta() && bike_kind.is_none() {
+            mult *= NON_BIKE_LANE_PENALTY;
         }
         if graph.is_penalized_service_alley(u, v) {
             mult *= self.alley_penalty;
@@ -2209,6 +2225,7 @@ mod tests {
         assert_eq!(def.backtrack_penalty, 2.2);
         assert_eq!(def.uturn_penalty_m, 80.0);
         assert!(def.avoid_stunt_jumps);
+        assert!(def.prefer_bike_lanes);
 
         let dirty = RoutingOptions {
             surface_preference: SurfacePreference::PreferDirt,
@@ -2218,6 +2235,7 @@ mod tests {
             backtrack_penalty: 99.0,
             uturn_penalty_m: -15.0,
             avoid_stunt_jumps: false,
+            prefer_bike_lanes: false,
         }
         .sanitized();
         assert!(!dirty.is_default());
@@ -2228,6 +2246,7 @@ mod tests {
         assert_eq!(dirty.backtrack_penalty, 10.0);
         assert_eq!(dirty.uturn_penalty_m, 0.0);
         assert!(!dirty.avoid_stunt_jumps);
+        assert!(!dirty.prefer_bike_lanes);
 
         let high = RoutingOptions {
             surface_preference: SurfacePreference::Balanced,
@@ -2237,6 +2256,7 @@ mod tests {
             backtrack_penalty: 0.5,
             uturn_penalty_m: 999.0,
             avoid_stunt_jumps: true,
+            prefer_bike_lanes: true,
         }
         .sanitized();
         assert_eq!(high.highway_penalty, 1.0);
@@ -2245,6 +2265,7 @@ mod tests {
         assert_eq!(high.backtrack_penalty, 1.0);
         assert_eq!(high.uturn_penalty_m, 500.0);
         assert!(high.avoid_stunt_jumps);
+        assert!(high.prefer_bike_lanes);
     }
 
     #[test]
@@ -2611,5 +2632,226 @@ mod tests {
         assert_eq!(allow[0].u, 0);
         assert_eq!(allow[0].v, 1);
         assert_eq!(allow[0].bias_m, 0.0);
+    }
+
+    #[test]
+    fn highway_bike_lane_overrides_avoid_highways_and_respects_prefer_dirt() {
+        use super::super::types::{FLAG_ARTERIAL, FLAG_HAS_BIKE_LANE, FLAG_ROAD_STREET};
+
+        // Direct highway 0(0,0) -> 1(100,0) -> 2(200,0) -> 3(300,0) (300 m; 1-2 is highway).
+        // Parallel paved detour 0 -> 4(100,100) -> 5(200,100) -> 3 (~383 m).
+        // With highway_penalty=4.0:
+        // - Without bike lane on 1-2: 1-2 costs 400 -> total > 600 -> detours via 4-5.
+        // - With bda=1 && bit23 (FLAG_ARTERIAL | FLAG_HAS_BIKE_LANE | FLAG_ROAD_STREET) on 1-2:
+        //   highway_penalty is overridden -> stays on direct highway!
+        let nodes = vec![
+            (0.0, 0.0, 0.0, vec![1 << 1, 4 << 1]),
+            (100.0, 0.0, 0.0, vec![0 << 1, 2 << 1]),
+            (200.0, 0.0, 0.0, vec![1 << 1, 3 << 1]),
+            (300.0, 0.0, 0.0, vec![2 << 1, 5 << 1]),
+            (100.0, 100.0, 0.0, vec![0 << 1, 5 << 1]),
+            (200.0, 100.0, 0.0, vec![4 << 1, 3 << 1]),
+        ];
+        let classes = vec![
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_HIGHWAY,
+            ROAD_CLASS_HIGHWAY,
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_PAVED,
+            ROAD_CLASS_PAVED,
+        ];
+        let hwy_bike = FLAG_ARTERIAL | FLAG_HAS_BIKE_LANE | FLAG_ROAD_STREET;
+        let g = RoadGraph::from_raw_nodes(nodes, vec![])
+            .unwrap()
+            .with_node_meta(classes, vec![0, hwy_bike, hwy_bike, 0, 0, 0]);
+        assert_eq!(g.edge_class_typed(1, 2), RoadClass::Highway);
+        assert_eq!(g.edge_bike_kind(1, 2), Some(BikeKind::BikeLane));
+
+        let anchors = [
+            RouteAnchor { x: 0.0, y: 0.0, z: None, name: None },
+            RouteAnchor { x: 300.0, y: 0.0, z: None, name: None },
+        ];
+        let avoid_hw_opts = RoutingOptions {
+            highway_penalty: 4.0,
+            prefer_bike_lanes: false,
+            ..Default::default()
+        };
+        let route_bike = g.snap_route_with_options(&anchors, false, avoid_hw_opts).unwrap();
+        assert!((route_bike.surface.highway_m - 100.0).abs() < 1e-2);
+        assert!((route_bike.total_distance_m - 300.0).abs() < 1e-2);
+
+        // Sanity: removing bike lane from node 2 makes avoid_highways detour via 4-5.
+        let g_no_bike = g.clone().with_node_meta(
+            vec![
+                ROAD_CLASS_PAVED,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_PAVED,
+                ROAD_CLASS_PAVED,
+                ROAD_CLASS_PAVED,
+            ],
+            vec![0, hwy_bike, FLAG_ARTERIAL | FLAG_ROAD_STREET, 0, 0, 0],
+        );
+        assert_eq!(g_no_bike.edge_bike_kind(1, 2), None);
+        let route_detour = g_no_bike
+            .snap_route_with_options(&anchors, false, avoid_hw_opts)
+            .unwrap();
+        assert_eq!(route_detour.surface.highway_m, 0.0);
+        assert!(route_detour.geometry.iter().any(|p| p.y > 50.0));
+
+        // PreferDirt still penalizes a paved highway bike lane relative to a nearby dirt bypass.
+        // Direct paved highway bike lane: 0-1-2-3 (300 m, all paved/hwy-with-bike-lane).
+        // Dirt bypass: 0-4-5-3 (~383 m, all dirt) -> under PreferDirt, paved costs 300*2.6=780 > 383.
+        let g_dirt_bypass = RoadGraph::from_raw_nodes(
+            vec![
+                (0.0, 0.0, 0.0, vec![1 << 1, 4 << 1]),
+                (100.0, 0.0, 0.0, vec![0 << 1, 2 << 1]),
+                (200.0, 0.0, 0.0, vec![1 << 1, 3 << 1]),
+                (300.0, 0.0, 0.0, vec![2 << 1, 5 << 1]),
+                (100.0, 80.0, 0.0, vec![0 << 1, 5 << 1]),
+                (200.0, 80.0, 0.0, vec![4 << 1, 3 << 1]),
+            ],
+            vec![],
+        )
+        .unwrap()
+        .with_node_meta(
+            vec![
+                ROAD_CLASS_DIRT,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_HIGHWAY,
+                ROAD_CLASS_DIRT,
+                ROAD_CLASS_DIRT,
+                ROAD_CLASS_DIRT,
+            ],
+            vec![0, hwy_bike, hwy_bike, 0, 0, 0],
+        );
+        let prefer_dirt = g_dirt_bypass
+            .snap_route_with_options(
+                &anchors,
+                false,
+                RoutingOptions {
+                    surface_preference: SurfacePreference::PreferDirt,
+                    highway_penalty: 4.0,
+                    prefer_bike_lanes: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(prefer_dirt.surface.highway_m, 0.0);
+        assert!(prefer_dirt.surface.dirt_m > 300.0);
+    }
+
+    #[test]
+    fn prefer_bike_lanes_admissible_bias_and_surface_preference_interaction() {
+        use super::super::types::{FLAG_BIKE_PATH, FLAG_HAS_BIKE_LANE, FLAG_ROAD_STREET, FLAG_ROUGH_SURFACE};
+
+        // Direct non-bike street: 0(0,0) -> 1(100,0) -> 2(200,0) (200 m).
+        // Slightly longer bike-lane street: 0 -> 3(100,50) -> 2 (~223.6 m, ratio 1.12x < 1.25x).
+        // Much longer bike-lane street: 0 -> 4(100,-100) -> 2 (~282.8 m, ratio 1.41x > 1.25x).
+        let bike_lane = FLAG_HAS_BIKE_LANE | FLAG_ROAD_STREET;
+        let nodes = vec![
+            (0.0, 0.0, 0.0, vec![1 << 1, 3 << 1, 4 << 1]),
+            (100.0, 0.0, 0.0, vec![0 << 1, 2 << 1]),
+            (200.0, 0.0, 0.0, vec![1 << 1, 3 << 1, 4 << 1]),
+            (100.0, 50.0, 0.0, vec![0 << 1, 2 << 1]),
+            (100.0, -100.0, 0.0, vec![0 << 1, 2 << 1]),
+        ];
+        let g = RoadGraph::from_raw_nodes(nodes, vec![])
+            .unwrap()
+            .with_node_meta(
+                vec![ROAD_CLASS_PAVED; 5],
+                vec![bike_lane, 0, bike_lane, bike_lane, bike_lane],
+            );
+        let anchors = [
+            RouteAnchor { x: 0.0, y: 0.0, z: None, name: None },
+            RouteAnchor { x: 200.0, y: 0.0, z: None, name: None },
+        ];
+
+        // Default (prefer_bike_lanes = true): chooses the 223.6 m bike lane (cost 223.6 < 200*1.25=250).
+        let with_bias = g
+            .snap_route_with_options(&anchors, false, RoutingOptions::default())
+            .unwrap();
+        assert!(with_bias.geometry.iter().any(|p| p.y > 40.0));
+        assert!((with_bias.total_distance_m - 223.61).abs() < 1.0);
+
+        // prefer_bike_lanes = false: chooses the shorter 200 m direct street.
+        let no_bias = g
+            .snap_route_with_options(
+                &anchors,
+                false,
+                RoutingOptions {
+                    prefer_bike_lanes: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(no_bias.geometry.iter().all(|p| p.y.abs() < 1.0));
+        assert!((no_bias.total_distance_m - 200.0).abs() < 1e-2);
+
+        // Verify step_multiplier stays >= 1.0 (strict A* admissibility) for all combinations.
+        let opts = RoutingOptions {
+            highway_penalty: 0.1,
+            oneway_penalty: 0.1,
+            alley_penalty: 0.1,
+            backtrack_penalty: 0.1,
+            uturn_penalty_m: -50.0,
+            avoid_stunt_jumps: true,
+            prefer_bike_lanes: true,
+            surface_preference: SurfacePreference::Balanced,
+        };
+        let cm = EdgeCostModel::new(opts, None, None, None, None);
+        for (u, v) in [(0, 1), (0, 3), (1, 2), (3, 2)] {
+            assert!(cm.step_multiplier(&g, u, v, false) >= 1.0);
+        }
+
+        // PreferPaved still prefers a slightly longer paved street (200 m * 1.25 = 250) over a
+        // direct unpaved trail (150 m * 2.8 = 420).
+        let unpaved = FLAG_BIKE_PATH | FLAG_ROUGH_SURFACE;
+        let g_surface = RoadGraph::from_raw_nodes(
+            vec![
+                (0.0, 0.0, 0.0, vec![1 << 1, 3 << 1]),
+                (75.0, 0.0, 0.0, vec![0 << 1, 2 << 1]),
+                (150.0, 0.0, 0.0, vec![1 << 1, 3 << 1]),
+                (75.0, 66.14, 0.0, vec![0 << 1, 2 << 1]),
+            ],
+            vec![],
+        )
+        .unwrap()
+        .with_node_meta(
+            vec![ROAD_CLASS_PAVED, ROAD_CLASS_DIRT, ROAD_CLASS_PAVED, ROAD_CLASS_PAVED],
+            vec![unpaved, unpaved, unpaved, 0],
+        );
+        let paved_anchors = [
+            RouteAnchor { x: 0.0, y: 0.0, z: None, name: None },
+            RouteAnchor { x: 150.0, y: 0.0, z: None, name: None },
+        ];
+        let prefer_paved = g_surface
+            .snap_route_with_options(
+                &paved_anchors,
+                false,
+                RoutingOptions {
+                    surface_preference: SurfacePreference::PreferPaved,
+                    prefer_bike_lanes: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(prefer_paved.surface.dirt_m, 0.0);
+        assert!(prefer_paved.geometry.iter().any(|p| p.y > 50.0));
+
+        // Without bike meta (`node_flags` empty), `prefer_bike_lanes` is a no-op.
+        let g_no_meta = RoadGraph::from_raw_nodes(
+            vec![
+                (0.0, 0.0, 0.0, vec![1 << 1, 3 << 1]),
+                (100.0, 0.0, 0.0, vec![0 << 1, 2 << 1]),
+                (200.0, 0.0, 0.0, vec![1 << 1, 3 << 1]),
+                (100.0, 50.0, 0.0, vec![0 << 1, 2 << 1]),
+            ],
+            vec![],
+        )
+        .unwrap();
+        assert!(!g_no_meta.has_bike_meta());
+        let cm_no_meta = EdgeCostModel::new(RoutingOptions::default(), None, None, None, None);
+        assert_eq!(cm_no_meta.step_multiplier(&g_no_meta, 0, 1, false), 1.0);
     }
 }
