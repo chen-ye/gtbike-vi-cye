@@ -5,6 +5,7 @@ Agent working guide for **GTBikeVI** (indoor cycling mod for GTA VI `1.0.2.1` un
 ## Documentation Index
 
 - [README.md](README.md) — User-facing overview, quick start, riding guide, CLI reference, and architecture summary.
+- [GLOSSARY.md](GLOSSARY.md) — Canonical domain vocabulary for telemetry, physics, controls, sensors, routes, and rides.
 - [docs/PHYSICS.md](docs/PHYSICS.md) — Cycling physics & vehicle control specification: Cardano cubic power-to-speed solver, signed headwind vector, 8-tier `phMaterialMgr` surface $C_{rr}$, braking & auto-brake, FTMS `0x11` safety, and the 4-layer `native_ai` + `road_follower` controllers.
 - [docs/STATUS.md](docs/STATUS.md) — Ground-truth verification matrix (live-verified, automated tests, untested live, backlog) and known `1.0.2.1` limitations.
 - [docs/RESEARCH.md](docs/RESEARCH.md) — Distilled GTBikeV (`0.8.0.4`) & GTA VI (`1.0.2.1` + ViceHook `0.29.2`) findings: bicycle keys, native/export mappings, driving styles, live wind & `phMaterialMgr` surface $C_{rr}$, UDP v6 wire protocol, ViceHook 2D overlay quirks, and `road_nodes.rpf` schema.
