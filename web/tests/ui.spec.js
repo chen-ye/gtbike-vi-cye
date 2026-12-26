@@ -908,10 +908,10 @@ test('responsive viewports have no horizontal overflow and capture screenshots',
     expect(metrics.gradeSize, `${vp.name} GRADE val size`).toBe('22px');
     expect(metrics.elevSize, `${vp.name} ELEV val size`).toBe('22px');
     expect(metrics.primaryGaps, `${vp.name} label->value gap`).toEqual([
-      '11px',
-      '11px',
-      '11px',
-      '11px',
+      '20px',
+      '20px',
+      '20px',
+      '20px',
     ]);
     expect(
       metrics.powerRowHeight,

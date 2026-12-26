@@ -44,8 +44,8 @@ const CHIN_H: f32 = 0.026;
 const CHART_H_NORM: f32 = 0.050;
 const CHART_W_HU: f32 = CHART_H_NORM * (CHART_W as f32 / CHART_H as f32);
 
-const LCD_H_FULL: f32 = 0.362;
-const LCD_H_COMPACT: f32 = 0.251;
+const LCD_H_FULL: f32 = 0.3786;
+const LCD_H_COMPACT: f32 = 0.2593;
 
 // 3 proportional DirectWrite text sizes matching prototype 32 : 22 : 11
 // (at 1080p: 32.4 px / 22.3 px / 11.1 px; at 2160p: 64.8 px / 44.6 px / 22.3 px).
@@ -81,6 +81,7 @@ const C_CHART_BORDER: u32 = 0x1D25_32FF;
 // Spacing tokens (HU = fraction of screen height).
 const UNIT_GAP_HU: f32 = 0.0026;
 const PCT_GAP_HU: f32 = 0.0010;
+const SUB_PCT_GAP_HU: f32 = 0.0;
 const SUB_GAP_HU: f32 = 0.0022;
 const INLINE_SUB_GAP_HU: f32 = 0.0040;
 const TOKEN_DOT_H: f32 = 0.0048;
@@ -97,47 +98,47 @@ const SPEED_ZERO_EPS_MPS: f32 = 0.1;
 
 // Full-mode vertical band offsets relative to `lcd_y`.
 const FULL_B1_LBL_CAP_Y: f32 = 0.0090;
-const FULL_B1_HERO_CAP_Y: f32 = 0.0265;
-const FULL_PWR_CHART_Y: f32 = 0.0548;
-const FULL_DIV_B1_B2: f32 = 0.1120;
+const FULL_B1_HERO_CAP_Y: f32 = 0.0348;
+const FULL_PWR_CHART_Y: f32 = 0.0631;
+const FULL_DIV_B1_B2: f32 = 0.1203;
 
-const FULL_B2_LBL_CAP_Y: f32 = 0.1200;
-const FULL_B2_VAL_CAP_Y: f32 = 0.1375;
-const FULL_ELEV_CHART_Y: f32 = 0.1590;
-const FULL_DIV_B2_B3: f32 = 0.2160;
+const FULL_B2_LBL_CAP_Y: f32 = 0.1283;
+const FULL_B2_VAL_CAP_Y: f32 = 0.1541;
+const FULL_ELEV_CHART_Y: f32 = 0.1756;
+const FULL_DIV_B2_B3: f32 = 0.2326;
 
-const FULL_R1_LBL_CAP_Y: f32 = 0.2240;
-const FULL_R1_VAL_CAP_Y: f32 = 0.2368;
-const FULL_DIV_B3_MID_H: f32 = 0.2640;
+const FULL_R1_LBL_CAP_Y: f32 = 0.2406;
+const FULL_R1_VAL_CAP_Y: f32 = 0.2534;
+const FULL_DIV_B3_MID_H: f32 = 0.2806;
 
-const FULL_R2_LBL_CAP_Y: f32 = 0.2705;
-const FULL_R2_VAL_CAP_Y: f32 = 0.2828;
-const FULL_DIV_B3_B4: f32 = 0.3120;
+const FULL_R2_LBL_CAP_Y: f32 = 0.2871;
+const FULL_R2_VAL_CAP_Y: f32 = 0.2994;
+const FULL_DIV_B3_B4: f32 = 0.3286;
 
 const FULL_STEER_BAND_H: f32 = 0.0260;
-const FULL_DIV_B4_FOOT: f32 = 0.3380;
+const FULL_DIV_B4_FOOT: f32 = 0.3546;
 const FULL_FOOT_BAND_H: f32 = 0.0240;
 
 // Compact-mode vertical band offsets relative to `lcd_y`.
 const COMPACT_HDR_CAP_Y: f32 = 0.0090;
-const COMPACT_HERO_CAP_Y: f32 = 0.0265;
-const COMPACT_SUB_CAP_Y: f32 = 0.0518;
-const COMPACT_DIV_HERO: f32 = 0.0670;
+const COMPACT_HERO_CAP_Y: f32 = 0.0348;
+const COMPACT_SUB_CAP_Y: f32 = 0.0601;
+const COMPACT_DIV_HERO: f32 = 0.0753;
 
-const COMPACT_R1_LBL_CAP_Y: f32 = 0.0750;
-const COMPACT_R1_VAL_CAP_Y: f32 = 0.0878;
-const COMPACT_DIV_MID_H: f32 = 0.1100;
+const COMPACT_R1_LBL_CAP_Y: f32 = 0.0833;
+const COMPACT_R1_VAL_CAP_Y: f32 = 0.0961;
+const COMPACT_DIV_MID_H: f32 = 0.1183;
 
-const COMPACT_R2_LBL_CAP_Y: f32 = 0.1180;
-const COMPACT_R2_VAL_CAP_Y: f32 = 0.1308;
-const COMPACT_DIV_SEC: f32 = 0.1530;
+const COMPACT_R2_LBL_CAP_Y: f32 = 0.1263;
+const COMPACT_R2_VAL_CAP_Y: f32 = 0.1391;
+const COMPACT_DIV_SEC: f32 = 0.1613;
 
-const COMPACT_SEC_LBL_CAP_Y: f32 = 0.1595;
-const COMPACT_SEC_VAL_CAP_Y: f32 = 0.1718;
-const COMPACT_DIV_STEER: f32 = 0.2010;
+const COMPACT_SEC_LBL_CAP_Y: f32 = 0.1678;
+const COMPACT_SEC_VAL_CAP_Y: f32 = 0.1801;
+const COMPACT_DIV_STEER: f32 = 0.2093;
 
 const COMPACT_STEER_BAND_H: f32 = 0.0260;
-const COMPACT_DIV_FOOT: f32 = 0.2270;
+const COMPACT_DIV_FOOT: f32 = 0.2353;
 const COMPACT_FOOT_BAND_H: f32 = 0.0240;
 
 // Steer bar row metrics (shared with unit tests to keep center tick stable across modes).
@@ -1168,7 +1169,7 @@ impl HudRenderer {
                 FONT_COND_SEMI,
                 layout.aspect,
                 if has_power { C_PRIMARY } else { C_MUTED },
-                PCT_GAP_HU,
+                SUB_PCT_GAP_HU,
             );
 
             // HEART hero right-aligned, sharing exact baseline & cap-top with POWER hero.
@@ -1496,7 +1497,7 @@ impl HudRenderer {
                 T_SUB,
                 FONT_COND_SEMI,
                 if has_power { C_PRIMARY } else { C_MUTED },
-                PCT_GAP_HU,
+                SUB_PCT_GAP_HU,
             );
 
             // 2x2 Grid: SPEED | GRADE / CADENCE | • SCAN HEART
@@ -2935,6 +2936,10 @@ mod tests {
             tabular_value_unit_positions(x0, w_98, gap, w_unit, false),
             (x0 + w_98, x0 + w_98)
         );
+        // Sub-sized `% FTP` uses zero added gap so `0% FTP` sits tightly without extra space.
+        let (_, w_0) = tabular_glyph_positions("0", digit_w, bahnschrift);
+        let (pct_x, _) = tabular_value_unit_positions(x0, w_0, SUB_PCT_GAP_HU, w_unit, true);
+        assert!((pct_x - (x0 + w_0)).abs() < 1e-6);
     }
 
     #[test]
@@ -2964,13 +2969,19 @@ mod tests {
                 if mode == hud_mode::FULL {
                     assert!(l.chart_x >= l.lcd_x && l.chart_x + l.chart_w <= l.lcd_x + l.lcd_w);
                     let b1_lbl_gap = FULL_B1_HERO_CAP_Y - (FULL_B1_LBL_CAP_Y + cap_h(T_LABEL));
-                    assert!(b1_lbl_gap >= 0.010, "Band 1 label->value gap too tight: {b1_lbl_gap}");
+                    assert!(
+                        (0.018..=0.0195).contains(&b1_lbl_gap),
+                        "Band 1 label->value gap out of range: {b1_lbl_gap}"
+                    );
                     assert!(FULL_B1_HERO_CAP_Y + cap_h(T_HERO) < FULL_PWR_CHART_Y);
                     assert!(FULL_PWR_CHART_Y + l.chart_h < FULL_DIV_B1_B2);
 
                     assert!(FULL_DIV_B1_B2 < FULL_B2_LBL_CAP_Y);
                     let b2_lbl_gap = FULL_B2_VAL_CAP_Y - (FULL_B2_LBL_CAP_Y + cap_h(T_LABEL));
-                    assert!(b2_lbl_gap >= 0.010, "Band 2 label->value gap too tight: {b2_lbl_gap}");
+                    assert!(
+                        (0.018..=0.0195).contains(&b2_lbl_gap),
+                        "Band 2 label->value gap out of range: {b2_lbl_gap}"
+                    );
                     assert!(FULL_B2_VAL_CAP_Y + cap_h(T_VAL) < FULL_ELEV_CHART_Y);
                     assert!(FULL_ELEV_CHART_Y + l.chart_h < FULL_DIV_B2_B3);
 
@@ -2999,7 +3010,10 @@ mod tests {
                     assert!((chart_phys_aspect - tex_aspect).abs() < 1e-3);
                 } else if mode == hud_mode::COMPACT {
                     let c_lbl_gap = COMPACT_HERO_CAP_Y - (COMPACT_HDR_CAP_Y + cap_h(T_LABEL));
-                    assert!(c_lbl_gap >= 0.010, "Compact label->value gap too tight: {c_lbl_gap}");
+                    assert!(
+                        (0.018..=0.0195).contains(&c_lbl_gap),
+                        "Compact label->value gap out of range: {c_lbl_gap}"
+                    );
                     assert!(COMPACT_HERO_CAP_Y + cap_h(T_HERO) < COMPACT_SUB_CAP_Y);
                     assert!(COMPACT_SUB_CAP_Y + cap_h(T_SUB) < COMPACT_DIV_HERO);
                     assert!(COMPACT_DIV_HERO < COMPACT_R1_LBL_CAP_Y);

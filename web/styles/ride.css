@@ -271,7 +271,7 @@
 .band-primary,
 .band-secondary {
   display: grid;
-  gap: 11px;
+  gap: 20px;
   min-width: 0;
 }
 
