@@ -267,16 +267,37 @@ Verified against ViceHook `0.29.2` (`sdk/inc/main.h`, `src/overlay.cpp`, `sdk/ru
 
 ---
 
-## 6. Leonida Road Graph & `road_nodes.rpf` Schema (`1.0.2.1`)
+## 6. Automated In-Game Capture & Console Driving (`ViceHook 0.33.0`)
+
+Verified against local `0x000NULL/vicehook` (`src/pipe.cpp`, `src/console.cpp`, `src/overlay.cpp`, `src/present.cpp`, `docs/CONSOLE.md`, `tools/live.py`, `tools/mcp.py`) and live against `vodka.exe` + `\\.\pipe\ViceHook`:
+
+- **Control pipe (`\\.\pipe\ViceHook`, `[pipe] on = 1` in `ViceHook.ini`):**
+  - Single-instance byte-mode named pipe (`nMaxInstances = 1`, `PIPE_REJECT_REMOTE_CLIENTS`, owner-only DACL `D:P(A;;GA;;;OW)`, max line `4096` bytes). Takes one UTF-8 line ending in `\n` and returns one JSON line: `{"ok":true|false,"lines":["..."]}`.
+  - Commands run inside the console's script fiber (natives, `reload`, `where`, `perf`, `log`, `lua`, `menu`, `overlayshot`, `frameshot` all work with the console open or closed); `pad` and `key` execute immediately on the pipe thread even while the pause menu holds scripts. If paused, queued script commands time out after `10 s` and return `ok:false`.
+  - **File fallback (`ViceConsole.run` + `ViceConsole.log`):** When the pipe is busy (`ERROR_PIPE_BUSY`) or denied (`ERROR_ACCESS_DENIED`), writing console lines to `<mods_dir>\ViceConsole.run` triggers execution whenever the file changes and appends output to `<mods_dir>\ViceConsole.log`.
+- **In-game capture APIs & caveats:**
+  - `overlayshot`: Saves the next painted Direct2D overlay frame as premultiplied-BGRA 8-bit RGBA PNG (`<mods_dir>\ViceOverlay.png`), zero focus steal, transparent outside HUD elements. Works whether `[overlay] in_frame` is `0` or `1`.
+  - `frameshot` / `captureScreen(utf8Path, overlay)`: Reads back the D3D12 swapchain back buffer to `<mods_dir>\ViceFrame.png`. Only includes the HUD overlay when `ViceHook.ini` sets `[overlay] in_frame = 1` (requires game restart).
+  - **HDR swapchain caveat (`DXGI_FORMAT_R16G16B16A16_FLOAT`, format `10`):** `present.cpp::saveFrame` only supports `B8G8R8A8_UNORM(_SRGB)` (`87`/`91`), `R8G8B8A8_UNORM(_SRGB)` (`28`/`29`), and `R10G10B10A2_UNORM` (`24`). On HDR format `10` swapchains, `frameshot` logs `frame: ... not saved: back buffer format 10`. Use `overlayshot --crop` for HUD captures or `ffmpeg` `ddagrab` for HDR desktop captures.
+  - **`ffmpeg` window/desktop capture:** Installed `ffmpeg` provides both `gfxcapture` (`hwnd=<H>:display_border=false:capture_border=false:capture_cursor=false:output_fmt=8bit` + `-vf hwdownload,format=bgra`; does **not** show the separate `ViceHookOverlay` window when `[overlay] in_frame = 0`) and `ddagrab` (`offset_x`/`offset_y`/`video_size`/`draw_mouse=false` + `-vf hwdownload,format=bgra`).
+- **`scripts/vicehook-dev.py` (stdlib Python 3 CLI, tested by `scripts/test_vicehook_dev.py`):**
+  - Discovers `<mods_dir>` with the same modern-first priority + `ViceHook.log` recency tie-breaker as `crates/bridge/src/plugin_deploy.rs`.
+  - Subcommands: `status` (read-only), `cmd <line...>`, `reload [--deploy] [--dll PATH]`, `overlayshot [--crop] [--pad N]`, `frameshot`, `capture-hud [--modes full,comp,min] [--crop]` (drives `POST /api/action` `{"action":"set_hud_mode","arg":0..3}` and restores the prior mode), `ffmpeg-capture [--source ddagrab|gfxcapture] [--target game|overlay] [--crop L:T:R:B]`, and `configure-ini [--enable-in-frame|--disable-in-frame] [--dry-run|--apply]` (comment-preserving, dry-run by default).
+  - Pure-stdlib 8-bit RGBA PNG decoder/encoder reconstructs all 5 scanline filters (`None`, `Sub`, `Up`, `Average`, `Paeth`) for exact pixel round-tripping during `--crop`.
+- **Upstream MCP reference (`tools/mcp.py`):** ViceHook ships a zero-dependency stdio MCP server exposing 15 pipe-backed tools (`console`, `native`, `lua`, `log`, `menu`, `picture`, `reload`, `run_part`, `fixture`, `player`, `world`, `stats`, `log_stream`, `pad`, `wait_until`).
+
+---
+
+## 7. Leonida Road Graph & `road_nodes.rpf` Schema (`1.0.2.1`)
 
 Verified directly against GTA VI `1.0.2.1`'s `levels.rpf/levels/americas/road_nodes.rpf` (`b7602f9ff0471984.rpf`, **790** `.zmt` files converted to XML via `vicerpf`) and cross-matched against the **59,186**-node `road-graph.json`.
 
-### 6.1 Exact Node Filter & Matching
+### 7.1 Exact Node Filter & Matching
 
 - Selecting road nodes satisfying **`bit 8 && !bit 3`** in the 64-bit node flag mask (`_0x4B621302`) — i.e., active road-network nodes excluding water/boat paths — reproduces the exact **59,186** main-region nodes in `road-graph.json`.
 - Matching by 3D coordinate (`4.0 m` spatial grid) aligns all `59,186 / 59,186` nodes with `0` unmatched and maximum distance `< 0.01 m`.
 
-### 6.2 XML Field Hash Reference (`*.zmt.xml`)
+### 7.2 XML Field Hash Reference (`*.zmt.xml`)
 
 | Container | Field Hash | Type / Encoding | Meaning |
 |---|---|---|---|
@@ -292,7 +313,7 @@ Verified directly against GTA VI `1.0.2.1`'s `levels.rpf/levels/americas/road_no
 | `_0xD6353998` (links) | `_0xD85153A7` | `u8` | Lane count (direction 2); summed with `_0x5E323133` for total lanes (`1..5`) |
 | `_0xD6353998` (links) | `_0x028EA656` | `f32` (meters) | Road/lane width (aggregated as max per node, stored in decimeters; `P10 = 3.0 m`, `P50 = 4.0 m`, `P90 = 5.8 m`, `max = 25.0 m`) |
 
-### 6.3 Verified `road-meta.json` Class & Flag Distribution (`59,186` Nodes)
+### 7.3 Verified `road-meta.json` Class & Flag Distribution (`59,186` Nodes)
 
 Generated by `scripts/build-road-meta.py` (`version = 1`, `839,955 bytes` / `820.3 KiB`, 5 parallel arrays: `node_class`, `node_flags`, `node_speed_mph`, `node_lanes`, `node_width_dm`):
 
@@ -307,14 +328,14 @@ Generated by `scripts/build-road-meta.py` (`version = 1`, `839,955 bytes` / `820
 
 Key packed `node_flags` counts: `no_gps` (`0x0001`: `1,495`), `junction` (`0x0002`: `9,928`), `tunnel` (`0x0004`: `180`), `elevated` (`0x0008`: `3,254`), `off_main_network` (`0x0020`: `36,578`), `arterial` (`0x0040`: `3,306`), `service_or_alley` (`0x0080`: `15,512`), `narrow_path` (`0x0100`: `732`), `rough_surface` (`0x0200`: `14,131`), `high_speed_strip` (`0x0400`: `129`), `rail` (`0x0800`: `361`), `named_street` (`0x1000`: `21,020`).
 
-### 6.4 Builder Script & Runtime Integration
+### 7.4 Builder Script & Runtime Integration
 
 - **`scripts/build-road-meta.py`:** Pure Python 3 stdlib CLI. Reads either pre-extracted XML (`--xml-dir`) or invokes `vicerpf` read-only against a GTA VI install (auto-detecting `--game-dir` / `GTAVI_DIR` and `--vicerpf` / `VICERPF` on Windows, with explicit CLI overrides), writes `~/.config/gtbikevi/leonida-map/road-meta.json` atomically with a round-trip length check, and validates all 59,186 nodes + 11 Leonida landmark spot-checks (`--validate` / `--validate-only`).
 - **`RoadGraph` (`crates/physics/src/routes/`) & Bridge (`crates/bridge/src/web/`):** Loads `road-meta.json` alongside `road-graph.json`, derives `edge_class(u, v)` (`rail` > `tunnel` > `dirt` > `highway` > `paved`), applies a `10×` A\* edge penalty on rail corridors so routes stay off Metrorail tracks unless forced, computes `SurfaceBreakdown` + `SurfaceSpan` for every snapped route, and serves the 5-class vector overlay once via cached `GET /api/map/roads`.
 
 ---
 
-## 7. Upstream References
+## 8. Upstream References
 
 - **ViceHook:** https://github.com/0x000NULL/vicehook (`docs/DRIVING.md`, `docs/SPAWNING.md`, `sdk/inc/main.h`, `menu/spawnlist.h`, `menu/menu.cpp`)
 - **GTBikeV:** Decompiled reference `GTBikeV.dll` (`0.8.0.4`) and `BLE_Receiver.dll` (`1.3.0.7`) (`VirtualTrainer.cs`, `GTBikeVScript.cs`, `Utils.cs`, `Config.cs`, `FTMService.cs`)

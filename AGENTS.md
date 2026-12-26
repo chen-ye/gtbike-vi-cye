@@ -20,6 +20,7 @@ Agent working guide for **GTBikeVI** (indoor cycling mod for GTA VI `1.0.2.1` un
 - `web/` — Zero-bundler ESM + Lit companion Web UI (`#ride` / `#routes` / `#settings` via import map): `src/gtb-app.js` (shell + first-run Rider Setup screen when `!config_exists`), `src/{telemetry-format,ride-store,ride-charts,ride-view,ride-minimap}.js` (`#ride` dual-pane cockpit & Ride Menu with `Bike Control`, `Respawn Bike` `role="radiogroup"` bike cards + `At Last Ride Pos`), `src/{settings-view,sensor-tokens,qr}.js` (`#settings` with `Install Plugin`, `Equip Cycling Kit`, `Start at Windows login`, Remote Phone Access QR, collapsed `Advanced` accordion, and desktop `?desktop=1` WebBT hiding), `src/{routes-view,routes-maplibre,routes-map-svg,routes-elevation,route-interaction,route-model,map-common}.js` (MapLibre GL JS + PMTiles + SVG fallback, Warm Earth `Roads` vector surface overlay with Day-map dirt `#8f4a2a`, `Landmarks` + region labels + highway shields, inline map-download prompt, 5-state map interaction FSM, pure reactive Route model + `localStorage` draft persistence), split CSS in `styles/{tokens,shell,ride,routes,settings}.css`, self-hosted SDF glyphs in `assets/glyphs/`, Biome, `tsc --noEmit` (`checkJs`), unit tests, and Playwright E2E specs.
 - `.github/workflows/` — `ci.yml` (Windows Rust tests/release build, Web Biome/typecheck/unit/Playwright E2E, and `build-road-meta.py` CLI smoke check) and `release.yml` (Windows x64 GitHub Release building via `tauri build --bundles nsis` and publishing `GTBikeVI_*_x64-setup.exe`, `GTBikeVI.exe`, `GTBikeVI.asi`, and `SHA256SUMS.txt` on `v*` tags or manual dispatch).
 - `scripts/build-road-meta.py` — Stdlib Python 3 tool (with `--game-dir` / `GTAVI_DIR` and `--vicerpf` / `VICERPF` auto-detection) to extract/parse `road_nodes.rpf` XML (read-only on game files), build `~/.config/gtbikevi/leonida-map/road-meta.json`, and validate all 59,186 nodes.
+- `scripts/vicehook-dev.py` (+ `scripts/test_vicehook_dev.py`) — Zero-dependency Python 3 stdlib CLI automating ViceHook `0.33.0` control pipe (`\\.\pipe\ViceHook`) commands, `ViceConsole.run` fallback, SHA-256-verified `.asi` deploy + hot-reload, pure-stdlib RGBA8 alpha-cropped `overlayshot`, `frameshot` (with HDR `R16G16B16A16_FLOAT` diagnostics), GTBikeVI HTTP `capture-hud` mode sweeps, `ffmpeg` `gfxcapture`/`ddagrab` capture, and safe dry-run-by-default `ViceHook.ini` configuration.
 - `scripts/capture-readme-screenshots.mjs` — Zero-extra-dependency Playwright script to capture live `#ride`/`#routes` views and save desktop and mobile JPEGs in `docs/assets/` (read-only against the bridge).
 
 ## Build, Test, & Deploy
@@ -36,6 +37,14 @@ cargo build --release -p gtbikevi-bridge -p gtbikevi-plugin -p gtbikevi-desktop
 
 # Validate local road-meta.json against road-graph.json
 uv run python scripts/build-road-meta.py --validate-only
+
+# ViceHook 0.33.0 live console driving, hot-reload, and HUD capture (stdlib Python 3)
+uv run python -m unittest scripts/test_vicehook_dev.py -v
+uv run python scripts/vicehook-dev.py status
+uv run python scripts/vicehook-dev.py reload --deploy
+uv run python scripts/vicehook-dev.py overlayshot --crop
+uv run python scripts/vicehook-dev.py capture-hud --modes full,comp,min --crop
+uv run python scripts/vicehook-dev.py cmd perf
 
 # Web UI checks (run inside web/; prefer bun on Windows where npm may not be installed)
 bun run lint        # Biome (single quotes in JS, double quotes in HTML)
