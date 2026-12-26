@@ -2,8 +2,8 @@
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const MAGIC: u32 = 0x4754_4236; // "GTB6"
-pub const PROTOCOL_VERSION: u16 = 6;
+pub const MAGIC: u32 = 0x4754_4237; // "GTB7"
+pub const PROTOCOL_VERSION: u16 = 7;
 const HEADER_SIZE: usize = 6;
 
 pub const PLUGIN_UDP_ADDR: &str = "127.0.0.1:47610";
@@ -263,6 +263,12 @@ pub mod cmd_flags {
     pub const AUTO_NATIVE_AI: u16 = 1 << 7;
     pub const IMPERIAL_UNITS: u16 = 1 << 8;
     pub const EQUIP_CYCLING_KIT: u16 = 1 << 9;
+    pub const MOCK_HRM: u16 = 1 << 10;
+    pub const MOCK_STERZO: u16 = 1 << 11;
+    pub const HRM_SCANNING: u16 = 1 << 12;
+    pub const STERZO_SCANNING: u16 = 1 << 13;
+    pub const GRADE_OVERRIDE: u16 = 1 << 14;
+    pub const FTMS_SCANNING: u16 = 1 << 15;
 }
 
 pub mod plugin_action {
@@ -445,6 +451,11 @@ pub struct CommandPacket {
     pub action_arg: u8,
     pub rider_weight_kg: f32,
     pub ftp_w: f32,
+    /// Difficulty-scaled (or manually overridden) trainer resistance grade, matching
+    /// `UiSnapshot::trainer_grade_pct`. Physical FTMS hardware still receives `0.0` when mocked.
+    pub trainer_grade_pct: f32,
+    /// Manual grade override value in percent (used when `cmd_flags::GRADE_OVERRIDE` is set).
+    pub grade_override_pct: f32,
 }
 
 /// Active route target and progress sent from `gtbikevi-bridge` -> `GTBikeVI.asi`
@@ -566,7 +577,13 @@ mod tests {
                 | cmd_flags::STERZO_OK
                 | cmd_flags::NATIVE_STEER
                 | cmd_flags::AUTO_NATIVE_AI
-                | cmd_flags::IMPERIAL_UNITS,
+                | cmd_flags::IMPERIAL_UNITS
+                | cmd_flags::MOCK_HRM
+                | cmd_flags::MOCK_STERZO
+                | cmd_flags::HRM_SCANNING
+                | cmd_flags::STERZO_SCANNING
+                | cmd_flags::GRADE_OVERRIDE
+                | cmd_flags::FTMS_SCANNING,
             target_speed_mps: 9.85,
             power_w: 235.0,
             cadence_rpm: 88.5,
@@ -581,14 +598,31 @@ mod tests {
             action_arg: 3,
             rider_weight_kg: 76.5,
             ftp_w: 265.0,
+            trainer_grade_pct: 4.25,
+            grade_override_pct: 8.5,
         };
         let env = BridgeToPlugin::Command(pkt);
         let bytes = env.to_bytes();
-        assert_eq!(PROTOCOL_VERSION, 6);
+        assert_eq!(MAGIC, 0x4754_4237);
+        assert_eq!(&MAGIC.to_le_bytes(), b"7BTG");
+        assert_eq!(PROTOCOL_VERSION, 7);
         assert_eq!(&bytes[0..4], &MAGIC.to_le_bytes());
         assert_eq!(&bytes[4..6], &PROTOCOL_VERSION.to_le_bytes());
         assert!(bytes.len() < 128, "command envelope too large: {}", bytes.len());
-        assert_eq!(BridgeToPlugin::from_bytes(&bytes), Some(env));
+        let decoded = BridgeToPlugin::from_bytes(&bytes).expect("command decode");
+        assert_eq!(decoded, env);
+        let BridgeToPlugin::Command(decoded_cmd) = decoded else {
+            panic!("expected Command envelope");
+        };
+        assert!((decoded_cmd.trainer_grade_pct - 4.25).abs() < 1e-6);
+        assert!((decoded_cmd.grade_override_pct - 8.5).abs() < 1e-6);
+        assert_eq!(cmd_flags::MOCK_MODE, 1 << 5);
+        assert_eq!(cmd_flags::MOCK_HRM, 1 << 10);
+        assert_eq!(cmd_flags::MOCK_STERZO, 1 << 11);
+        assert_eq!(cmd_flags::HRM_SCANNING, 1 << 12);
+        assert_eq!(cmd_flags::STERZO_SCANNING, 1 << 13);
+        assert_eq!(cmd_flags::GRADE_OVERRIDE, 1 << 14);
+        assert_eq!(cmd_flags::FTMS_SCANNING, 1 << 15);
         assert!(PluginToBridge::from_bytes(&bytes).is_none());
     }
 
@@ -890,6 +924,15 @@ mod tests {
         assert!(BridgeToPlugin::from_bytes(&cmd_bytes[..HEADER_SIZE]).is_none());
         assert!(BridgeToPlugin::from_bytes(&cmd_bytes[..cmd_bytes.len() - 1]).is_none());
         cmd_bytes.push(0x00); // trailing garbage
+        assert!(BridgeToPlugin::from_bytes(&cmd_bytes).is_none());
+
+        let mut cmd_bytes = BridgeToPlugin::Command(CommandPacket::default()).to_bytes();
+        cmd_bytes[0..4].copy_from_slice(&0x4754_4236u32.to_le_bytes()); // old GTB6 magic
+        cmd_bytes[4..6].copy_from_slice(&6u16.to_le_bytes()); // old v6
+        assert!(BridgeToPlugin::from_bytes(&cmd_bytes).is_none());
+
+        let mut cmd_bytes = BridgeToPlugin::Command(CommandPacket::default()).to_bytes();
+        cmd_bytes[4..6].copy_from_slice(&6u16.to_le_bytes()); // GTB7 magic with old v6
         assert!(BridgeToPlugin::from_bytes(&cmd_bytes).is_none());
 
         let mut cmd_bytes = BridgeToPlugin::Command(CommandPacket::default()).to_bytes();

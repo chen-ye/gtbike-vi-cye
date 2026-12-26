@@ -277,6 +277,24 @@ pub fn build_profile_samples(geometry: &[RoutePoint], count: usize) -> Vec<u8> {
         .collect()
 }
 
+/// Compute cumulative 3D arc-length (meters) along a polyline starting at `0.0`.
+pub fn cumulative_distances_3d(geometry: &[[f32; 3]]) -> Vec<f64> {
+    if geometry.is_empty() {
+        return Vec::new();
+    }
+    let mut cum_dist = Vec::with_capacity(geometry.len());
+    cum_dist.push(0.0f64);
+    let mut total_dist = 0.0f64;
+    for pair in geometry.windows(2) {
+        let step = dist_3d_f64(pair[0], pair[1]);
+        if step.is_finite() && step > 0.0 {
+            total_dist += step;
+        }
+        cum_dist.push(total_dist);
+    }
+    cum_dist
+}
+
 /// Sample linearly interpolated elevation (meters) along a 3D polyline starting at
 /// `distance_done_m` and stepping by `step_m` up to `window_m` ahead.
 ///
@@ -298,23 +316,38 @@ pub fn sample_upcoming_elevation(
     {
         return Vec::new();
     }
+    let cum_dist = cumulative_distances_3d(geometry);
+    sample_upcoming_elevation_with_cum_dist(
+        geometry,
+        &cum_dist,
+        distance_done_m,
+        window_m,
+        step_m,
+        loop_route,
+    )
+}
 
-    let mut cum_dist = Vec::with_capacity(geometry.len());
-    cum_dist.push(0.0f64);
-    let mut total_dist = 0.0f64;
-    for pair in geometry.windows(2) {
-        let a = pair[0];
-        let b = pair[1];
-        let dx = (b[0] - a[0]) as f64;
-        let dy = (b[1] - a[1]) as f64;
-        let dz = (b[2] - a[2]) as f64;
-        let step = (dx * dx + dy * dy + dz * dz).sqrt();
-        if step.is_finite() && step > 0.0 {
-            total_dist += step;
-        }
-        cum_dist.push(total_dist);
+/// Same as [`sample_upcoming_elevation`], reusing precomputed cumulative 3D arc-lengths
+/// from [`cumulative_distances_3d`] to avoid reallocating on hot paths.
+pub fn sample_upcoming_elevation_with_cum_dist(
+    geometry: &[[f32; 3]],
+    cum_dist: &[f64],
+    distance_done_m: f64,
+    window_m: f64,
+    step_m: f64,
+    loop_route: bool,
+) -> Vec<f32> {
+    if geometry.len() < 2
+        || cum_dist.len() != geometry.len()
+        || !window_m.is_finite()
+        || !step_m.is_finite()
+        || window_m <= 0.0
+        || step_m <= 0.0
+    {
+        return Vec::new();
     }
 
+    let total_dist = cum_dist[cum_dist.len() - 1];
     if !total_dist.is_finite() || total_dist <= 1e-3 {
         return Vec::new();
     }

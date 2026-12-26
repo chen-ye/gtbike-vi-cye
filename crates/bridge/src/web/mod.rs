@@ -181,6 +181,7 @@ pub struct UiSnapshot {
     pub session_resumed: bool,
     pub pos_x: f32,
     pub pos_y: f32,
+    pub elev_m: f32,
     pub heading_rad: f32,
     pub active_route: Option<ActiveRouteSummary>,
     pub history: Vec<UiHistoryPoint>,
@@ -604,6 +605,7 @@ mod tests {
             session_resumed: false,
             pos_x: 0.0,
             pos_y: 0.0,
+            elev_m: 0.0,
             heading_rad: 0.0,
             active_route: None,
             history: vec![],
@@ -1630,7 +1632,8 @@ mod tests {
         let active: ActiveRouteSummary = serde_json::from_str(&body).unwrap();
         assert_eq!(active.current_wp, 2);
         assert!((active.distance_to_next_m - 85.0).abs() < 1e-3);
-        assert!((active.distance_done_m - 200.0).abs() < 1e-3);
+        assert!((active.distance_done_m - 115.0).abs() < 1e-3);
+        assert!((active.distance_remaining_m - 185.0).abs() < 1e-3);
 
         // Explicit start_mode: "start" begins at wp[0] even when live pos is past wp[1].
         let (st, body) = http_req(

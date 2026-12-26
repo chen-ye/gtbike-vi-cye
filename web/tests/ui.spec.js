@@ -67,22 +67,82 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   const btnMenu = page.getByTestId('btn-toggle-menu');
   const segHud = page.getByTestId('seg-hud');
   await expect(btnDrive).toHaveAttribute('aria-pressed', 'true');
-  await expect(btnDrive).toHaveText('Bike Control');
+  await expect(btnDrive).toHaveText('BIKE CONTROL');
   await expect(btnAutosteer).toHaveAttribute('aria-pressed', 'false');
+  await expect(btnAutosteer).toHaveText('AUTOSTEER');
   await expect(btnPage).toHaveAttribute('aria-pressed', 'false');
+  await expect(btnPage).toHaveText('MAP');
   await expect(btnMenu).toHaveAttribute('aria-pressed', 'false');
-  await expect(btnMenu).toHaveText('Menu');
-  await expect(segHud.getByRole('button', { name: 'Full' })).toHaveAttribute(
+  await expect(btnMenu).toHaveText('MENU');
+  await expect(segHud.getByRole('button', { name: 'FULL' })).toHaveAttribute(
     'aria-pressed',
     'true',
   );
 
-  // Clicking Comp on In-Game HUD sends direct set_hud_mode action with arg=1.
-  await segHud.getByRole('button', { name: 'Comp' }).click();
+  // Verify v5 #ride typography, labels, symmetry, and layout invariants.
+  const v5Copy = await page.getByTestId('head-unit-lcd').innerText();
+  expect(v5Copy).not.toContain('ROAD GRADE');
+  expect(v5Copy).not.toContain('ELEVATION');
+  expect(v5Copy).not.toContain('VIRTUAL SPEED');
+  expect(v5Copy).not.toContain('CLIMB');
+  expect(v5Copy).not.toContain('5M PWR / HR');
+  expect(v5Copy).not.toContain('ELEV / GRADE');
+  expect(v5Copy).not.toContain('BPM');
+  expect(v5Copy).not.toContain('RPM');
+  await expect(page.getByTestId('chart-power-hr')).toContainText('5 min');
+  await expect(page.getByTestId('chart-power-hr')).toContainText('FTP 250 W');
+  await expect(page.getByTestId('val-hr')).toContainText('bpm');
+  await expect(page.getByTestId('val-cadence')).toContainText('rpm');
+  await expect(page.getByTestId('cell-time')).toBeVisible();
+  await expect(page.getByTestId('val-duration')).toBeVisible();
+  // Symmetrical HEART header: sensor token sits strictly to the LEFT of HEART label.
+  const hrmOrderOk = await page.evaluate(() => {
+    const tok = document.querySelector('[data-testid="hud-sensor-hrm"]');
+    const row = tok?.closest('.band-label-row');
+    const lbl = row?.querySelector('.r-label');
+    if (!tok || !lbl) return false;
+    return tok.getBoundingClientRect().right <= lbl.getBoundingClientRect().left + 1;
+  });
+  expect(hrmOrderOk, 'HRM token sits left of HEART label').toBe(true);
+  // Band 4 STEER sits below the 2x2 riding grid.
+  const steerBelowGrid = await page.evaluate(() => {
+    const grid = document.querySelector('.lcd-riding-strip')?.getBoundingClientRect();
+    const steer = document.querySelector('[data-testid="band-steer"]')?.getBoundingClientRect();
+    return Boolean(grid && steer && steer.top >= grid.bottom - 1);
+  });
+  expect(steerBelowGrid, 'STEER band sits below 2x2 grid').toBe(true);
+  // Strict 3-size (32px / 22px / 11px) typography inside .head-unit-lcd on #ride.
+  const badFontSizes = await page.evaluate(() => {
+    const lcd = document.querySelector('[data-testid="head-unit-lcd"]');
+    if (!lcd) return ['missing lcd'];
+    const allowed = new Set(['32px', '22px', '11px']);
+    /** @type {string[]} */
+    const bad = [];
+    for (const el of lcd.querySelectorAll('.lcd-page-data *')) {
+      const style = getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden') continue;
+      if (el instanceof SVGElement) continue;
+      const hasDirectText = Array.from(el.childNodes).some(
+        (n) => n.nodeType === Node.TEXT_NODE && (n.textContent ?? '').trim().length > 0,
+      );
+      if (!hasDirectText) continue;
+      if (!allowed.has(style.fontSize)) {
+        bad.push(`${el.tagName}.${el.className}="${el.textContent?.trim()}" -> ${style.fontSize}`);
+      }
+    }
+    return bad;
+  });
+  expect(badFontSizes, 'LCD font sizes strictly 32px / 22px / 11px').toEqual([]);
+  // Selective TRAINER hidden when synced with road grade; IN-GAME shown honestly while game is offline at non-zero virtual speed.
+  await expect(page.getByTestId('val-trainer-grade')).toHaveCount(0);
+  await expect(page.getByTestId('val-speed-actual')).toContainText('0.0 IN-GAME');
+
+  // Clicking COMP on In-Game HUD sends direct set_hud_mode action with arg=1.
+  await segHud.getByRole('button', { name: 'COMP' }).click();
   await expect
     .poll(() => sentActions.some((a) => a.action === 'set_hud_mode' && a.arg === 1))
     .toBe(true);
-  await segHud.getByRole('button', { name: 'Full' }).click();
+  await segHud.getByRole('button', { name: 'FULL' }).click();
 
   // Clicking a non-nominal HUD token jumps straight to #settings via URL hash (combined Sensors + Settings).
   await page.getByTestId('hud-sensor-ftms').click();
@@ -125,9 +185,10 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await expect(page.locator('.led-slot.is-lit .led-label').last()).toHaveText('Z7');
   await expect(page.getByTestId('val-power-sub')).toContainText('180% FTP');
   await expect(page.getByTestId('val-grade')).toContainText('+8.0');
-  await expect(page.getByTestId('val-trainer-grade')).toContainText('+4.0%');
+  await expect(page.getByTestId('val-trainer-grade')).toContainText('+4.0% TRAINER');
   await expect(page.getByTestId('hud-sensor-grade')).toHaveText('OVERRIDE');
   await expect(page.getByTestId('val-steer')).toContainText('+18.0');
+  await expect(page.getByTestId('val-speed-actual')).toContainText('IN-GAME');
   await expect
     .poll(async () => {
       const text = await page.getByTestId('val-speed').innerText();
@@ -369,6 +430,7 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await expect(page.getByTestId('btn-reset-ride')).toBeVisible();
   await page.getByTestId('btn-menu-back').click();
   await expect(page.getByTestId('val-speed')).toContainText('0.0');
+  await expect(page.getByTestId('val-speed-actual')).toHaveCount(0);
 
   // Combined #settings view: Sensors + Physics & Trainer + Preferences & Autosteer (no config path inside Preferences card).
   await page.getByTestId('nav-settings').click();
@@ -769,6 +831,7 @@ test('responsive viewports have no horizontal overflow and capture screenshots',
     { name: 'ride-desktop', width: 1280, height: 800 },
     { name: 'ride-tablet', width: 820, height: 900 },
     { name: 'ride-mobile', width: 390, height: 844 },
+    { name: 'ride-mobile-360', width: 360, height: 800 },
   ];
 
   let rideDesktopHeaderH = 0;
@@ -776,14 +839,32 @@ test('responsive viewports have no horizontal overflow and capture screenshots',
   for (const vp of rideViewports) {
     await page.setViewportSize({ width: vp.width, height: vp.height });
     await page.waitForTimeout(150);
-    const metrics = await page.evaluate(() => ({
-      overflow: document.documentElement.scrollWidth - window.innerWidth,
-      scrollHeight: document.documentElement.scrollHeight,
-      headerHeight: document.querySelector('header.topbar')?.getBoundingClientRect().height ?? 0,
-      powerRowHeight:
-        document.querySelector('.lcd-band .band-label-row')?.getBoundingClientRect().height ?? 0,
-    }));
+    const metrics = await page.evaluate(() => {
+      const allowed = new Set(['32px', '22px', '11px']);
+      const badSizes = [];
+      for (const el of document.querySelectorAll(
+        '[data-testid="head-unit-lcd"] .lcd-page-data *',
+      )) {
+        const s = getComputedStyle(el);
+        if (s.display === 'none' || s.visibility === 'hidden' || el instanceof SVGElement) continue;
+        const hasText = Array.from(el.childNodes).some(
+          (n) => n.nodeType === Node.TEXT_NODE && (n.textContent ?? '').trim().length > 0,
+        );
+        if (hasText && !allowed.has(s.fontSize)) {
+          badSizes.push(`${el.tagName}.${el.className}:${s.fontSize}`);
+        }
+      }
+      return {
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        scrollHeight: document.documentElement.scrollHeight,
+        headerHeight: document.querySelector('header.topbar')?.getBoundingClientRect().height ?? 0,
+        powerRowHeight:
+          document.querySelector('.lcd-band .band-label-row')?.getBoundingClientRect().height ?? 0,
+        badSizes,
+      };
+    });
     expect(metrics.overflow, `${vp.name} horizontal overflow`).toBeLessThanOrEqual(0);
+    expect(metrics.badSizes, `${vp.name} strict 32/22/11 LCD font sizes`).toEqual([]);
     expect(
       metrics.powerRowHeight,
       `${vp.name} POWER label row stays single line`,
@@ -797,15 +878,20 @@ test('responsive viewports have no horizontal overflow and capture screenshots',
           .querySelector('[data-testid="head-unit-lcd"]')
           ?.getBoundingClientRect();
         const strip = document.querySelector('.lcd-riding-strip')?.getBoundingClientRect();
+        const steer = document.querySelector('[data-testid="band-steer"]')?.getBoundingClientRect();
         const hudRail = document.querySelector('.bezel-hud-rail')?.getBoundingClientRect();
         return {
           scrollHeight: document.documentElement.scrollHeight,
           lcdBottom: lcd?.bottom ?? 0,
           stripBottom: strip?.bottom ?? 0,
+          steerBottom: steer?.bottom ?? 0,
           hudRailBottom: hudRail?.bottom ?? 0,
         };
       });
       expect(dualClip.stripBottom, 'dual-pane riding strip not clipped').toBeLessThanOrEqual(
+        dualClip.lcdBottom + 0.5,
+      );
+      expect(dualClip.steerBottom, 'dual-pane STEER band not clipped').toBeLessThanOrEqual(
         dualClip.lcdBottom + 0.5,
       );
       expect(dualClip.scrollHeight, 'dual-pane 1440x900 fits above fold').toBeLessThanOrEqual(900);
@@ -1248,9 +1334,9 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
 
   await page.getByTestId('nav-ride').click();
   await expect(page.getByTestId('hud-route-name')).toHaveText('Vice Beach Test Loop');
-  await expect(page.getByTestId('val-distance-left')).toContainText('left');
-  await expect(page.getByTestId('val-route-wp')).not.toContainText('WP');
-  await expect(page.getByTestId('val-route-wp')).toContainText('LOOP');
+  await expect(page.getByTestId('val-distance-left')).toContainText('LEFT');
+  await expect(page.getByTestId('val-route-wp')).toHaveCount(0);
+  await expect(page.getByTestId('cell-distance')).not.toContainText('WP');
   await expect(page.getByTestId('route-sparkline')).toBeVisible();
 
   // Flip LCD to Map Page -> egocentric minimap fills LCD with live route overlay strip (no WP noise).
@@ -1282,7 +1368,7 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
   await page.getByTestId('btn-toggle-page').click();
   await expect(page.getByTestId('ride-minimap')).toBeHidden();
 
-  // Verify zero horizontal overflow and aligned route/steering cells on Route-Mode #ride at 390x844 mobile.
+  // Verify zero horizontal overflow and aligned DIST/TIME cells on Route-Mode #ride at 390x844 mobile.
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(100);
   const mobileOverflow = await page.evaluate(
@@ -1291,29 +1377,41 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
   expect(mobileOverflow).toBeLessThanOrEqual(0);
   const rideAlign = await page.evaluate(() => {
     const routeCell = document.querySelector('.lcd-cell.is-route');
-    const steerCell = routeCell?.nextElementSibling;
-    if (!routeCell || !steerCell) return null;
+    const timeCell = routeCell?.nextElementSibling;
+    if (!routeCell || !timeCell) return null;
     const routeLabelRow = routeCell.querySelector('.cell-label-row');
-    const steerLabelRow = steerCell.querySelector('.cell-label-row');
-    const routeVal = routeCell.querySelector('.lcd-val');
-    const steerVal = steerCell.querySelector('.lcd-val');
+    const timeLabelRow = timeCell.querySelector('.cell-label-row');
+    const routeVal = routeCell.querySelector('.hw-val-row');
+    const timeVal = timeCell.querySelector('.hw-val-row');
     const routeLink = routeCell.querySelector('.route-name-link');
     const stopBtn = routeCell.querySelector('.hud-route-stop');
-    if (!routeLabelRow || !steerLabelRow || !routeVal || !steerVal || !routeLink || !stopBtn) {
+    const spark = routeCell.querySelector('[data-testid="route-sparkline"]');
+    if (
+      !routeLabelRow ||
+      !timeLabelRow ||
+      !routeVal ||
+      !timeVal ||
+      !routeLink ||
+      !stopBtn ||
+      !spark
+    ) {
       return null;
     }
     const linkStyle = getComputedStyle(routeLink);
     return {
       labelRowTopDiff: Math.abs(
-        routeLabelRow.getBoundingClientRect().top - steerLabelRow.getBoundingClientRect().top,
+        routeLabelRow.getBoundingClientRect().top - timeLabelRow.getBoundingClientRect().top,
       ),
       valTopDiff: Math.abs(
-        routeVal.getBoundingClientRect().top - steerVal.getBoundingClientRect().top,
+        routeVal.getBoundingClientRect().top - timeVal.getBoundingClientRect().top,
       ),
       valBottomDiff: Math.abs(
-        routeVal.getBoundingClientRect().bottom - steerVal.getBoundingClientRect().bottom,
+        routeVal.getBoundingClientRect().bottom - timeVal.getBoundingClientRect().bottom,
       ),
       stopHeight: stopBtn.getBoundingClientRect().height,
+      sparkHeight: spark.getBoundingClientRect().height,
+      sparkTop: spark.getBoundingClientRect().top,
+      valBottom: routeVal.getBoundingClientRect().bottom,
       linkBottom: routeLink.getBoundingClientRect().bottom,
       valTop: routeVal.getBoundingClientRect().top,
       linkOverflow: linkStyle.overflow,
@@ -1325,8 +1423,10 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
   expect(rideAlign?.labelRowTopDiff).toBeLessThanOrEqual(2);
   expect(rideAlign?.valTopDiff).toBeLessThanOrEqual(2);
   expect(rideAlign?.valBottomDiff).toBeLessThanOrEqual(2);
-  expect(rideAlign?.stopHeight).toBeGreaterThanOrEqual(24);
-  expect(rideAlign?.stopHeight).toBeLessThanOrEqual(26);
+  expect(rideAlign?.stopHeight).toBeGreaterThanOrEqual(10);
+  expect(rideAlign?.stopHeight).toBeLessThanOrEqual(20);
+  expect(rideAlign?.sparkHeight).toBeLessThanOrEqual(16);
+  expect(rideAlign?.valBottom ?? 999).toBeLessThanOrEqual((rideAlign?.sparkTop ?? 0) + 1);
   expect(rideAlign?.linkBottom ?? 999).toBeLessThanOrEqual((rideAlign?.valTop ?? 0) + 0.5);
   expect(rideAlign?.linkOverflow).toBe('hidden');
   expect(rideAlign?.linkTextOverflow).toBe('ellipsis');
@@ -1872,6 +1972,7 @@ test('Upcoming 2 km terrain profile renders in #ride Band 3 when active route in
   await page.goto('/#ride');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
   await expect(page.getByTestId('chart-elev-grade')).toHaveAttribute('data-has-upcoming', 'true');
+  await expect(page.getByTestId('chart-elev-grade')).not.toContainText('ELEV / GRADE');
   await expect(page.getByTestId('elev-chart-upcoming')).toContainText('NEXT 2.0 km');
   await expect(page.getByTestId('elev-chart-upcoming')).toContainText('Δ 50 m');
 

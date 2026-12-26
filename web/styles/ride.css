@@ -1,52 +1,230 @@
-/* ---------- Bike Computer Telemetry Bezel ---------- */
+/* ---------- Bike Computer Telemetry Bezel (v5 3-Size / 5-Role System) ---------- */
 .head-unit {
+  --hw-font: var(--font-display);
+  --t-hero: 32px;
+  --t-val: 22px;
+  --t-meta: 11px;
+  --t-sub: var(--t-meta);
+  --t-label: var(--t-meta);
+  --t-tag: var(--t-meta);
   background: linear-gradient(180deg, var(--shell-top) 0%, var(--shell-bot) 100%);
   border: 1px solid var(--border-bezel);
   border-radius: var(--radius-bezel);
-  padding: 12px 14px 9px;
+  padding: 10px 12px 9px;
   box-shadow: inset 0 1px 0 var(--bevel-top), 0 12px 30px rgba(0, 0, 0, 0.42);
   display: grid;
-  gap: 9px;
+  gap: 8px;
+  font-family: var(--hw-font);
+  font-stretch: condensed;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+  min-width: 0;
+}
+
+.head-unit-brow,
+.head-unit-lcd,
+.bezel-controls,
+.head-unit-brow *,
+.head-unit-lcd *,
+.head-unit-lcd button,
+.bezel-controls button {
+  font-family: var(--hw-font);
+  font-stretch: condensed;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Optical cap-to-alphabetic trim across all LCD readouts, labels, units & tags */
+.head-unit-lcd .r-hero,
+.head-unit-lcd .r-val,
+.head-unit-lcd .r-sub,
+.head-unit-lcd .r-label,
+.head-unit-lcd .r-tag,
+.head-unit-lcd .hw-num,
+.head-unit-lcd .hw-unit,
+.head-unit-lcd .hw-deg-full,
+.head-unit-lcd .hw-tok-txt,
+.head-unit-lcd .chart-tag,
+.head-unit-lcd .chart-now-tag,
+.head-unit-brow .led-label {
+  text-box-trim: trim-both;
+  text-box-edge: cap alphabetic;
+  /* biome-ignore lint/correctness/noUnknownProperty: CSS Inline Layout Level 3 shorthand */
+  text-box: trim-both cap alphabetic;
+}
+
+/* 5 semantic roles mapped strictly onto 3 font sizes (32px / 22px / 11px) */
+.head-unit .r-hero {
+  font-size: var(--t-hero);
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.015em;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.head-unit .r-hero.is-empty {
+  color: var(--hw-muted);
+}
+
+.head-unit .r-hero.is-soft {
+  color: #e2e8f0;
+}
+
+.head-unit .r-val {
+  font-size: var(--t-val);
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: -0.01em;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.head-unit .r-val.is-empty {
+  color: var(--hw-muted);
+}
+
+.head-unit .r-val.is-soft {
+  color: #e2e8f0;
+}
+
+.head-unit .r-sub {
+  font-size: var(--t-sub);
+  font-weight: 600;
+  line-height: 1;
+  color: var(--hw-muted);
+  white-space: nowrap;
+}
+
+.head-unit .r-sub .v-pri {
+  color: var(--text);
+}
+
+.head-unit .r-label {
+  font-size: var(--t-label);
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--hw-muted);
+  white-space: nowrap;
+}
+
+.head-unit .r-tag {
+  font-size: var(--t-tag);
+  font-weight: 700;
+  line-height: 1;
+  letter-spacing: 0.04em;
+  white-space: nowrap;
+}
+
+/* Baseline-locked metric + unit container (blockifies children for trim-both) */
+.hw-metric {
+  display: inline-flex;
+  align-items: baseline;
+  white-space: nowrap;
+}
+
+.hw-num {
+  display: inline-block;
+}
+
+.hw-unit {
+  display: inline-block;
+  font-size: var(--t-meta);
+  font-weight: 600;
+  line-height: 1;
+  color: var(--hw-muted);
+  margin-left: 3px;
+}
+
+.hw-unit.is-tight {
+  margin-left: 1px;
+}
+
+/* Band 1 POWER hero + right-stacked secondary readouts (cap-top & baseline locked) */
+.hw-hero-split {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.hw-sub-stack {
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  min-width: 0;
+}
+
+/* Band 2 GRADE hero + selective inline TRAINER sub-read */
+.hw-hero-row {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.hw-val-row {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.hw-steer-angle {
+  display: inline-flex;
+  align-items: baseline;
+  white-space: nowrap;
+}
+
+.hw-steer-num {
+  color: var(--text);
+}
+
+.hw-deg-full {
+  display: inline-block;
+  font-size: var(--t-meta);
+  font-weight: 600;
+  line-height: 1;
+  color: var(--text);
+}
+
+.hw-tok-txt {
+  display: inline-block;
 }
 
 /* 7-Zone Coggan FTP LED Strip */
 .head-unit-brow {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
-  gap: 8px;
+  gap: 5px;
   padding: 0 2px;
 }
 
 .led-slot {
   display: grid;
-  gap: 4px;
+  gap: 3px;
   justify-items: center;
 }
 
 .led-bar {
   width: 100%;
-  height: 7px;
+  height: 6px;
   border-radius: var(--radius-pill);
-  background: rgba(255, 255, 255, 0.085);
-  border: 1px solid rgba(0, 0, 0, 0.45);
-  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.65);
+  background: rgba(255, 255, 255, 0.1);
   transition: background var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
 }
 
 .led-slot.is-lit .led-bar {
   background: var(--led-color);
-  border-color: color-mix(in srgb, var(--led-color) 70%, var(--qr-paper));
-  box-shadow: 0 0 8px color-mix(in srgb, var(--led-color) 52%, transparent);
+  box-shadow: 0 1px 6px color-mix(in srgb, var(--led-color) 48%, transparent);
 }
 
 .led-label {
-  font-family: var(--font-display);
-  font-stretch: condensed;
-  font-size: var(--text-2xs);
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  line-height: 1;
-  color: var(--label);
+  color: var(--hw-muted);
 }
 
 .led-slot.is-lit .led-label {
@@ -58,7 +236,7 @@
   background: var(--surface-lcd);
   border: 1px solid var(--lcd-border);
   border-radius: 9px;
-  box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.62);
+  box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.6);
   overflow: hidden;
   display: grid;
 }
@@ -70,9 +248,9 @@
 }
 
 .lcd-band {
-  padding: 13px 16px;
+  padding: 9px 10px;
   display: grid;
-  gap: 9px;
+  gap: 8px;
   min-width: 0;
 }
 
@@ -82,16 +260,16 @@
 
 .band-head {
   display: flex;
-  align-items: flex-start;
+  align-items: flex-end;
   justify-content: space-between;
-  gap: var(--space-3);
+  gap: 8px;
   min-width: 0;
 }
 
 .band-primary,
 .band-secondary {
   display: grid;
-  gap: 3px;
+  gap: 6px;
   min-width: 0;
 }
 
@@ -100,21 +278,16 @@
   justify-items: end;
 }
 
-.lcd-sub.is-spacer {
-  visibility: hidden;
-  pointer-events: none;
-  user-select: none;
-}
-
 .band-label-row {
   display: inline-flex;
   align-items: center;
   flex-wrap: nowrap;
-  gap: 6px;
-  min-height: 24px;
+  gap: 5px;
+  min-height: 12px;
+  height: 12px;
   white-space: nowrap;
   min-width: 0;
-  overflow: hidden;
+  overflow: visible;
 }
 
 .band-label-right {
@@ -126,8 +299,9 @@
   align-items: center;
   justify-content: space-between;
   flex-wrap: nowrap;
-  gap: 6px;
-  height: 24px;
+  gap: 4px;
+  min-height: 14px;
+  height: 14px;
   min-width: 0;
 }
 
@@ -138,27 +312,36 @@
   font-weight: 600;
   letter-spacing: 0.09em;
   text-transform: uppercase;
-  color: var(--label);
+  color: var(--hw-muted);
   line-height: 1.2;
   white-space: nowrap;
 }
 
 /* Borderless Quiet-Dark HUD Status Token (hidden when nominal live) */
 .hud-token {
+  position: relative;
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  min-height: 24px;
-  padding: 0 3px;
-  font-family: var(--font-mono);
-  font-size: var(--text-2xs);
-  font-weight: 600;
+  min-height: 0;
+  padding: 0;
+  font-family: var(--hw-font);
+  font-stretch: condensed;
+  font-size: var(--t-tag);
+  font-weight: 700;
   letter-spacing: 0.04em;
   line-height: 1;
   text-transform: uppercase;
   text-decoration: none;
   white-space: nowrap;
+  color: var(--hw-muted);
   transition: color var(--dur-fast) var(--ease-out), opacity var(--dur-fast) var(--ease-out);
+}
+
+.hud-token::after {
+  content: "";
+  position: absolute;
+  inset: -8px -6px;
 }
 
 .hud-token:hover {
@@ -198,73 +381,6 @@
   background: var(--red);
 }
 
-.lcd-hero {
-  font-family: var(--font-display);
-  font-stretch: condensed;
-  font-variant-numeric: tabular-nums;
-  font-size: var(--text-hero);
-  font-weight: 700;
-  line-height: 0.98;
-  letter-spacing: -0.01em;
-  color: var(--text);
-  white-space: nowrap;
-}
-
-.lcd-hr {
-  color: var(--hr-coral);
-}
-
-.lcd-hr.is-empty {
-  color: var(--muted);
-}
-
-.lcd-elev {
-  color: var(--text-secondary);
-}
-
-.lcd-val {
-  font-family: var(--font-display);
-  font-stretch: condensed;
-  font-variant-numeric: tabular-nums;
-  font-size: var(--text-xl);
-  font-weight: 700;
-  line-height: 1.04;
-  letter-spacing: -0.01em;
-  color: var(--text);
-  white-space: nowrap;
-}
-
-.lcd-unit {
-  font-family: var(--font-display);
-  font-stretch: condensed;
-  font-size: 0.875rem;
-  font-weight: 600;
-  color: var(--muted);
-  margin-left: 4px;
-  letter-spacing: 0.02em;
-}
-
-.lcd-unit.is-tight {
-  margin-left: 1px;
-}
-
-.lcd-unit.is-deg {
-  margin-left: 1px;
-  font-size: 1em;
-  line-height: 1;
-}
-
-.lcd-sub {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: var(--text-xs);
-  color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 100%;
-}
-
 .grade-up {
   color: var(--amber);
 }
@@ -282,9 +398,9 @@
   position: relative;
   background: var(--chart-bg);
   border: 1px solid var(--lcd-border);
-  border-radius: 6px;
+  border-radius: 5px;
   overflow: hidden;
-  height: 92px;
+  height: 68px;
 }
 
 .chart-well svg {
@@ -339,32 +455,39 @@
   font-family: var(--font-display);
   font-stretch: condensed;
   font-variant-numeric: tabular-nums;
-  font-size: var(--text-xs);
-  font-weight: 600;
-  letter-spacing: 0.08em;
+  font-size: var(--text-2xs);
+  font-weight: 700;
+  letter-spacing: 0.04em;
   color: rgba(203, 213, 225, 0.85);
   pointer-events: none;
   line-height: 1;
 }
 
+.head-unit-lcd .chart-well .chart-tag {
+  font-family: var(--hw-font);
+  font-size: var(--t-tag);
+  color: var(--hw-muted);
+}
+
 .chart-tag-tl {
-  left: 7px;
+  left: 6px;
 }
 
 .chart-tag-tr {
-  right: 7px;
+  right: 6px;
 }
 
 .chart-now-tag {
   position: absolute;
-  bottom: 8px;
-  transform: translateX(4px);
-  font-family: var(--font-mono);
-  font-size: var(--text-2xs);
+  bottom: 5px;
+  transform: translateX(6px);
+  font-family: var(--hw-font);
+  font-size: var(--t-tag);
   font-weight: 700;
-  letter-spacing: 0.06em;
+  letter-spacing: 0.04em;
   line-height: 1;
-  color: var(--text-secondary);
+  color: #e2e8f0;
+  text-shadow: 0 1px 3px #0a0e14;
   pointer-events: none;
 }
 
@@ -375,36 +498,42 @@
   white-space: nowrap;
 }
 
-/* Lower Riding Strip (4 crisp LCD cells) */
+/* Band 3: 2x2 Riding Grid (identical 4 cells across desktop dual-pane & mobile) */
 .lcd-riding-strip {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .lcd-cell {
-  padding: 11px 16px;
+  position: relative;
+  padding: 8px 10px 9px;
   display: grid;
-  gap: 4px;
+  gap: 6px;
   align-content: start;
   min-width: 0;
+  overflow: hidden;
 }
 
-.lcd-cell + .lcd-cell {
+.lcd-cell:nth-child(even) {
   border-left: 1px solid var(--lcd-divider);
 }
 
-/* Route-Mode Distance Cell (background sparkline + distance done/left + WP progress) */
+.lcd-cell:nth-child(n + 3) {
+  border-top: 1px solid var(--lcd-divider);
+}
+
+/* Route-Mode DIST Cell (bottom-strip 14px sparkline below text) */
 .lcd-cell.is-route {
-  position: relative;
-  overflow: hidden;
+  padding-bottom: 17px;
 }
 
 .route-sparkline {
   position: absolute;
-  inset: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
   width: 100%;
-  height: 100%;
-  opacity: 0.72;
+  height: 14px;
   pointer-events: none;
   z-index: 0;
 }
@@ -414,24 +543,34 @@
   z-index: 1;
 }
 
-.route-name-link {
-  display: block;
+.hw-route-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 24px;
-  padding: 3px 0;
-  font-family: var(--font-display);
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.route-name-link {
+  display: inline-block;
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 0;
+  padding: 0;
+  font-family: var(--hw-font);
   font-stretch: condensed;
-  font-size: var(--text-2xs);
-  font-weight: 700;
-  letter-spacing: 0.08em;
+  font-size: var(--t-label);
+  font-weight: 600;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   color: var(--sky-text);
   text-decoration: none;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  line-height: 1.5;
+  line-height: 1;
 }
 
 .route-name-link:hover {
@@ -445,21 +584,27 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 24px;
-  height: 24px;
+  min-height: 0;
+  height: auto;
   border: 0;
-  padding: 0 7px;
-  margin: 0 -2px 0 0;
-  border-radius: 4px;
-  background: var(--red-soft);
+  padding: 2px 5px;
+  margin: 0;
+  border-radius: 3px;
+  background: rgba(239, 68, 68, 0.18);
   color: var(--red-text);
-  font-family: var(--font-mono);
-  font-size: var(--text-2xs);
+  font-family: var(--hw-font);
+  font-size: var(--t-tag);
   font-weight: 700;
-  letter-spacing: 0.05em;
+  letter-spacing: 0.04em;
   line-height: 1;
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+}
+
+.hud-route-stop::after {
+  content: "";
+  position: absolute;
+  inset: -10px -6px;
 }
 
 .hud-route-stop:hover {
@@ -467,41 +612,14 @@
   color: var(--red-pale);
 }
 
-.lcd-val-route {
+/* Band 4: Full-width STEER bar below 2x2 */
+.lcd-steer-band {
+  padding: 8px 10px;
+  border-top: 1px solid var(--lcd-divider);
   display: flex;
-  align-items: baseline;
-  gap: 8px;
+  align-items: center;
+  gap: 7px;
   min-width: 0;
-}
-
-.route-rem {
-  font-family: var(--font-display);
-  font-stretch: condensed;
-  font-variant-numeric: tabular-nums;
-  font-size: 0.875rem;
-  font-weight: 600;
-  color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
-}
-
-.route-sub-row {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 6px;
-  min-width: 0;
-}
-
-.route-wp {
-  min-width: 0;
-  flex: 1 1 auto;
-}
-
-.route-time {
-  flex: 0 0 auto;
 }
 
 /* ---------- Unified Bike Computer LCD Pages & Outer Bezel Controls (#ride) ---------- */
@@ -587,6 +705,11 @@ gtb-ride-minimap {
   line-height: 1.25;
   pointer-events: none;
   max-width: calc(100% - 16px);
+}
+
+.head-unit-lcd .minimap-attribution {
+  font-family: var(--hw-font);
+  font-size: var(--t-meta);
 }
 
 .lcd-page-map .minimap-attribution {
@@ -676,21 +799,21 @@ gtb-ride-minimap {
 }
 
 .map-hud-lbl {
-  font-family: var(--font-display);
+  font-family: var(--hw-font);
   font-stretch: condensed;
-  font-size: var(--text-2xs);
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  color: var(--label);
+  font-size: var(--t-label);
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  color: var(--hw-muted);
 }
 
 .map-hud-val {
-  font-family: var(--font-display);
+  font-family: var(--hw-font);
   font-stretch: condensed;
   font-variant-numeric: tabular-nums;
-  font-size: 1.125rem;
+  font-size: var(--t-val);
   font-weight: 700;
-  line-height: 1.1;
+  line-height: 1;
   color: var(--text);
   white-space: nowrap;
   overflow: hidden;
@@ -698,9 +821,9 @@ gtb-ride-minimap {
 }
 
 .map-hud-unit {
-  font-size: 0.75rem;
+  font-size: var(--t-meta);
   font-weight: 600;
-  color: var(--muted);
+  color: var(--hw-muted);
   margin-left: 3px;
 }
 
@@ -979,13 +1102,23 @@ gtb-ride-minimap {
   color: var(--green-text);
 }
 
+.lcd-steer-band .mini-str-bar {
+  position: relative;
+  flex: 1 1 auto;
+  min-width: 34px;
+  height: 6px;
+  margin-top: 0;
+  border-radius: var(--radius-pill);
+  background: #18202c;
+  border: 0;
+  overflow: hidden;
+}
+
 .mini-str-bar {
   position: relative;
-  height: 7px;
-  margin-top: 4px;
+  height: 6px;
   border-radius: var(--radius-pill);
-  background: var(--menu-btn-hover-bg);
-  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: #18202c;
   overflow: hidden;
 }
 
@@ -996,7 +1129,7 @@ gtb-ride-minimap {
   left: 50%;
   width: 1.5px;
   transform: translateX(-50%);
-  background: rgba(255, 255, 255, 0.36);
+  background: rgba(255, 255, 255, 0.45);
   z-index: 2;
 }
 
@@ -1015,14 +1148,14 @@ gtb-ride-minimap {
 /* Physical Tactile Hardware Buttons Docked to Outer Lower Bezel */
 .bezel-controls {
   display: grid;
-  gap: 10px;
-  padding-top: 3px;
+  gap: 8px;
+  padding-top: 2px;
 }
 
 .bezel-btn-row {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
+  grid-template-columns: 1.25fr 1.05fr 0.72fr 0.78fr;
+  gap: 6px;
 }
 
 .bezel-btn-row.is-3col {
@@ -1035,18 +1168,18 @@ gtb-ride-minimap {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-height: 40px;
-  padding: 0 12px;
-  border-radius: 8px;
+  min-height: 36px;
+  padding: 0 8px;
+  border-radius: 7px;
   border: 1px solid var(--btn-border);
   background: linear-gradient(180deg, var(--bezel-btn-top) 0%, var(--bezel-btn-bot) 100%);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.07), 0 2px 4px rgba(0, 0, 0, 0.5);
-  color: var(--muted);
-  font-family: var(--font-display);
+  color: var(--hw-muted);
+  font-family: var(--hw-font);
   font-stretch: condensed;
-  font-size: var(--text-sm);
-  font-weight: 700;
-  letter-spacing: 0.09em;
+  font-size: var(--t-label);
+  font-weight: 600;
+  letter-spacing: 0.06em;
   text-transform: uppercase;
   white-space: nowrap;
   cursor: pointer;
@@ -1082,11 +1215,12 @@ gtb-ride-minimap {
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.09), 0 2px 5px rgba(0, 0, 0, 0.52);
 }
 
-.bezel-btn[aria-pressed="true"]::after {
+.bezel-btn[aria-pressed="true"]::after,
+.bezel-btn.tone-green[aria-pressed="false"]::after {
   content: "";
   position: absolute;
-  left: 14px;
-  right: 14px;
+  left: 10px;
+  right: 10px;
   bottom: 0;
   height: 2px;
   border-radius: 2px 2px 0 0;
@@ -1094,6 +1228,15 @@ gtb-ride-minimap {
 
 .bezel-btn.tone-green[aria-pressed="true"]::after {
   background: var(--green);
+}
+
+.bezel-btn.tone-green[aria-pressed="false"] {
+  border-color: rgba(239, 68, 68, 0.45);
+  color: var(--red-text);
+}
+
+.bezel-btn.tone-green[aria-pressed="false"]::after {
+  background: var(--red);
 }
 
 .bezel-btn.tone-amber[aria-pressed="true"]::after {
@@ -1108,19 +1251,39 @@ gtb-ride-minimap {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding-top: 8px;
-  border-top: 1px solid rgba(255, 255, 255, 0.06);
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.bezel-hud-rail .seg-control {
+  background: var(--track-bg);
+  border-color: var(--border);
+  padding: 2px;
+  border-radius: 6px;
+}
+
+.bezel-hud-rail .seg-btn {
+  min-height: 26px;
+  font-family: var(--hw-font);
+  font-size: var(--t-tag);
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  color: var(--hw-muted);
+}
+
+.bezel-hud-rail .seg-btn[aria-pressed="true"] {
+  color: var(--text);
 }
 
 .switch-group-label {
-  font-family: var(--font-display);
+  font-family: var(--hw-font);
   font-stretch: condensed;
-  font-size: var(--text-xs);
+  font-size: var(--t-tag);
   font-weight: 700;
-  letter-spacing: 0.08em;
+  letter-spacing: 0.04em;
   text-transform: uppercase;
-  color: var(--label);
+  color: var(--hw-muted);
   white-space: nowrap;
 }
 
@@ -1156,7 +1319,7 @@ gtb-ride-minimap {
   }
 
   .head-unit-lcd.is-dual-pane .lcd-page-data {
-    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr) auto auto;
     min-height: 0;
     height: 100%;
   }
@@ -1170,7 +1333,7 @@ gtb-ride-minimap {
   .head-unit-lcd.is-dual-pane .lcd-band {
     grid-template-rows: auto minmax(0, 1fr);
     min-height: 0;
-    padding: 12px 20px;
+    padding: 12px 18px;
     gap: 8px;
   }
 
@@ -1181,21 +1344,21 @@ gtb-ride-minimap {
 
   .head-unit-lcd.is-dual-pane .chart-well {
     height: 100%;
-    min-height: 80px;
+    min-height: 68px;
     max-height: 170px;
     align-self: stretch;
   }
 
   .head-unit-lcd.is-dual-pane .lcd-cell {
-    padding: 12px 18px;
+    padding: 10px 18px 11px;
   }
 
-  .head-unit-lcd.is-dual-pane .lcd-hero {
-    font-size: 2.75rem;
+  .head-unit-lcd.is-dual-pane .lcd-cell.is-route {
+    padding-bottom: 18px;
   }
 
-  .head-unit-lcd.is-dual-pane .lcd-val {
-    font-size: 2rem;
+  .head-unit-lcd.is-dual-pane .lcd-steer-band {
+    padding: 9px 18px;
   }
 }
 
@@ -1208,16 +1371,16 @@ gtb-ride-minimap {
 
   .shell.is-ride-view .head-unit {
     width: 100%;
-    gap: 11px;
-    padding: 14px 16px 12px;
+    gap: 10px;
+    padding: 12px 16px 10px;
   }
 
   .shell.is-ride-view .head-unit-lcd {
-    min-height: 500px;
+    min-height: 440px;
   }
 
   .shell.is-ride-view .lcd-page-data {
-    grid-template-rows: minmax(0, 1fr) auto;
+    grid-template-rows: minmax(0, 1fr) auto auto;
     min-height: 0;
     height: 100%;
   }
@@ -1229,27 +1392,27 @@ gtb-ride-minimap {
   .shell.is-ride-view .lcd-band {
     grid-template-rows: auto minmax(0, 1fr);
     min-height: 0;
-    padding: 18px 20px;
-    gap: 12px;
+    padding: 14px 18px;
+    gap: 10px;
   }
 
   .shell.is-ride-view .chart-well {
     height: 100%;
-    min-height: 145px;
+    min-height: 120px;
     max-height: 220px;
     align-self: stretch;
   }
 
   .shell.is-ride-view .lcd-cell {
-    padding: 16px 20px;
+    padding: 12px 18px 13px;
   }
 
-  .shell.is-ride-view .lcd-hero {
-    font-size: 2.875rem;
+  .shell.is-ride-view .lcd-cell.is-route {
+    padding-bottom: 18px;
   }
 
-  .shell.is-ride-view .lcd-val {
-    font-size: 2.05rem;
+  .shell.is-ride-view .lcd-steer-band {
+    padding: 10px 18px;
   }
 }
 
@@ -1262,33 +1425,15 @@ gtb-ride-minimap {
     border-left: none;
     border-top: 1px solid var(--lcd-divider);
   }
-
-  .lcd-riding-strip {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .lcd-riding-strip .lcd-cell:nth-child(3) {
-    border-left: none;
-  }
-
-  .lcd-riding-strip .lcd-cell:nth-child(n + 3) {
-    border-top: 1px solid var(--lcd-divider);
-  }
 }
 
 @media (max-width: 640px), (pointer: coarse) {
-  .hud-token {
-    min-height: 44px;
-    margin-block: -10px;
+  .hud-token::after {
+    inset: -16px -8px;
   }
 
   .hud-route-stop::after {
-    content: "";
-    position: absolute;
-    top: -12px;
-    right: -8px;
-    bottom: 0;
-    left: -6px;
+    inset: -14px -8px;
   }
 
   .bezel-btn {
@@ -1307,8 +1452,8 @@ gtb-ride-minimap {
   }
 
   .lcd-band {
-    padding: 8px 10px;
-    gap: 6px;
+    padding: 9px 10px;
+    gap: 8px;
   }
 
   .band-head {
@@ -1319,21 +1464,17 @@ gtb-ride-minimap {
     gap: 5px;
   }
 
-  .lcd-hero {
-    font-size: 1.875rem;
-  }
-
-  .lcd-val {
-    font-size: var(--text-lg);
-  }
-
   .lcd-cell {
-    padding: 8px 10px;
-    gap: 2px;
+    padding: 8px 9px 9px;
+    gap: 6px;
+  }
+
+  .lcd-cell.is-route {
+    padding-bottom: 17px;
   }
 
   .chart-well {
-    height: 66px;
+    height: 86px;
   }
 
   .bezel-controls {
@@ -1350,15 +1491,15 @@ gtb-ride-minimap {
 
   .bezel-btn {
     padding: 0 4px;
-    font-size: var(--text-xs);
-    letter-spacing: 0.05em;
+    letter-spacing: 0.04em;
   }
 
   .lcd-page-map .minimap-attribution {
     bottom: 52px;
   }
 
-  .bezel-btn[aria-pressed="true"]::after {
+  .bezel-btn[aria-pressed="true"]::after,
+  .bezel-btn.tone-green[aria-pressed="false"]::after {
     left: 8px;
     right: 8px;
   }
@@ -1385,20 +1526,30 @@ gtb-ride-minimap {
   .map-hud-cell {
     flex-direction: column;
     align-items: center;
-    gap: 1px;
-  }
-
-  .map-hud-val {
-    font-size: 0.9375rem;
+    gap: 2px;
   }
 
   .lcd-page-menu {
-    padding: 10px 12px;
-    gap: 8px;
+    padding: 8px 10px;
+    gap: 6px;
+  }
+
+  .menu-head {
+    padding-bottom: 6px;
+  }
+
+  .menu-respawn-panel {
+    padding: 6px 9px;
+    gap: 4px;
+  }
+
+  .bike-radio-group {
+    gap: 3px;
   }
 
   .bike-radio-card {
-    padding: 7px 10px;
+    padding: 4px 10px;
+    gap: 1px;
   }
 
   .menu-inline-confirm .keycap {
@@ -1408,18 +1559,11 @@ gtb-ride-minimap {
 
   .menu-respawn-actions {
     grid-template-columns: 1fr 1fr;
+    gap: 6px;
   }
 
   .menu-respawn-actions .menu-respawn-cancel {
     grid-column: 1 / -1;
-  }
-
-  .lcd-val-route {
-    gap: 5px;
-  }
-
-  .route-rem {
-    font-size: 0.75rem;
   }
 }
 

@@ -7,12 +7,7 @@
 import { LitElement, html } from 'lit';
 import { renderElevGradeChart, renderPowerHrChart, renderRouteSparkline } from './ride-charts.js';
 import './ride-minimap.js';
-import {
-  HUD_MODES,
-  formatHudSensorToken,
-  formatSteeringModeToken,
-  hrHudSubtitle,
-} from './sensor-tokens.js';
+import { HUD_MODES, formatHudSensorToken, formatSteeringModeToken } from './sensor-tokens.js';
 import {
   DEFAULT_BIKE_CATALOG,
   DEFAULT_FTP_W,
@@ -26,7 +21,6 @@ import {
   formatBikeFullName,
   formatBikeWeight,
   formatDuration,
-  formatNextWpDist,
   gradeClass,
   signed,
 } from './telemetry-format.js';
@@ -316,9 +310,15 @@ export class GtbRideView extends LitElement {
     const bikeCatalog = this.#bikeCatalog(snap);
 
     const history = this.store?.activeHistory() ?? snap?.history ?? [];
-    const latestElevM = history.at(-1)?.elev_m ?? this.store?.localElevM ?? 0;
-    const elevDisplay = (latestElevM * (isImperial ? M_TO_FT : 1)).toFixed(0);
+    const latestElevM = Number.isFinite(snap?.elev_m)
+      ? /** @type {number} */ (snap?.elev_m)
+      : (history.at(-1)?.elev_m ?? this.store?.localElevM ?? 0);
+    const elevRounded = Math.round(latestElevM * (isImperial ? M_TO_FT : 1));
+    const elevDisplay = String(elevRounded === 0 ? 0 : elevRounded);
     const elevUnit = isImperial ? 'ft' : 'm';
+
+    const trainerGradePct = snap?.trainer_grade_pct ?? 0;
+    const showTrainerGrade = mockGradeOverride || Math.abs(trainerGradePct - rawGrade) >= 0.25;
 
     const steerDeg = snap?.steer_angle_deg ?? 0;
     const steerNorm = snap?.steer_norm ?? 0;
@@ -351,7 +351,11 @@ export class GtbRideView extends LitElement {
         : dualPane && this.ridePage === 'map'
           ? 'data'
           : this.ridePage;
-    const speedDisplay = ((snap?.target_speed_kmh ?? 0) * speedFactor).toFixed(1);
+    const virtualSpeed = (snap?.target_speed_kmh ?? 0) * speedFactor;
+    const actualSpeed = (snap?.actual_speed_kmh ?? 0) * speedFactor;
+    const speedDisplay = virtualSpeed.toFixed(1);
+    const actualSpeedDisplay = actualSpeed.toFixed(1);
+    const showActualSpeed = Math.abs(virtualSpeed - actualSpeed) >= (isImperial ? 0.3 : 0.5);
 
     const routeTotalM = Math.max(1, activeRoute?.total_distance_m ?? 0);
     const routeDoneM = Math.max(0, activeRoute?.distance_done_m ?? 0);
@@ -366,14 +370,10 @@ export class GtbRideView extends LitElement {
       : 0;
     const routeDoneVal = isImperial ? routeDoneM * M_TO_MI : routeDoneM / 1000;
     const routeRemVal = isImperial ? routeRemM * M_TO_MI : routeRemM / 1000;
-    const routeNextStr = activeRoute
-      ? formatNextWpDist(activeRoute.distance_to_next_m, isImperial)
-      : '';
 
     const savedGpx = snap?.last_saved_gpx ?? null;
     const hasLastRidePos = Array.isArray(snap?.last_ride_pos) && snap.last_ride_pos.length === 3;
     const sessionResumed = Boolean(snap?.session_resumed && (snap?.trackpoints ?? 0) > 0);
-    const hrSub = hrHudSubtitle(snap?.hrm_status, mockHrm);
 
     return html`
       <h1 class="sr-only">Live Ride Telemetry</h1>
@@ -387,7 +387,7 @@ export class GtbRideView extends LitElement {
             return html`
               <div class="led-slot ${lit ? 'is-lit' : ''}" style="--led-color: ${z.color}">
                 <span class="led-bar" aria-hidden="true"></span>
-                <span class="led-label">${z.short}</span>
+                <span class="led-label r-tag">${z.short}</span>
               </div>
             `;
           })}
@@ -409,53 +409,52 @@ export class GtbRideView extends LitElement {
                   <div class="band-head">
                     <div class="band-primary">
                       <div class="band-label-row">
-                        <span class="lcd-label">POWER</span>
+                        <span class="r-label">POWER</span>
                         ${
                           ftmsToken
                             ? html`
                                 <a
                                   href="#settings"
-                                  class="hud-token ${ftmsToken.cls}"
+                                  class="hud-token r-tag ${ftmsToken.cls}"
                                   data-testid="hud-sensor-ftms"
                                   title=${ftmsToken.title}
                                   @click=${(/** @type {Event} */ e) => this.#emitNavigate('settings', e, '#sensors-section')}
-                                >${ftmsToken.label}</a>
+                                ><span class="hw-tok-txt">${ftmsToken.label}</span></a>
                               `
                             : null
                         }
                       </div>
-                      <div class="lcd-hero" data-testid="val-power">
-                        ${powerW.toFixed(0)}<span class="lcd-unit">W</span>
+                      <div class="hw-hero-split">
+                        <span class="hw-metric" data-testid="val-power">
+                          <span class="r-hero hw-num">${powerW.toFixed(0)}</span><span class="hw-unit">W</span>
+                        </span>
+                        <div class="hw-sub-stack" data-testid="val-power-sub">
+                          <span class="r-sub"><span class="v-pri">${powerWkg.toFixed(2)}</span> W/kg</span>
+                          <span class="r-sub"><span class="v-pri">${powerPctFtp.toFixed(0)}</span>% FTP</span>
+                        </div>
                       </div>
-                      <span class="lcd-sub" data-testid="val-power-sub">
-                        ${powerWkg.toFixed(2)} W/kg · ${powerPctFtp.toFixed(0)}% FTP
-                      </span>
                     </div>
 
                     <div class="band-secondary">
                       <div class="band-label-row band-label-right">
-                        <span class="lcd-label">HEART RATE</span>
                         ${
                           hrmToken
                             ? html`
                                 <a
                                   href="#settings"
-                                  class="hud-token ${hrmToken.cls}"
+                                  class="hud-token r-tag ${hrmToken.cls}"
                                   data-testid="hud-sensor-hrm"
                                   title=${hrmToken.title}
                                   @click=${(/** @type {Event} */ e) => this.#emitNavigate('settings', e, '#sensors-section')}
-                                >${hrmToken.label}</a>
+                                ><span class="hw-tok-txt">${hrmToken.label}</span></a>
                               `
                             : null
                         }
+                        <span class="r-label">HEART</span>
                       </div>
-                      <div class="lcd-hero lcd-hr ${hasHr ? '' : 'is-empty'}" data-testid="val-hr">
-                        ${hasHr ? hrBpm.toFixed(0) : '--'}<span class="lcd-unit">BPM</span>
-                      </div>
-                      <span
-                        class="lcd-sub ${hrSub ? '' : 'is-spacer'}"
-                        aria-hidden=${hrSub ? 'false' : 'true'}
-                      >${hrSub || '\u00a0'}</span>
+                      <span class="hw-metric" data-testid="val-hr">
+                        <span class="r-hero hw-num ${hasHr ? '' : 'is-empty'}">${hasHr ? hrBpm.toFixed(0) : '--'}</span><span class="hw-unit">bpm</span>
+                      </span>
                     </div>
                   </div>
 
@@ -466,36 +465,44 @@ export class GtbRideView extends LitElement {
                   <div class="band-head">
                     <div class="band-primary">
                       <div class="band-label-row">
-                        <span class="lcd-label">ROAD GRADE</span>
+                        <span class="r-label">GRADE</span>
                         ${
                           gradeToken
                             ? html`
                                 <a
                                   href="#settings"
-                                  class="hud-token ${gradeToken.cls}"
+                                  class="hud-token r-tag ${gradeToken.cls}"
                                   data-testid="hud-sensor-grade"
                                   title=${gradeToken.title}
                                   @click=${(/** @type {Event} */ e) => this.#emitNavigate('settings', e, '#sensors-section')}
-                                >${gradeToken.label}</a>
+                                ><span class="hw-tok-txt">${gradeToken.label}</span></a>
                               `
                             : null
                         }
                       </div>
-                      <div class="lcd-hero ${gradeClass(rawGrade)}" data-testid="val-grade">
-                        ${signed(rawGrade)}<span class="lcd-unit is-tight">%</span>
+                      <div class="hw-hero-row">
+                        <span class="hw-metric" data-testid="val-grade">
+                          <span class="r-hero hw-num ${gradeClass(rawGrade)}">${signed(rawGrade)}</span><span class="hw-unit is-tight">%</span>
+                        </span>
+                        ${
+                          showTrainerGrade
+                            ? html`
+                                <span class="r-sub" data-testid="val-trainer-grade">
+                                  <span class="v-pri">${signed(trainerGradePct)}</span>% TRAINER
+                                </span>
+                              `
+                            : null
+                        }
                       </div>
-                      <span class="lcd-sub" data-testid="val-trainer-grade">
-                        Trainer: ${signed(snap?.trainer_grade_pct ?? 0)}%
-                      </span>
                     </div>
 
                     <div class="band-secondary">
                       <div class="band-label-row band-label-right">
-                        <span class="lcd-label">ELEVATION</span>
+                        <span class="r-label">ELEV</span>
                       </div>
-                      <div class="lcd-hero lcd-elev">
-                        ${elevDisplay}<span class="lcd-unit">${elevUnit}</span>
-                      </div>
+                      <span class="hw-metric" data-testid="val-elev">
+                        <span class="r-hero is-soft hw-num">${elevDisplay}</span><span class="hw-unit">${elevUnit}</span>
+                      </span>
                     </div>
                   </div>
 
@@ -506,22 +513,32 @@ export class GtbRideView extends LitElement {
               <div class="lcd-riding-strip">
                 <article class="lcd-cell">
                   <div class="cell-label-row">
-                    <span class="lcd-label">VIRTUAL SPEED</span>
+                    <span class="r-label">SPEED</span>
                   </div>
-                  <div class="lcd-val" data-testid="val-speed">
-                    ${((snap?.target_speed_kmh ?? 0) * speedFactor).toFixed(1)}<span class="lcd-unit">${speedUnit}</span>
+                  <div class="hw-val-row">
+                    <span class="hw-metric" data-testid="val-speed">
+                      <span class="r-val hw-num">${speedDisplay}</span><span class="hw-unit">${speedUnit}</span>
+                    </span>
+                    ${
+                      showActualSpeed
+                        ? html`
+                            <span class="r-sub" data-testid="val-speed-actual">
+                              <span class="v-pri">${actualSpeedDisplay}</span> IN-GAME
+                            </span>
+                          `
+                        : null
+                    }
                   </div>
-                  <span class="lcd-sub">
-                    In-game: ${((snap?.actual_speed_kmh ?? 0) * speedFactor).toFixed(1)} ${speedUnit}
-                  </span>
                 </article>
 
                 <article class="lcd-cell">
                   <div class="cell-label-row">
-                    <span class="lcd-label">CADENCE</span>
+                    <span class="r-label">CADENCE</span>
                   </div>
-                  <div class="lcd-val" data-testid="val-cadence">
-                    ${(snap?.cadence_rpm ?? 0).toFixed(0)}<span class="lcd-unit">RPM</span>
+                  <div class="hw-val-row">
+                    <span class="hw-metric" data-testid="val-cadence">
+                      <span class="r-val hw-num">${(snap?.cadence_rpm ?? 0).toFixed(0)}</span><span class="hw-unit">rpm</span>
+                    </span>
                   </div>
                 </article>
 
@@ -531,16 +548,18 @@ export class GtbRideView extends LitElement {
                         <article class="lcd-cell is-route" data-testid="cell-distance">
                           ${renderRouteSparkline(activeRoute.profile_samples, routeProgress)}
                           <div class="cell-label-row route-fg">
-                            <a
-                              href="#routes"
-                              class="route-name-link"
-                              data-testid="hud-route-name"
-                              title=${`${activeRoute.name} — open Routes`}
-                              @click=${(/** @type {Event} */ e) => this.#emitNavigate('routes', e)}
-                            >${activeRoute.name}</a>
+                            <span class="hw-route-title r-label">
+                              DIST · <a
+                                href="#routes"
+                                class="route-name-link"
+                                data-testid="hud-route-name"
+                                title=${`${activeRoute.name} — open Routes`}
+                                @click=${(/** @type {Event} */ e) => this.#emitNavigate('routes', e)}
+                              >${activeRoute.name}</a>
+                            </span>
                             <button
                               type="button"
-                              class="hud-route-stop"
+                              class="hud-route-stop r-tag"
                               data-testid="btn-hud-stop-route"
                               title="Stop active route"
                               @click=${() => this.#stopActiveRoute()}
@@ -548,26 +567,16 @@ export class GtbRideView extends LitElement {
                               STOP
                             </button>
                           </div>
-                          <div class="lcd-val lcd-val-route route-fg" data-testid="val-distance">
-                            <span>${routeDoneVal.toFixed(1)}<span class="lcd-unit">${distUnit}</span></span>
-                            <span class="route-rem" data-testid="val-distance-left">
-                              ${activeRoute.finished ? 'DONE' : `${routeRemVal.toFixed(1)} left`}
+                          <div class="hw-val-row route-fg">
+                            <span class="hw-metric" data-testid="val-distance">
+                              <span class="r-val hw-num">${routeDoneVal.toFixed(1)}</span><span class="hw-unit">${distUnit}</span>
                             </span>
-                          </div>
-                          <div class="route-sub-row route-fg">
-                            <span class="lcd-sub route-wp" data-testid="val-route-wp">
+                            <span class="r-sub" data-testid="val-distance-left">
                               ${
                                 activeRoute.finished
                                   ? 'DONE'
-                                  : routeNextStr
-                                    ? `${routeNextStr}${activeRoute.loop_route ? ' · LOOP' : ''}`
-                                    : activeRoute.loop_route
-                                      ? 'LOOP'
-                                      : 'ROUTE'
+                                  : html`<span class="v-pri">${routeRemVal.toFixed(1)}</span> LEFT`
                               }
-                            </span>
-                            <span class="lcd-sub route-time" data-testid="val-duration">
-                              ${formatDuration(snap?.elapsed_s ?? 0)}
                             </span>
                           </div>
                         </article>
@@ -575,57 +584,65 @@ export class GtbRideView extends LitElement {
                     : html`
                         <article class="lcd-cell" data-testid="cell-distance">
                           <div class="cell-label-row">
-                            <span class="lcd-label">RIDE</span>
+                            <span class="r-label">DIST</span>
                           </div>
-                          <div class="lcd-val" data-testid="val-distance">
-                            ${distVal.toFixed(2)}<span class="lcd-unit">${distUnit}</span>
+                          <div class="hw-val-row">
+                            <span class="hw-metric" data-testid="val-distance">
+                              <span class="r-val hw-num">${distVal.toFixed(2)}</span><span class="hw-unit">${distUnit}</span>
+                            </span>
                           </div>
-                          <span class="lcd-sub" data-testid="val-duration">
-                            ${formatDuration(snap?.elapsed_s ?? 0)}
-                          </span>
                         </article>
                       `
                 }
 
-                <article class="lcd-cell">
+                <article class="lcd-cell" data-testid="cell-time">
                   <div class="cell-label-row">
-                    <span class="lcd-label">${braking ? 'BRAKE' : 'STEERING'}</span>
-                    ${
-                      sterzoToken
-                        ? html`
-                            <a
-                              href="#settings"
-                              class="hud-token ${sterzoToken.cls}"
-                              data-testid="hud-sensor-sterzo"
-                              title=${sterzoToken.title}
-                              @click=${(/** @type {Event} */ e) => this.#emitNavigate('settings', e, '#sensors-section')}
-                            >${sterzoToken.label}</a>
-                          `
-                        : null
-                    }
+                    <span class="r-label">TIME</span>
                   </div>
-                  <div
-                    class="lcd-val ${braking ? 'grade-steep' : ''}"
-                    data-testid="val-steer"
-                    data-steer-norm=${steerNorm.toFixed(2)}
-                  >
-                    ${
-                      braking
-                        ? html`${(mockBrake * 100).toFixed(0)}<span class="lcd-unit is-tight">%</span>`
-                        : html`${signed(steerDeg)}<span class="lcd-unit is-deg">°</span>`
-                    }
-                  </div>
-                  <div class="mini-str-bar" aria-hidden="true">
-                    <span class="mini-str-center"></span>
-                    ${
-                      braking
-                        ? html`<span class="mini-str-fill is-brake" style="left: ${(50 - mockBrake * 50).toFixed(1)}%; width: ${(mockBrake * 100).toFixed(1)}%"></span>`
-                        : Math.abs(steerNorm) > 0.02
-                          ? html`<span class="mini-str-fill" style="left: ${(steerNorm < 0 ? 50 - steerPct : 50).toFixed(1)}%; width: ${steerPct.toFixed(1)}%"></span>`
-                          : null
-                    }
+                  <div class="hw-val-row">
+                    <span class="hw-metric" data-testid="val-duration">
+                      <span class="r-val is-soft hw-num">${formatDuration(snap?.elapsed_s ?? 0)}</span>
+                    </span>
                   </div>
                 </article>
+              </div>
+
+              <div class="lcd-steer-band" data-testid="band-steer">
+                <span class="r-label">${braking ? 'BRAKE' : 'STEER'}</span>
+                <div class="mini-str-bar" aria-hidden="true">
+                  <span class="mini-str-center"></span>
+                  ${
+                    braking
+                      ? html`<span class="mini-str-fill is-brake" style="left: ${(50 - mockBrake * 50).toFixed(1)}%; width: ${(mockBrake * 100).toFixed(1)}%"></span>`
+                      : Math.abs(steerNorm) > 0.02
+                        ? html`<span class="mini-str-fill" style="left: ${(steerNorm < 0 ? 50 - steerPct : 50).toFixed(1)}%; width: ${steerPct.toFixed(1)}%"></span>`
+                        : null
+                  }
+                </div>
+                <span
+                  class="hw-steer-angle"
+                  data-testid="val-steer"
+                  data-steer-norm=${steerNorm.toFixed(2)}
+                >
+                  ${
+                    braking
+                      ? html`<span class="r-sub grade-steep">${(mockBrake * 100).toFixed(0)}</span><span class="hw-unit is-tight">%</span>`
+                      : html`<span class="r-sub hw-steer-num">${signed(steerDeg)}</span><span class="hw-deg-full">°</span>`
+                  }
+                </span>
+                ${
+                  sterzoToken
+                    ? html`
+                        <a
+                          href="#settings"
+                          class="hud-token r-tag ${sterzoToken.cls}"
+                          data-testid="hud-sensor-sterzo"
+                          title=${sterzoToken.title}
+                          @click=${(/** @type {Event} */ e) => this.#emitNavigate('settings', e, '#sensors-section')}
+                        ><span class="hw-tok-txt">${sterzoToken.label}</span></a>
+                      `
+                    : null
+                }
               </div>
             </div>
 
@@ -929,57 +946,57 @@ export class GtbRideView extends LitElement {
           >
             <button
               type="button"
-              class="bezel-btn tone-green"
+              class="bezel-btn r-label tone-green"
               data-testid="btn-toggle-drive"
               aria-pressed=${String(overrideOn)}
               @click=${() => this.client?.sendAction('toggle_override')}
             >
-              Bike Control
+              BIKE CONTROL
             </button>
             <button
               type="button"
-              class="bezel-btn tone-amber"
+              class="bezel-btn r-label tone-amber"
               data-testid="btn-toggle-autosteer"
               aria-pressed=${String(autosteerOn)}
               @click=${() => this.client?.sendAction('toggle_autopilot')}
             >
-              Autosteer
+              AUTOSTEER
             </button>
             ${
               !dualPane
                 ? html`
                     <button
                       type="button"
-                      class="bezel-btn tone-sky"
+                      class="bezel-btn r-label tone-sky"
                       data-testid="btn-toggle-page"
                       aria-pressed=${String(effectivePage === 'map')}
                       aria-label="Toggle map page"
                       @click=${() => this.#toggleMapPage()}
                     >
-                      Map
+                      MAP
                     </button>
                   `
                 : null
             }
             <button
               type="button"
-              class="bezel-btn tone-amber"
+              class="bezel-btn r-label tone-amber"
               data-testid="btn-toggle-menu"
               aria-pressed=${String(effectivePage === 'menu')}
               @click=${() => this.#toggleMenuPage()}
             >
-              Menu
+              MENU
             </button>
           </div>
 
           <div class="bezel-hud-rail">
-            <span class="switch-group-label" id="lbl-hud">In-Game HUD</span>
+            <span class="switch-group-label r-tag" id="lbl-hud">IN-GAME HUD</span>
             <div class="seg-control" role="group" aria-labelledby="lbl-hud" data-testid="seg-hud">
               ${HUD_MODES.map(
                 (m) => html`
                   <button
                     type="button"
-                    class="seg-btn"
+                    class="seg-btn r-tag"
                     data-hud-mode=${m.id}
                     aria-pressed=${String(hudMode === m.id)}
                     @click=${() => this.client?.sendAction('set_hud_mode', m.index)}

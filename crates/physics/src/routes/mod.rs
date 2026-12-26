@@ -9,8 +9,8 @@ mod snap;
 mod types;
 
 pub use geometry::{
-    build_profile_samples, compute_path_stats, decimate_to_waypoints, sample_upcoming_elevation,
-    simplify_rdp,
+    build_profile_samples, compute_path_stats, cumulative_distances_3d, decimate_to_waypoints,
+    sample_upcoming_elevation, sample_upcoming_elevation_with_cum_dist, simplify_rdp,
 };
 pub use graph::RoadGraph;
 pub use types::{

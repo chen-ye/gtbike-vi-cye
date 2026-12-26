@@ -8,8 +8,8 @@ pub use gpx::{
     RecorderSnapshot, SampleOutcome, TrackPoint, Wgs84, WorldPos,
 };
 pub use routes::{
-    build_profile_samples, compute_path_stats, decimate_to_waypoints, sample_upcoming_elevation,
-    simplify_rdp, EdgeId, EdgeSnapCandidate, NodeFlags, NodeId, OnewayDir, RoadClass, RoadGraph,
+    build_profile_samples, compute_path_stats, cumulative_distances_3d, decimate_to_waypoints,
+    sample_upcoming_elevation, sample_upcoming_elevation_with_cum_dist, simplify_rdp, EdgeId, EdgeSnapCandidate, NodeFlags, NodeId, OnewayDir, RoadClass, RoadGraph,
     RoadOverlayByClass, RoadOverlayLines, RouteAnchor, RouteDefinition, RoutePoint, RouteWaypoint,
     RoutingOptions, SnapCandidate, SnappedRoute, SurfaceBreakdown, SurfacePreference, SurfaceSpan,
     DEFAULT_ALLEY_PENALTY, DEFAULT_BACKTRACK_PENALTY, DEFAULT_HIGHWAY_PENALTY,

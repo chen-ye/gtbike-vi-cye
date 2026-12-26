@@ -8,10 +8,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gtbikevi_physics::{
-    build_profile_samples, compute_path_stats, decimate_to_waypoints, sample_upcoming_elevation,
-    RoadGraph, RouteAnchor, RouteDefinition, RoutePoint, RouteWaypoint, RoutingOptions,
-    SurfaceBreakdown, SurfaceSpan, DEFAULT_PROFILE_SAMPLES, DEFAULT_WP_HEADING_DEG,
-    DEFAULT_WP_MAX_SPACING_M, DEFAULT_WP_MIN_SPACING_M,
+    build_profile_samples, compute_path_stats, cumulative_distances_3d, decimate_to_waypoints,
+    sample_upcoming_elevation_with_cum_dist, RoadGraph, RouteAnchor, RouteDefinition, RoutePoint,
+    RouteWaypoint, RoutingOptions, SurfaceBreakdown, SurfaceSpan, DEFAULT_PROFILE_SAMPLES,
+    DEFAULT_WP_HEADING_DEG, DEFAULT_WP_MAX_SPACING_M, DEFAULT_WP_MIN_SPACING_M,
 };
 use gtbikevi_protocol::RouteTarget;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,10 @@ const SHARP_TURN_MAX_LOOKAHEAD_M: f32 = 50.0;
 const SHARP_TURN_DOT_THRESHOLD: f32 = -0.174; // cos(100°) ≈ -0.1736
 const FINAL_FINISH_RADIUS_M: f32 = 12.0;
 const DEFAULT_SHAPE_PREVIEW_POINTS: usize = 40;
+const OFF_ROUTE_PROJECTION_MAX_M: f64 = 60.0;
+const PROJECTION_MIN_WINDOW_VERTS: usize = 8;
+const PROJECTION_BACK_WINDOW_M: f64 = MAX_LOOKAHEAD_RADIUS_M as f64 + 40.0;
+const WP_EXACT_MATCH_TOL_M: f64 = 1e-3;
 pub const UPCOMING_WINDOW_M: f64 = 2000.0;
 pub const UPCOMING_STEP_M: f64 = 50.0;
 
@@ -49,6 +53,130 @@ fn dist_3d_wp(a: RouteWaypoint, b: RouteWaypoint) -> f32 {
     let dy = b.y - a.y;
     let dz = b.z - a.z;
     (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+#[inline]
+fn dist_3d_f64(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let dx = (b[0] - a[0]) as f64;
+    let dy = (b[1] - a[1]) as f64;
+    let dz = (b[2] - a[2]) as f64;
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
+#[inline]
+fn point_to_segment_dist_t_2d_f64(px: f64, py: f64, a: [f32; 3], b: [f32; 3]) -> (f64, f64) {
+    let ax = a[0] as f64;
+    let ay = a[1] as f64;
+    let abx = (b[0] as f64) - ax;
+    let aby = (b[1] as f64) - ay;
+    let len_sq = abx * abx + aby * aby;
+    if len_sq < 1e-12 {
+        let dx = px - ax;
+        let dy = py - ay;
+        return ((dx * dx + dy * dy).sqrt(), 0.0);
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby) / len_sq).clamp(0.0, 1.0);
+    let dx = px - (ax + t * abx);
+    let dy = py - (ay + t * aby);
+    ((dx * dx + dy * dy).sqrt(), t)
+}
+
+#[inline]
+fn point_to_segment_dist_t_3d_f64(p: [f32; 3], a: [f32; 3], b: [f32; 3]) -> (f64, f64) {
+    let px = p[0] as f64;
+    let py = p[1] as f64;
+    let pz = p[2] as f64;
+    let ax = a[0] as f64;
+    let ay = a[1] as f64;
+    let az = a[2] as f64;
+    let abx = (b[0] as f64) - ax;
+    let aby = (b[1] as f64) - ay;
+    let abz = (b[2] as f64) - az;
+    let len_sq = abx * abx + aby * aby + abz * abz;
+    if len_sq < 1e-12 {
+        let dx = px - ax;
+        let dy = py - ay;
+        let dz = pz - az;
+        return ((dx * dx + dy * dy + dz * dz).sqrt(), 0.0);
+    }
+    let t = (((px - ax) * abx + (py - ay) * aby + (pz - az) * abz) / len_sq).clamp(0.0, 1.0);
+    let dx = px - (ax + t * abx);
+    let dy = py - (ay + t * aby);
+    let dz = pz - (az + t * abz);
+    ((dx * dx + dy * dy + dz * dz).sqrt(), t)
+}
+
+/// Map each oriented waypoint monotonically onto its matching vertex (or segment projection
+/// when waypoints lie along straight segments between sparse geometry vertices).
+fn map_waypoints_to_geometry(
+    geom: &[[f32; 3]],
+    cum_dist: &[f64],
+    wps: &[RouteWaypoint],
+) -> (Vec<usize>, Vec<f64>) {
+    let n = geom.len();
+    if n == 0 || cum_dist.len() != n || wps.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+
+    let mut wp_idx = Vec::with_capacity(wps.len());
+    let mut wp_dist = Vec::with_capacity(wps.len());
+    let mut seg_cursor = 0usize;
+    let mut arc_cursor = 0.0f64;
+
+    for wp in wps {
+        let target = [wp.x, wp.y, wp.z];
+
+        // Fast path: decimated waypoints are exact vertices of `geometry`, scanned monotonically.
+        let mut exact_match = None;
+        for (i, &pt) in geom.iter().enumerate().skip(seg_cursor) {
+            if dist_3d_f64(pt, target) <= WP_EXACT_MATCH_TOL_M {
+                exact_match = Some(i);
+                break;
+            }
+        }
+
+        if let Some(idx) = exact_match {
+            let d = cum_dist[idx];
+            wp_idx.push(idx);
+            wp_dist.push(d);
+            // Step past the matched vertex when possible so closed loops (wp[last] == wp[0])
+            // and out-and-back routes resolve revisited coordinates to the later occurrence.
+            seg_cursor = (idx + 1).min(n - 1);
+            arc_cursor = d;
+            continue;
+        }
+
+        if n == 1 {
+            wp_idx.push(0);
+            wp_dist.push(0.0);
+            continue;
+        }
+
+        // Fallback for waypoints that fall along geometry segments instead of exact vertices.
+        let search_start = seg_cursor.saturating_sub(1).min(n - 2);
+        let mut best_seg = search_start;
+        let mut best_arc = arc_cursor;
+        let mut best_d3 = f64::INFINITY;
+        for seg in search_start..(n - 1) {
+            let (d3, t) = point_to_segment_dist_t_3d_f64(target, geom[seg], geom[seg + 1]);
+            let seg_len = (cum_dist[seg + 1] - cum_dist[seg]).max(0.0);
+            let arc = cum_dist[seg] + t * seg_len;
+            if arc + 1e-6 < arc_cursor {
+                continue;
+            }
+            if d3 < best_d3 {
+                best_d3 = d3;
+                best_seg = seg;
+                best_arc = arc.max(arc_cursor);
+            }
+        }
+        wp_idx.push(best_seg);
+        wp_dist.push(best_arc);
+        seg_cursor = best_seg;
+        arc_cursor = best_arc;
+    }
+
+    (wp_idx, wp_dist)
 }
 
 #[inline]
@@ -193,6 +321,12 @@ pub struct ActiveRouteRunner {
     pub distance_remaining_m: f32,
     pub distance_to_next_m: f32,
     pub last_advance_pos: Option<(f32, f32)>,
+    geom_points: Vec<[f32; 3]>,
+    geom_cum_dist: Vec<f64>,
+    geom_total_m: f64,
+    wp_geom_idx: Vec<usize>,
+    wp_geom_dist: Vec<f64>,
+    on_closing_leg: bool,
 }
 
 impl ActiveRouteRunner {
@@ -209,8 +343,26 @@ impl ActiveRouteRunner {
     ) -> Self {
         let loop_route = loop_route.unwrap_or(route.loop_route);
         let reverse = reverse.unwrap_or(route.reverse);
-        let total = route.total_distance_m.max(0.0);
         let finished = route.waypoints.is_empty();
+        let geom_points: Vec<[f32; 3]> = if reverse {
+            route.geometry.iter().rev().map(|p| [p.x, p.y, p.z]).collect()
+        } else {
+            route.geometry.iter().map(|p| [p.x, p.y, p.z]).collect()
+        };
+        let geom_cum_dist = cumulative_distances_3d(&geom_points);
+        let geom_total_m = geom_cum_dist.last().copied().unwrap_or(0.0);
+        let eff_wps: Vec<RouteWaypoint> = if reverse {
+            route.waypoints.iter().rev().copied().collect()
+        } else {
+            route.waypoints.clone()
+        };
+        let (wp_geom_idx, wp_geom_dist) =
+            map_waypoints_to_geometry(&geom_points, &geom_cum_dist, &eff_wps);
+        let total = if geom_points.len() >= 2 && geom_total_m > 1e-3 {
+            geom_total_m as f32
+        } else {
+            route.total_distance_m.max(0.0)
+        };
         let mut runner = Self {
             route,
             current_index: 0,
@@ -222,6 +374,12 @@ impl ActiveRouteRunner {
             distance_remaining_m: if finished { 0.0 } else { total },
             distance_to_next_m: 0.0,
             last_advance_pos: None,
+            geom_points,
+            geom_cum_dist,
+            geom_total_m,
+            wp_geom_idx,
+            wp_geom_dist,
+            on_closing_leg: false,
         };
 
         if start_mode != RouteStartMode::Nearest || runner.finished {
@@ -234,10 +392,9 @@ impl ActiveRouteRunner {
             return runner;
         }
 
-        let wps = runner.effective_waypoints();
         let mut best_idx = 0usize;
         let mut best_dist = f32::INFINITY;
-        for (i, wp) in wps.iter().enumerate() {
+        for (i, wp) in eff_wps.iter().enumerate() {
             let d = dist_2d(px, py, wp.x, wp.y);
             if d < best_dist {
                 best_dist = d;
@@ -248,14 +405,14 @@ impl ActiveRouteRunner {
         // Advance one waypoint forward if the rider is already past `best_idx` along the
         // outgoing segment so rejoining doesn't force an unnecessary U-turn.
         let mut join_idx = best_idx;
-        if wps.len() > 1 && (best_idx + 1 < wps.len() || runner.loop_route) {
-            let next_idx = if best_idx + 1 < wps.len() {
+        if eff_wps.len() > 1 && (best_idx + 1 < eff_wps.len() || runner.loop_route) {
+            let next_idx = if best_idx + 1 < eff_wps.len() {
                 best_idx + 1
             } else {
                 0
             };
-            let wp = wps[best_idx];
-            let next = wps[next_idx];
+            let wp = eff_wps[best_idx];
+            let next = eff_wps[next_idx];
             let seg_dx = next.x - wp.x;
             let seg_dy = next.y - wp.y;
             let seg_len = (seg_dx * seg_dx + seg_dy * seg_dy).sqrt();
@@ -267,13 +424,19 @@ impl ActiveRouteRunner {
             }
         }
 
-        let dist_to_next = dist_2d(px, py, wps[join_idx].x, wps[join_idx].y).max(0.0);
-        let rem_segs = runner.remaining_segments_from(join_idx);
+        let dist_to_next = dist_2d(px, py, eff_wps[join_idx].x, eff_wps[join_idx].y).max(0.0);
         runner.current_index = join_idx;
         runner.visited_count = join_idx;
+        runner.on_closing_leg = runner.loop_route && best_idx + 1 == eff_wps.len() && join_idx == 0;
         runner.distance_to_next_m = dist_to_next;
-        runner.distance_remaining_m = (dist_to_next + rem_segs).max(0.0);
-        runner.distance_done_m = (total - rem_segs).max(0.0);
+        let lap_done = runner
+            .project_to_geometry_window(px, py, None, false)
+            .map(|(arc, _)| arc)
+            .unwrap_or_else(|| runner.lap_done_at_anchor(join_idx));
+        let total_f64 = runner.total_distance_m() as f64;
+        let lap_done = lap_done.clamp(0.0, total_f64);
+        runner.distance_remaining_m = (total_f64 - lap_done).max(0.0) as f32;
+        runner.distance_done_m = lap_done as f32;
         runner
     }
 
@@ -289,17 +452,147 @@ impl ActiveRouteRunner {
         if len > 0 {
             runner.current_index = current_index.min(len - 1);
             runner.visited_count = visited_count;
-            let rem = runner.remaining_segments_from(runner.current_index);
-            runner.distance_remaining_m = rem;
-            let total = runner.route.total_distance_m.max(0.0);
-            let completed_laps = if runner.loop_route {
-                runner.visited_count / len
-            } else {
-                0
-            };
-            runner.distance_done_m = (completed_laps as f32 * total) + (total - rem).max(0.0);
+            runner.on_closing_leg =
+                runner.loop_route && len > 1 && runner.current_index == 0 && runner.visited_count >= len;
+            let total = runner.total_distance_m() as f64;
+            let lap_done = runner.lap_done_at_anchor(runner.current_index).clamp(0.0, total);
+            let completed_laps = runner.completed_laps(len);
+            runner.distance_remaining_m = (total - lap_done).max(0.0) as f32;
+            runner.distance_done_m = (completed_laps as f64 * total + lap_done) as f32;
         }
         runner
+    }
+
+    #[inline]
+    fn has_dense_geometry(&self) -> bool {
+        self.geom_points.len() >= 2
+            && self.geom_total_m > 1e-3
+            && self.wp_geom_idx.len() == self.route.waypoints.len()
+            && self.wp_geom_dist.len() == self.route.waypoints.len()
+    }
+
+    #[inline]
+    fn total_distance_m(&self) -> f32 {
+        if self.has_dense_geometry() {
+            self.geom_total_m as f32
+        } else {
+            self.route.total_distance_m.max(0.0)
+        }
+    }
+
+    #[inline]
+    fn completed_laps(&self, wp_count: usize) -> usize {
+        if !self.loop_route || wp_count == 0 {
+            return 0;
+        }
+        let laps = self.visited_count / wp_count;
+        if self.on_closing_leg && self.current_index == 0 {
+            laps.saturating_sub(1)
+        } else {
+            laps
+        }
+    }
+
+    fn lap_done_at_anchor(&self, idx: usize) -> f64 {
+        if self.has_dense_geometry() {
+            if self.loop_route && self.on_closing_leg && idx == 0 {
+                return self.wp_geom_dist.last().copied().unwrap_or(self.geom_total_m);
+            }
+            return self.wp_geom_dist.get(idx).copied().unwrap_or(0.0);
+        }
+        let total = self.total_distance_m() as f64;
+        (total - self.remaining_segments_from(idx) as f64).max(0.0)
+    }
+
+    fn project_to_geometry_window(
+        &self,
+        pos_x: f32,
+        pos_y: f32,
+        prev_lap_done: Option<f64>,
+        allow_wrapped_tail: bool,
+    ) -> Option<(f64, bool)> {
+        if !self.has_dense_geometry() || !pos_x.is_finite() || !pos_y.is_finite() {
+            return None;
+        }
+        let last_seg = self.geom_points.len() - 2;
+        let idx = self.current_index.min(self.wp_geom_idx.len() - 1);
+        let (anchor_gidx, curr_gidx, win_end) =
+            if self.loop_route && self.on_closing_leg && idx == 0 {
+                let last_wp_gidx = *self.wp_geom_idx.last()?;
+                (last_wp_gidx, last_seg, last_seg)
+            } else {
+                let prev_gidx = if idx > 0 { self.wp_geom_idx[idx - 1] } else { 0 };
+                let curr_gidx = self.wp_geom_idx[idx];
+                (
+                    prev_gidx,
+                    curr_gidx,
+                    (curr_gidx + PROJECTION_MIN_WINDOW_VERTS).min(last_seg),
+                )
+            };
+
+        let mut win_start = anchor_gidx.saturating_sub(PROJECTION_MIN_WINDOW_VERTS);
+        let anchor_arc = self.geom_cum_dist[anchor_gidx];
+        while win_start > 0 && anchor_arc - self.geom_cum_dist[win_start] < PROJECTION_BACK_WINDOW_M
+        {
+            win_start -= 1;
+        }
+        win_start = win_start.min(last_seg);
+        let win_end = win_end.max(curr_gidx.min(last_seg)).min(last_seg);
+
+        let px = pos_x as f64;
+        let py = pos_y as f64;
+        let mut best_dist2d = f64::INFINITY;
+        let mut best_arc = 0.0f64;
+        let mut best_is_prev_tail = false;
+
+        let mut consider_range = |start: usize, end: usize, is_prev_tail: bool| {
+            for seg in start..=end {
+                let (d2d, t) = point_to_segment_dist_t_2d_f64(
+                    px,
+                    py,
+                    self.geom_points[seg],
+                    self.geom_points[seg + 1],
+                );
+                let seg_len = (self.geom_cum_dist[seg + 1] - self.geom_cum_dist[seg]).max(0.0);
+                let arc = (self.geom_cum_dist[seg] + t * seg_len).clamp(0.0, self.geom_total_m);
+
+                let is_better = if d2d + 1e-2 < best_dist2d {
+                    true
+                } else if (d2d - best_dist2d).abs() <= 1e-2 {
+                    match prev_lap_done {
+                        Some(prev) => (arc - prev).abs() < (best_arc - prev).abs(),
+                        None => d2d < best_dist2d,
+                    }
+                } else {
+                    false
+                };
+                if is_better {
+                    best_dist2d = d2d;
+                    best_arc = arc;
+                    best_is_prev_tail = is_prev_tail;
+                }
+            }
+        };
+
+        consider_range(win_start, win_end, false);
+
+        // When lookahead advances a loop route from wp[0] to wp[1] while the rider is still
+        // approaching the start/finish seam, include the wrapped tail of the previous lap so
+        // distance and elevation remain continuous across the wrap boundary.
+        if allow_wrapped_tail {
+            let mut tail_start = last_seg.saturating_sub(PROJECTION_MIN_WINDOW_VERTS);
+            while tail_start > 0
+                && self.geom_total_m - self.geom_cum_dist[tail_start] < PROJECTION_BACK_WINDOW_M
+            {
+                tail_start -= 1;
+            }
+            consider_range(tail_start.min(last_seg), last_seg, true);
+        }
+
+        if best_dist2d > OFF_ROUTE_PROJECTION_MAX_M {
+            return None;
+        }
+        Some((best_arc.clamp(0.0, self.geom_total_m), best_is_prev_tail))
     }
 
     pub fn effective_waypoints(&self) -> Vec<RouteWaypoint> {
@@ -319,25 +612,12 @@ impl ActiveRouteRunner {
     }
 
     pub fn effective_upcoming_elevation(&self) -> (u16, Vec<f32>) {
-        if self.finished || self.route.geometry.len() < 2 {
+        if self.finished || self.geom_points.len() < 2 {
             return (0, Vec::new());
         }
-        let geom: Vec<[f32; 3]> = if self.reverse {
-            self.route
-                .geometry
-                .iter()
-                .rev()
-                .map(|p| [p.x, p.y, p.z])
-                .collect()
-        } else {
-            self.route
-                .geometry
-                .iter()
-                .map(|p| [p.x, p.y, p.z])
-                .collect()
-        };
-        let samples = sample_upcoming_elevation(
-            &geom,
+        let samples = sample_upcoming_elevation_with_cum_dist(
+            &self.geom_points,
+            &self.geom_cum_dist,
             self.distance_done_m as f64,
             UPCOMING_WINDOW_M,
             UPCOMING_STEP_M,
@@ -351,6 +631,11 @@ impl ActiveRouteRunner {
     }
 
     fn remaining_segments_from(&self, idx: usize) -> f32 {
+        if self.has_dense_geometry() {
+            if let Some(&wp_dist) = self.wp_geom_dist.get(idx) {
+                return (self.geom_total_m - wp_dist).max(0.0) as f32;
+            }
+        }
         let wps = self.effective_waypoints();
         if idx + 1 >= wps.len() {
             return 0.0;
@@ -385,6 +670,13 @@ impl ActiveRouteRunner {
             0.0
         };
 
+        let prev_total = self.total_distance_m() as f64;
+        let prev_lap_done = if prev_total > 1e-3 && self.loop_route {
+            Some((self.distance_done_m as f64).rem_euclid(prev_total))
+        } else {
+            Some((self.distance_done_m as f64).clamp(0.0, prev_total))
+        };
+
         let mut changed = false;
         let mut dist_to_next = 0.0f32;
         let max_steps = wps.len();
@@ -410,6 +702,7 @@ impl ActiveRouteRunner {
                 if dist_to_next <= threshold {
                     self.current_index += 1;
                     self.visited_count += 1;
+                    self.on_closing_leg = false;
                     self.last_advance_pos = Some((pos_x, pos_y));
                     changed = true;
                     continue;
@@ -426,6 +719,7 @@ impl ActiveRouteRunner {
                 if wps.len() > 1 && dist_to_next <= threshold {
                     self.current_index = 0;
                     self.visited_count += 1;
+                    self.on_closing_leg = true;
                     self.last_advance_pos = Some((pos_x, pos_y));
                     changed = true;
                     continue;
@@ -439,24 +733,26 @@ impl ActiveRouteRunner {
                 self.last_advance_pos = Some((pos_x, pos_y));
                 self.distance_to_next_m = 0.0;
                 self.distance_remaining_m = 0.0;
-                self.distance_done_m = self.route.total_distance_m.max(0.0);
+                self.distance_done_m = self.total_distance_m();
                 return true;
             }
             break;
         }
 
-        let remaining_segs = self.remaining_segments_from(self.current_index);
         self.distance_to_next_m = dist_to_next.max(0.0);
-        self.distance_remaining_m = (self.distance_to_next_m + remaining_segs).max(0.0);
-
-        let total = self.route.total_distance_m.max(0.0);
-        let lap_done = (total - self.distance_remaining_m).max(0.0);
-        let completed_laps = if self.loop_route {
-            self.visited_count / wps.len()
-        } else {
-            0
-        };
-        self.distance_done_m = (completed_laps as f32 * total) + lap_done;
+        let allow_wrapped_tail =
+            self.loop_route && self.current_index == 1 && self.visited_count >= wps.len();
+        let total = self.total_distance_m() as f64;
+        let (lap_done, on_prev_lap_tail) = self
+            .project_to_geometry_window(pos_x, pos_y, prev_lap_done, allow_wrapped_tail)
+            .unwrap_or_else(|| (self.lap_done_at_anchor(self.current_index), false));
+        let lap_done = lap_done.clamp(0.0, total);
+        self.distance_remaining_m = (total - lap_done).max(0.0) as f32;
+        let mut completed_laps = self.completed_laps(wps.len());
+        if on_prev_lap_tail {
+            completed_laps = completed_laps.saturating_sub(1);
+        }
+        self.distance_done_m = (completed_laps as f64 * total + lap_done) as f32;
 
         changed
     }
@@ -491,7 +787,7 @@ impl ActiveRouteRunner {
             distance_done_m: self.distance_done_m,
             distance_remaining_m: self.distance_remaining_m,
             distance_to_next_m: self.distance_to_next_m,
-            total_distance_m: self.route.total_distance_m,
+            total_distance_m: self.total_distance_m(),
             profile_samples: self.effective_profile_samples(),
             upcoming_step_m,
             upcoming_elev_dm,
@@ -507,7 +803,7 @@ impl ActiveRouteRunner {
             total_wps: self.route.waypoints.len(),
             distance_done_m: self.distance_done_m,
             distance_remaining_m: self.distance_remaining_m,
-            total_distance_m: self.route.total_distance_m,
+            total_distance_m: self.total_distance_m(),
             distance_to_next_m: self.distance_to_next_m,
             loop_route: self.loop_route,
             reverse: self.reverse,
@@ -1177,7 +1473,7 @@ mod tests {
         assert!(!runner.update(-55.0, 0.0, 0.0));
         assert_eq!(runner.current_index, 0);
         assert!((runner.distance_to_next_m - 55.0).abs() < 0.01);
-        assert!((runner.distance_remaining_m - 355.0).abs() < 0.01);
+        assert!((runner.distance_remaining_m - 300.0).abs() < 0.01);
         assert_eq!(runner.distance_done_m, 0.0);
 
         // Move to 40 m before wp[0] at 15 m/s: lookahead = 82.5 m -> advances to wp[1] (100, 0).
@@ -1233,6 +1529,11 @@ mod tests {
             RouteWaypoint { x: 600.0, y: 0.0, z: 0.0, radius_m: 20.0 },
             RouteWaypoint { x: 900.0, y: 0.0, z: 0.0, radius_m: 20.0 },
         ];
+        route.geometry = route
+            .waypoints
+            .iter()
+            .map(|w| RoutePoint { x: w.x, y: w.y, z: w.z })
+            .collect();
         route.total_distance_m = 900.0;
 
         let mut runner = ActiveRouteRunner::new(route, None, None);
@@ -1277,6 +1578,11 @@ mod tests {
                 radius_m: 20.0,
             },
         ];
+        route.geometry = route
+            .waypoints
+            .iter()
+            .map(|w| RoutePoint { x: w.x, y: w.y, z: w.z })
+            .collect();
         route.total_distance_m = 600.0;
 
         let mut runner = ActiveRouteRunner::new(route, None, None);
@@ -1306,7 +1612,8 @@ mod tests {
         assert_eq!(runner.current_index, 0);
         assert!(!runner.finished);
         assert_eq!(runner.visited_count, 4);
-        assert!(runner.distance_done_m >= 300.0);
+        assert!((runner.distance_done_m - 295.0).abs() < 1e-2);
+        assert!((runner.distance_remaining_m - 5.0).abs() < 1e-2);
 
         // Reverse route starts at (300, 0) and ends at (0, 0), reversing profile samples too.
         let mut rev = ActiveRouteRunner::new(sample_route(false, true), None, None);
@@ -1693,8 +2000,8 @@ mod tests {
         assert_eq!(behind.current_index, 1);
         assert_eq!(behind.visited_count, 1);
         assert!((behind.distance_to_next_m - (64.0_f32 + 9.0).sqrt()).abs() < 1e-3);
-        assert!((behind.distance_done_m - 100.0).abs() < 1e-3);
-        assert!((behind.distance_remaining_m - (behind.distance_to_next_m + 200.0)).abs() < 1e-3);
+        assert!((behind.distance_done_m - 92.0).abs() < 1e-3);
+        assert!((behind.distance_remaining_m - 208.0).abs() < 1e-3);
 
         // Slightly past wp[1] (x = 115) -> advances forward to wp[2] (200, 0).
         let ahead = ActiveRouteRunner::new_with_start_mode(
@@ -1708,8 +2015,8 @@ mod tests {
         assert_eq!(ahead.visited_count, 2);
         let expected_d = (85.0_f32 * 85.0 + 16.0).sqrt();
         assert!((ahead.distance_to_next_m - expected_d).abs() < 1e-3);
-        assert!((ahead.distance_done_m - 200.0).abs() < 1e-3);
-        assert!((ahead.distance_remaining_m - (expected_d + 100.0)).abs() < 1e-3);
+        assert!((ahead.distance_done_m - 115.0).abs() < 1e-3);
+        assert!((ahead.distance_remaining_m - 185.0).abs() < 1e-3);
 
         // Past the last waypoint on a non-loop stays on the final waypoint.
         let past_end = ActiveRouteRunner::new_with_start_mode(
@@ -1723,7 +2030,7 @@ mod tests {
         assert_eq!(past_end.visited_count, 3);
         assert!((past_end.distance_to_next_m - 25.0).abs() < 1e-3);
         assert!((past_end.distance_done_m - 300.0).abs() < 1e-3);
-        assert!((past_end.distance_remaining_m - 25.0).abs() < 1e-3);
+        assert!((past_end.distance_remaining_m - 0.0).abs() < 1e-3);
     }
 
     #[test]
@@ -1742,7 +2049,7 @@ mod tests {
         assert_eq!(runner.visited_count, 2);
         assert_eq!(runner.to_protocol_target().target_x, 100.0);
         assert!((runner.distance_to_next_m - 85.0).abs() < 1e-3);
-        assert!((runner.distance_done_m - 200.0).abs() < 1e-3);
+        assert!((runner.distance_done_m - 115.0).abs() < 1e-3);
         assert!((runner.distance_remaining_m - 185.0).abs() < 1e-3);
 
         // Rider at (215, 0) is behind eff[1]=(200,0) in reverse direction -> joins eff[1]=(200,0).
@@ -1767,6 +2074,13 @@ mod tests {
             RouteWaypoint { x: 100.0, y: 100.0, z: 0.0, radius_m: 20.0 },
             RouteWaypoint { x: 0.0, y: 100.0, z: 0.0, radius_m: 20.0 },
         ];
+        route.geometry = vec![
+            RoutePoint { x: 0.0, y: 0.0, z: 0.0 },
+            RoutePoint { x: 100.0, y: 0.0, z: 0.0 },
+            RoutePoint { x: 100.0, y: 100.0, z: 0.0 },
+            RoutePoint { x: 0.0, y: 100.0, z: 0.0 },
+            RoutePoint { x: 0.0, y: 0.0, z: 0.0 },
+        ];
         route.total_distance_m = 400.0;
 
         // Rider at (0, 80) is closest to wp[3]=(0,100) and already past it toward wp[0]=(0,0)
@@ -1781,8 +2095,8 @@ mod tests {
         assert_eq!(wrapped.current_index, 0);
         assert_eq!(wrapped.visited_count, 0);
         assert!((wrapped.distance_to_next_m - 80.0).abs() < 1e-3);
-        assert!((wrapped.distance_done_m - 100.0).abs() < 1e-3);
-        assert!((wrapped.distance_remaining_m - 380.0).abs() < 1e-3);
+        assert!((wrapped.distance_done_m - 320.0).abs() < 1e-3);
+        assert!((wrapped.distance_remaining_m - 80.0).abs() < 1e-3);
 
         // Rider at (15, 100) is approaching wp[3]=(0,100) (before it) -> joins at wp[3].
         let approaching = ActiveRouteRunner::new_with_start_mode(
@@ -1795,5 +2109,263 @@ mod tests {
         assert_eq!(approaching.current_index, 3);
         assert_eq!(approaching.visited_count, 3);
         assert!((approaching.distance_to_next_m - 15.0).abs() < 1e-3);
+    }
+
+    fn build_curved_climbing_route() -> RouteDefinition {
+        let mut geometry = Vec::new();
+        let steps = 400usize;
+        for i in 0..=steps {
+            let t = i as f32 / steps as f32;
+            let x = t * 4000.0;
+            // Winding serpentine curve so decimated waypoint chords cut substantial distance.
+            let y = (t * std::f32::consts::TAU * 6.0).sin() * 140.0;
+            // Climb then descend steeply so any distance overshoot produces a large Z cliff.
+            let z = 10.0 + (t * std::f32::consts::PI).sin() * 120.0 + (t * 25.0).sin() * 8.0;
+            geometry.push(RoutePoint { x, y, z });
+        }
+        let waypoints = decimate_to_waypoints(
+            &geometry,
+            DEFAULT_WP_MIN_SPACING_M as f32,
+            DEFAULT_WP_MAX_SPACING_M as f32,
+            DEFAULT_WP_HEADING_DEG as f32,
+        );
+        let (total_distance_m, elev_gain_m) = compute_path_stats(&geometry);
+        let profile_samples = build_profile_samples(&geometry, DEFAULT_PROFILE_SAMPLES);
+        RouteDefinition {
+            id: "curved-climb".to_string(),
+            name: "Curved Climb".to_string(),
+            description: "Serpentine climb/descent regression fixture".to_string(),
+            loop_route: false,
+            reverse: false,
+            anchors: anchors_from_geometry(&geometry),
+            waypoints,
+            geometry,
+            total_distance_m,
+            elev_gain_m,
+            profile_samples,
+            surface: SurfaceBreakdown::default(),
+            surface_spans: Vec::new(),
+            routing: RoutingOptions::default(),
+            created_at_unix_s: 1,
+            updated_at_unix_s: 1,
+        }
+    }
+
+    #[test]
+    fn curved_route_uses_dense_arc_length_with_zero_elevation_cliff() {
+        let route = build_curved_climbing_route();
+        let wp_chord_len: f64 = route
+            .waypoints
+            .windows(2)
+            .map(|p| {
+                dist_3d_wp(p[0], p[1]) as f64
+            })
+            .sum();
+        let geom_pts: Vec<[f32; 3]> = route.geometry.iter().map(|p| [p.x, p.y, p.z]).collect();
+        let cum = cumulative_distances_3d(&geom_pts);
+        let geom_total = *cum.last().unwrap();
+        assert!(
+            geom_total - wp_chord_len > 100.0,
+            "fixture must have significant chord loss: geom={geom_total:.2} wp={wp_chord_len:.2}"
+        );
+
+        // Forward: Start at wp[0] and update at wp[0] must stay at distance 0 with exact Z.
+        let mut fwd = ActiveRouteRunner::new_with_start_mode(
+            route.clone(),
+            Some(false),
+            Some(false),
+            RouteStartMode::Start,
+            None,
+        );
+        assert_eq!(fwd.distance_done_m, 0.0);
+        assert!(((fwd.distance_done_m + fwd.distance_remaining_m) as f64 - geom_total).abs() < 1e-2);
+        let (_, start_elev) = fwd.effective_upcoming_elevation();
+        assert!((start_elev[0] - route.geometry[0].z).abs() < 0.15);
+
+        fwd.update(route.geometry[0].x, route.geometry[0].y, 0.0);
+        assert!(
+            fwd.distance_done_m.abs() < 1e-2,
+            "wp[0] update jumped forward by chord loss: {}",
+            fwd.distance_done_m
+        );
+        assert!(((fwd.distance_done_m + fwd.distance_remaining_m) as f64 - geom_total).abs() < 1e-2);
+        let (_, tick1_elev) = fwd.effective_upcoming_elevation();
+        assert!(
+            (tick1_elev[0] - route.geometry[0].z).abs() < 0.15,
+            "NOW elev cliff at wp[0]: {} vs {}",
+            tick1_elev[0],
+            route.geometry[0].z
+        );
+
+        // Advance smoothly at fast speed (25 m/s -> 137.5 m lookahead!) through the midpoint.
+        let mid_idx = route.geometry.len() / 2;
+        for &p in &route.geometry[1..=mid_idx] {
+            fwd.update(p.x, p.y, 25.0);
+        }
+        let mid_pt = route.geometry[mid_idx];
+        assert!(
+            ((fwd.distance_done_m + fwd.distance_remaining_m) as f64 - geom_total).abs() < 1e-2,
+            "sum mismatch at midpoint: {} + {} vs {}",
+            fwd.distance_done_m,
+            fwd.distance_remaining_m,
+            geom_total
+        );
+        assert!(
+            (fwd.distance_done_m as f64 - cum[mid_idx]).abs() < 0.5,
+            "midpoint arc mismatch: {} vs {}",
+            fwd.distance_done_m,
+            cum[mid_idx]
+        );
+        let (_, mid_elev) = fwd.effective_upcoming_elevation();
+        assert!(
+            (mid_elev[0] - mid_pt.z).abs() < 0.15,
+            "NOW elev cliff at midpoint: {} vs {}",
+            mid_elev[0],
+            mid_pt.z
+        );
+
+        // Off-route (> 60 m away) falls back cleanly to wp_geom_dist[current_index].
+        let wp_idx = fwd.current_index;
+        let expected_wp_arc = fwd.wp_geom_dist[wp_idx];
+        let wp = fwd.effective_waypoints()[wp_idx];
+        fwd.update(wp.x, wp.y + 120.0, 0.0);
+        assert!(
+            (fwd.distance_done_m as f64 - expected_wp_arc).abs() < 1e-2,
+            "off-route fallback mismatch: {} vs {}",
+            fwd.distance_done_m,
+            expected_wp_arc
+        );
+        assert!(((fwd.distance_done_m + fwd.distance_remaining_m) as f64 - geom_total).abs() < 1e-2);
+
+        // Restore at midpoint waypoint uses dense arc-length with zero chord-loss jump.
+        let restore_wp = route.waypoints.len() / 2;
+        let restored = ActiveRouteRunner::restore(route.clone(), restore_wp, restore_wp, false, false);
+        let restored_wp = route.waypoints[restore_wp];
+        assert!(((restored.distance_done_m + restored.distance_remaining_m) as f64 - geom_total).abs() < 1e-2);
+        let (_, rest_elev) = restored.effective_upcoming_elevation();
+        assert!((rest_elev[0] - restored_wp.z).abs() < 0.15);
+
+        // Reverse: wp[0] is geometry.last(), zero jump and exact Z at start and midpoint.
+        let mut rev = ActiveRouteRunner::new_with_start_mode(
+            route.clone(),
+            Some(false),
+            Some(true),
+            RouteStartMode::Start,
+            None,
+        );
+        let last_pt = *route.geometry.last().unwrap();
+        assert_eq!(rev.distance_done_m, 0.0);
+        rev.update(last_pt.x, last_pt.y, 0.0);
+        assert!(rev.distance_done_m.abs() < 1e-2);
+        assert!(((rev.distance_done_m + rev.distance_remaining_m) as f64 - geom_total).abs() < 1e-2);
+        let (_, rev_start_elev) = rev.effective_upcoming_elevation();
+        assert!((rev_start_elev[0] - last_pt.z).abs() < 0.15);
+
+        for &p in route.geometry.iter().rev().skip(1).take(mid_idx) {
+            rev.update(p.x, p.y, 20.0);
+        }
+        let rev_mid_pt = route.geometry[route.geometry.len() - 1 - mid_idx];
+        assert!(((rev.distance_done_m + rev.distance_remaining_m) as f64 - geom_total).abs() < 1e-2);
+        let (_, rev_mid_elev) = rev.effective_upcoming_elevation();
+        assert!(
+            (rev_mid_elev[0] - rev_mid_pt.z).abs() < 0.15,
+            "reverse NOW elev cliff at midpoint: {} vs {}",
+            rev_mid_elev[0],
+            rev_mid_pt.z
+        );
+    }
+
+    #[test]
+    fn curved_loop_wraps_smoothly_across_closing_leg() {
+        // Dense circular loop (radius 300 m, ~1.88 km circumference) with distinct undulating Z.
+        let n = 180usize;
+        let radius = 300.0f32;
+        let mut geometry = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let ang = (i as f32 / n as f32) * std::f32::consts::TAU;
+            let x = ang.cos() * radius;
+            let y = ang.sin() * radius;
+            let z = 25.0 + (ang * 2.0).sin() * 20.0;
+            geometry.push(RoutePoint { x, y, z });
+        }
+        // Keep wp[last] ~80 m before wp[0] so wrapping to wp[0] enters the closing leg before lap end.
+        let mut waypoints = decimate_to_waypoints(
+            &geometry,
+            DEFAULT_WP_MIN_SPACING_M as f32,
+            DEFAULT_WP_MAX_SPACING_M as f32,
+            DEFAULT_WP_HEADING_DEG as f32,
+        );
+        if waypoints.len() > 2 && dist_2d(waypoints.last().unwrap().x, waypoints.last().unwrap().y, waypoints[0].x, waypoints[0].y) < 10.0 {
+            waypoints.pop();
+        }
+        let geom_pts: Vec<[f32; 3]> = geometry.iter().map(|p| [p.x, p.y, p.z]).collect();
+        let cum = cumulative_distances_3d(&geom_pts);
+        let geom_total = *cum.last().unwrap();
+        let (total_distance_m, elev_gain_m) = compute_path_stats(&geometry);
+        let route = RouteDefinition {
+            id: "curved-loop".to_string(),
+            name: "Curved Loop".to_string(),
+            description: "Loop wrap regression".to_string(),
+            loop_route: true,
+            reverse: false,
+            anchors: anchors_from_geometry(&geometry),
+            waypoints,
+            geometry,
+            total_distance_m,
+            elev_gain_m,
+            profile_samples: vec![128; DEFAULT_PROFILE_SAMPLES],
+            surface: SurfaceBreakdown::default(),
+            surface_spans: Vec::new(),
+            routing: RoutingOptions::default(),
+            created_at_unix_s: 1,
+            updated_at_unix_s: 1,
+        };
+        let wp_len = route.waypoints.len();
+
+        let mut runner = ActiveRouteRunner::new(route.clone(), Some(true), Some(false));
+        let mut prev_done = 0.0f32;
+        for step in 0..=(n + 25) {
+            let idx = step % n;
+            let p = route.geometry[idx];
+            runner.update(p.x, p.y, 12.0);
+            let lap_done_delta = runner.distance_done_m - prev_done;
+            assert!(
+                lap_done_delta > -5.0 && lap_done_delta < 120.0,
+                "discontinuity at step={step} idx={idx}: prev={prev_done:.2} now={:.2} wp={}/{wp_len} visited={}",
+                runner.distance_done_m,
+                runner.current_index,
+                runner.visited_count
+            );
+            prev_done = runner.distance_done_m;
+            let (_, elev) = runner.effective_upcoming_elevation();
+            assert!(
+                (elev[0] - p.z).abs() < 0.15,
+                "elev mismatch at step={step} idx={idx}: {} vs {} (done={:.2}, total={geom_total:.2})",
+                elev[0],
+                p.z,
+                runner.distance_done_m
+            );
+            let lap_done = (runner.distance_done_m as f64).rem_euclid(geom_total);
+            let rem_sum = (lap_done + runner.distance_remaining_m as f64) % geom_total;
+            assert!(
+                rem_sum < 1e-2 || (geom_total - rem_sum) < 1e-2,
+                "lap sum mismatch at step={step}: done={:.2} rem={:.2} total={geom_total:.2}",
+                runner.distance_done_m,
+                runner.distance_remaining_m
+            );
+        }
+        assert!(runner.distance_done_m > geom_total as f32);
+
+        // Restoring right after wrapping onto the closing leg stays on lap 0 (no +1 lap jump).
+        let restored = ActiveRouteRunner::restore(route, 0, wp_len, true, false);
+        assert!(
+            (restored.distance_done_m as f64) < geom_total,
+            "restore on closing leg jumped a full lap: {} vs {}",
+            restored.distance_done_m,
+            geom_total
+        );
+        assert!(
+            ((restored.distance_done_m + restored.distance_remaining_m) as f64 - geom_total).abs() < 1e-2
+        );
     }
 }

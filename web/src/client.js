@@ -384,6 +384,7 @@
  * @property {string | null} last_saved_gpx
  * @property {number} [pos_x]
  * @property {number} [pos_y]
+ * @property {number} [elev_m]
  * @property {number} [heading_rad]
  * @property {ActiveRouteSummary | null} [active_route]
  * @property {HistorySample[]} [history]

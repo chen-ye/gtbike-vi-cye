@@ -8,9 +8,13 @@ pub const CHART_H: usize = 56;
 pub const CHART_PIXELS: usize = CHART_W * CHART_H;
 pub const UPCOMING_NOW_X: usize = 96;
 pub const UPCOMING_WINDOW_M: f32 = 2000.0;
+pub const PWR_PAD_TOP: f32 = 14.0;
+pub const ELEV_PAD_TOP: f32 = 14.0;
 const PAST_SPLIT_CAPACITY: usize = 120;
 const ELEV_GAIN_DEADBAND_M: f32 = 0.25;
 const ELEV_GAIN_MAX_STEP_M: f32 = 25.0;
+const PAST_FILL_TOP_ALPHA: u8 = 42;
+const PAST_FILL_BOT_ALPHA: u8 = 6;
 
 const BG_R: u8 = 0x0E;
 const BG_G: u8 = 0x14;
@@ -146,6 +150,15 @@ pub fn grade_color_rgb(grade_pct: f32) -> (u8, u8, u8) {
     }
 }
 
+#[inline]
+fn mute_grade_rgb(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
+    (
+        ((u16::from(rgb.0) + 0x94) / 2) as u8,
+        ((u16::from(rgb.1) + 0xA3) / 2) as u8,
+        ((u16::from(rgb.2) + 0xB8) / 2) as u8,
+    )
+}
+
 pub fn grade_color_rgba(grade_pct: f32) -> u32 {
     let (r, g, b) = grade_color_rgb(grade_pct);
     (u32::from(r) << 24) | (u32::from(g) << 16) | (u32::from(b) << 8) | 0xFF
@@ -229,6 +242,7 @@ impl RideHistory {
         self.last_elev_m = None;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn elev_gain_m(&self) -> f32 {
         self.elev_gain_m
     }
@@ -299,7 +313,8 @@ impl RideHistory {
             }
         }
 
-        // Single shared Y range covering both past history and all upcoming terrain samples.
+        // Single shared Y range covering absolute past history and upcoming terrain samples
+        // with no vertical offset applied so any true elevation discontinuity remains visible.
         let Some((e_lo, e_span)) = compute_elev_range(
             past[..p_n]
                 .iter()
@@ -309,42 +324,35 @@ impl RideHistory {
             return;
         };
 
-        let pad_top = 4.0f32;
+        let pad_top = ELEV_PAD_TOP;
         let pad_bot = 2.0f32;
         let plot_h = CHART_H as f32 - pad_top - pad_bot;
         let y_base = CHART_H - 1 - pad_bot as usize;
         let y_for_elev =
             |e: f32| -> f32 { pad_top + plot_h * (1.0 - ((e - e_lo) / e_span).clamp(0.0, 1.0)) };
 
-        // Left side (0..NOW_X): recent ridden history right-aligned to NOW_X at softer opacity.
+        // Left side (0..NOW_X): recent ridden history right-aligned to NOW_X with muted fill + ridge.
         let now_x_f = UPCOMING_NOW_X as f32;
         let x_step_past = now_x_f / (PAST_SPLIT_CAPACITY - 1) as f32;
         let x_for_past = |i: usize| -> f32 { now_x_f - (p_n - 1 - i) as f32 * x_step_past };
-        let mute_grade = |r: u8, g: u8, b: u8| -> (u8, u8, u8) {
-            (
-                ((u16::from(r) + 0x94) / 2) as u8,
-                ((u16::from(g) + 0xA3) / 2) as u8,
-                ((u16::from(b) + 0xB8) / 2) as u8,
-            )
-        };
         let past_style = AreaStyle {
             y_base,
-            top_alpha: 51,
-            bot_alpha: 8,
+            top_alpha: PAST_FILL_TOP_ALPHA,
+            bot_alpha: PAST_FILL_BOT_ALPHA,
             ridge_width: 1.3,
-            ridge_alpha: 165,
+            ridge_alpha: 155,
         };
 
         if p_n == 1 {
             let y = y_for_elev(past[0].elev_m);
-            let (r, g, b) = grade_color_rgb(past[0].grade_pct);
+            let muted = mute_grade_rgb(grade_color_rgb(past[0].grade_pct));
             let start_x = UPCOMING_NOW_X.saturating_sub(4);
             draw_area_and_ridge(
                 buf,
                 start_x..UPCOMING_NOW_X,
                 past_style,
-                |_| Some((y, (r, g, b))),
-                core::iter::once((start_x as f32, y, now_x_f, y, mute_grade(r, g, b))),
+                |_| Some((y, muted)),
+                core::iter::once((start_x as f32, y, now_x_f, y, muted)),
             );
         } else if p_n >= 2 {
             let px_start = x_for_past(0).floor().clamp(0.0, (UPCOMING_NOW_X - 1) as f32) as usize;
@@ -355,13 +363,13 @@ impl RideHistory {
                     return None;
                 }
                 let g_mid = (past[i].grade_pct + past[i + 1].grade_pct) * 0.5;
-                let (r, g, b) = grade_color_rgb(g_mid);
+                let muted = mute_grade_rgb(grade_color_rgb(g_mid));
                 Some((
                     x0,
                     y_for_elev(past[i].elev_m),
                     x1,
                     y_for_elev(past[i + 1].elev_m),
-                    mute_grade(r, g, b),
+                    muted,
                 ))
             });
             draw_area_and_ridge(
@@ -376,7 +384,7 @@ impl RideHistory {
                     let t = u - lo as f32;
                     let e = past[lo].elev_m + (past[hi].elev_m - past[lo].elev_m) * t;
                     let g = past[lo].grade_pct + (past[hi].grade_pct - past[lo].grade_pct) * t;
-                    Some((y_for_elev(e), grade_color_rgb(g)))
+                    Some((y_for_elev(e), mute_grade_rgb(grade_color_rgb(g))))
                 },
                 segs,
             );
@@ -443,12 +451,24 @@ impl RideHistory {
             }
         }
 
-        // Crisp 1px vertical light-slate cursor line at NOW_X + bright 3x3 live dot.
-        for py in (pad_top as usize)..=y_base {
-            blend_pixel(buf, UPCOMING_NOW_X, py, 0xCB, 0xD5, 0xE1, 170);
+        // Crisp 1px vertical light-slate cursor line at NOW_X + rounded dark-ringed live dot.
+        for py in (pad_top as usize - 2)..=y_base {
+            blend_pixel(buf, UPCOMING_NOW_X, py, 0xCB, 0xD5, 0xE1, 155);
         }
         let rider_e = f32::from(upcoming_elev_dm[0]) * 0.1;
-        let dot_y = y_for_elev(rider_e).round().clamp(1.0, (CHART_H - 2) as f32) as usize;
+        let dot_y = y_for_elev(rider_e).round().clamp(2.0, (CHART_H - 3) as f32) as usize;
+        // Rounded dark halo (5x5 minus corners) cleanly separates the live dot from curves and cursor.
+        for dy in -2isize..=2 {
+            for dx in -2isize..=2 {
+                if dx.abs() == 2 && dy.abs() == 2 {
+                    continue;
+                }
+                let px = (UPCOMING_NOW_X as isize + dx) as usize;
+                let py = (dot_y as isize + dy) as usize;
+                blend_pixel(buf, px, py, BG_R, BG_G, BG_B, 240);
+            }
+        }
+        // Crisp 3x3 bright core.
         fill_rect(
             buf,
             UPCOMING_NOW_X - 1,
@@ -723,7 +743,7 @@ pub fn render_power_hr_chart(history: &RideHistory, ftp_w: f32, buf: &mut [u32])
     clear_chart_bg(buf);
 
     let ftp = effective_ftp(ftp_w);
-    let pad_top = 3.0f32;
+    let pad_top = PWR_PAD_TOP;
     let pad_bot = 2.0f32;
     let plot_h = CHART_H as f32 - pad_top - pad_bot;
     let y_base = CHART_H - 1 - pad_bot as usize;
@@ -876,7 +896,7 @@ pub fn render_elevation_grade_chart(history: &RideHistory, buf: &mut [u32]) {
         return;
     };
 
-    let pad_top = 4.0f32;
+    let pad_top = ELEV_PAD_TOP;
     let pad_bot = 2.0f32;
     let plot_h = CHART_H as f32 - pad_top - pad_bot;
     let y_base = CHART_H - 1 - pad_bot as usize;
@@ -1173,7 +1193,7 @@ mod tests {
         // Verify the FTP line row specifically contains brighter dashed pixels
         let ftp_y = {
             let max_p = 250.0 * 1.30;
-            let pad_top = 3.0f32;
+            let pad_top = PWR_PAD_TOP;
             let plot_h = CHART_H as f32 - pad_top - 2.0;
             (pad_top + plot_h * (1.0 - (250.0 / max_p))).round() as usize
         };
@@ -1262,8 +1282,8 @@ mod tests {
 
         let mut elev_buf = vec![0u32; CHART_PIXELS];
         render_elevation_grade_chart(&h, &mut elev_buf);
-        // Interior rows strictly below the flat ridge line at 50% height.
-        for y in [35usize, 44, 48, 52] {
+        // Interior rows strictly below the flat ridge line at 50% height (avoiding gridlines).
+        for y in [39usize, 44, 48, 52] {
             let row = &elev_buf[y * CHART_W..(y + 1) * CHART_W];
             let expected = row[1];
             for (x, &px) in row.iter().enumerate().take(CHART_W - 1).skip(1) {
@@ -1360,7 +1380,7 @@ mod tests {
         let flat_dm = vec![1000i16; 41];
         let mut flat_buf = vec![0u32; CHART_PIXELS];
         flat_h.render_elevation_with_upcoming(&mut flat_buf, &flat_dm, 50, UPCOMING_WINDOW_M);
-        for y in [36usize, 44, 48, 52] {
+        for y in [39usize, 44, 48, 52] {
             let left_expected = flat_buf[y * CHART_W + 10];
             for x in 1..(UPCOMING_NOW_X - 2) {
                 assert_eq!(
@@ -1378,5 +1398,97 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn elevation_upcoming_preserves_truthful_absolute_elevations() {
+        let dot_px = pack_premul_bgra(0xF8, 0xFA, 0xFC, 255);
+        let find_dot_y = |buf: &[u32]| -> usize {
+            let ys: Vec<usize> = (0..CHART_H)
+                .filter(|&y| buf[y * CHART_W + UPCOMING_NOW_X] == dot_px)
+                .collect();
+            assert_eq!(ys.len(), 3, "expected 3px tall bright dot core at NOW_X");
+            ys[1]
+        };
+
+        let mut h = RideHistory::new();
+        for _ in 0..PAST_SPLIT_CAPACITY {
+            h.push(
+                HistorySample {
+                    power_w: 200.0,
+                    hr_bpm: 130.0,
+                    elev_m: 20.0,
+                    grade_pct: 0.0,
+                },
+                true,
+            );
+        }
+
+        // Truthful absolute elevations: an 8 m offset MUST remain visible at NOW (no band-aid shift).
+        let mut exact = vec![0u32; CHART_PIXELS];
+        let up_20m = vec![200i16; 41]; // 20.0 m
+        h.render_elevation_with_upcoming(&mut exact, &up_20m, 50, UPCOMING_WINDOW_M);
+
+        let mut offset_8m = vec![0u32; CHART_PIXELS];
+        let up_12m = vec![120i16; 41]; // 12.0 m
+        h.render_elevation_with_upcoming(&mut offset_8m, &up_12m, 50, UPCOMING_WINDOW_M);
+        assert_ne!(offset_8m, exact, "8 m discontinuity must NOT be silently shifted away");
+        let dot_exact = find_dot_y(&exact);
+        let dot_8m = find_dot_y(&offset_8m);
+        assert!(
+            dot_8m > dot_exact + 10,
+            "upcoming 12 m dot must sit truthfully below 20 m past line (exact={dot_exact}, offset_8m={dot_8m})"
+        );
+    }
+
+    #[test]
+    fn elevation_upcoming_mutes_past_column_fills_consistently() {
+        let mut h = RideHistory::new();
+        for _ in 0..PAST_SPLIT_CAPACITY {
+            h.push(
+                HistorySample {
+                    power_w: 180.0,
+                    hr_bpm: 135.0,
+                    elev_m: 100.0,
+                    grade_pct: -4.0,
+                },
+                true,
+            );
+        }
+        // Flat descent-colored upcoming samples (-4% per 50 m = -2.0 m per step) won't work identically
+        // across width, so compare muted past fill pixel against unmuted raw green fill expectation.
+        let up_dm = vec![1000i16; 41];
+        let mut buf = vec![0u32; CHART_PIXELS];
+        h.render_elevation_with_upcoming(&mut buf, &up_dm, 50, UPCOMING_WINDOW_M);
+
+        let y = 44usize;
+        let past_px = buf[y * CHART_W + 20];
+        let (mr, mg, mb) = mute_grade_rgb(grade_color_rgb(-4.0));
+        let mut expected_muted = [pack_premul_bgra(BG_R, BG_G, BG_B, BG_A); CHART_PIXELS];
+        let y_base = CHART_H - 1 - 2;
+        let top_idx = (ELEV_PAD_TOP + (CHART_H as f32 - ELEV_PAD_TOP - 2.0) * 0.5).floor() as usize;
+        let span = (y_base - top_idx) as f32;
+        let t = (y as f32 - top_idx as f32) / span;
+        let alpha = (f32::from(PAST_FILL_TOP_ALPHA) * (1.0 - t)
+            + f32::from(PAST_FILL_BOT_ALPHA) * t)
+            .round() as u8;
+        blend_pixel(&mut expected_muted, 20, y, mr, mg, mb, alpha);
+        assert_eq!(past_px, expected_muted[y * CHART_W + 20]);
+
+        // Zero striping across all past columns on interior row.
+        for x in 1..(UPCOMING_NOW_X - 2) {
+            assert_eq!(buf[y * CHART_W + x], past_px, "striping at past column x={x}");
+        }
+        // Past green channel dominance is strictly calmer than unmuted green would produce.
+        let mut unmuted_ref = [pack_premul_bgra(BG_R, BG_G, BG_B, BG_A); CHART_PIXELS];
+        let (ur, ug, ub) = grade_color_rgb(-4.0);
+        blend_pixel(&mut unmuted_ref, 20, y, ur, ug, ub, alpha);
+        let past_g_dom = ((past_px >> 8) & 0xFF) as i32 - ((past_px >> 16) & 0xFF) as i32;
+        let unmuted_g_dom = ((unmuted_ref[y * CHART_W + 20] >> 8) & 0xFF) as i32
+            - ((unmuted_ref[y * CHART_W + 20] >> 16) & 0xFF) as i32;
+        assert!(
+            past_g_dom < unmuted_g_dom,
+            "muted past fill chroma ({past_g_dom}) must be calmer than unmuted green ({unmuted_g_dom})"
+        );
     }
 }

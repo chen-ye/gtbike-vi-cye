@@ -11,10 +11,10 @@
 
 /** @type {ReadonlyArray<{ index: number; id: 'full' | 'compact' | 'minimal' | 'off'; label: string }>} */
 export const HUD_MODES = Object.freeze([
-  { index: 0, id: 'full', label: 'Full' },
-  { index: 1, id: 'compact', label: 'Comp' },
-  { index: 2, id: 'minimal', label: 'Min' },
-  { index: 3, id: 'off', label: 'Off' },
+  { index: 0, id: 'full', label: 'FULL' },
+  { index: 1, id: 'compact', label: 'COMP' },
+  { index: 2, id: 'minimal', label: 'MIN' },
+  { index: 3, id: 'off', label: 'OFF' },
 ]);
 
 /** @type {ReadonlyArray<{ watts: number; cadence: number; label: string }>} */

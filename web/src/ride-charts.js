@@ -5,7 +5,6 @@
 
 import { html, svg } from 'lit';
 import {
-  HISTORY_CAPACITY,
   M_TO_FT,
   M_TO_MI,
   buildColoredRuns,
@@ -13,6 +12,11 @@ import {
   effectiveFtp,
   gradeColor,
 } from './telemetry-format.js';
+
+/** 5-minute rolling window at 0.5 Hz (2 s cadence from bridge `MAX_HISTORY_POINTS = 150`). */
+const POWER_WINDOW_SLOTS = 150;
+/** 2-minute recent past window on split upcoming terrain chart at 0.5 Hz. */
+const PAST_SPLIT_SLOTS = 60;
 
 /**
  * @typedef {import('./client.js').HistorySample} HistorySample
@@ -28,7 +32,7 @@ import {
 export function renderPowerHrChart(samples, ftpW) {
   const W = 420;
   const H = 96;
-  const padTop = 24;
+  const padTop = 26;
   const padBot = 6;
   const padLeft = 4;
   const padRight = 7;
@@ -53,7 +57,7 @@ export function renderPowerHrChart(samples, ftpW) {
   const yForPower = (p) => padTop + plotH * (1 - Math.max(0, Math.min(1, p / maxP)));
   const ftpY = yForPower(ftp);
 
-  const windowSlots = Math.min(HISTORY_CAPACITY, Math.max(n, 24));
+  const windowSlots = Math.max(POWER_WINDOW_SLOTS, n);
   const xStep = (W - padLeft - padRight) / Math.max(1, windowSlots - 1);
   /** @param {number} i */
   const xForIdx = (i) => W - padRight - (n - 1 - i) * xStep;
@@ -200,8 +204,8 @@ export function renderPowerHrChart(samples, ftpW) {
             ></span>`
           : null
       }
-      <span class="chart-tag chart-tag-tl">5M PWR / HR</span>
-      <span class="chart-tag chart-tag-tr">FTP ${ftp.toFixed(0)}W</span>
+      <span class="chart-tag chart-tag-tl">5 min</span>
+      <span class="chart-tag chart-tag-tr">FTP ${ftp.toFixed(0)} W</span>
     </div>
   `;
 }
@@ -261,9 +265,12 @@ export function renderElevGradeChart(samples, isImperial, activeRoute = null) {
     }
 
     if (upcomingSamples.length >= 2) {
+      const pastSamples = n > PAST_SPLIT_SLOTS ? samples.slice(n - PAST_SPLIT_SLOTS) : samples;
+      const pN = pastSamples.length;
+
       let minE = Number.POSITIVE_INFINITY;
       let maxE = Number.NEGATIVE_INFINITY;
-      for (const s of samples) {
+      for (const s of pastSamples) {
         if (Number.isFinite(s.elev_m)) {
           if (s.elev_m < minE) minE = s.elev_m;
           if (s.elev_m > maxE) maxE = s.elev_m;
@@ -293,18 +300,17 @@ export function renderElevGradeChart(samples, isImperial, activeRoute = null) {
       /** @param {number} e */
       const yForElev = (e) => padTop + plotH * (1 - Math.max(0, Math.min(1, (e - eLo) / eSpan)));
 
-      const pastSlots = Math.min(HISTORY_CAPACITY, Math.max(n, 24));
-      const pastStep = leftW / Math.max(1, pastSlots - 1);
+      const pastStep = leftW / Math.max(1, PAST_SPLIT_SLOTS - 1);
       /** @param {number} i */
-      const xForPastIdx = (i) => nowX - (n - 1 - i) * pastStep;
+      const xForPastIdx = (i) => nowX - (pN - 1 - i) * pastStep;
       /** @type {Array<{ x: number; y: number }>} */
       const pastPts = [];
-      for (let i = 0; i < n; i += 1) {
-        pastPts.push({ x: xForPastIdx(i), y: yForElev(samples[i].elev_m) });
+      for (let i = 0; i < pN; i += 1) {
+        pastPts.push({ x: xForPastIdx(i), y: yForElev(pastSamples[i].elev_m) });
       }
       const pastRuns = buildColoredRuns(
         pastPts,
-        (i) => gradeColor((samples[i].grade_pct + samples[i + 1].grade_pct) * 0.5),
+        (i) => gradeColor((pastSamples[i].grade_pct + pastSamples[i + 1].grade_pct) * 0.5),
         yBase,
       );
 
@@ -421,7 +427,6 @@ export function renderElevGradeChart(samples, isImperial, activeRoute = null) {
             style="left: ${((nowX / W) * 100).toFixed(2)}%"
             aria-hidden="true"
           >NOW</span>
-          <span class="chart-tag chart-tag-tl">ELEV / GRADE</span>
           <span class="chart-tag chart-tag-tr" data-testid="elev-chart-upcoming">NEXT ${distLabel} · Δ ${spanVal.toFixed(0)} ${elevUnit}</span>
         </div>
       `;
@@ -454,7 +459,7 @@ export function renderElevGradeChart(samples, isImperial, activeRoute = null) {
   /** @param {number} e */
   const yForElev = (e) => padTop + plotH * (1 - Math.max(0, Math.min(1, (e - eLo) / eSpan)));
 
-  const windowSlots = Math.min(HISTORY_CAPACITY, Math.max(n, 24));
+  const windowSlots = Math.max(POWER_WINDOW_SLOTS, n);
   const xStep = (W - padLeft - padRight) / Math.max(1, windowSlots - 1);
   /** @param {number} i */
   const xForIdx = (i) => W - padRight - (n - 1 - i) * xStep;
@@ -538,23 +543,23 @@ export function renderElevGradeChart(samples, isImperial, activeRoute = null) {
             ></span>`
           : null
       }
-      <span class="chart-tag chart-tag-tl">ELEV / GRADE</span>
       <span class="chart-tag chart-tag-tr">Δ ${spanVal.toFixed(0)} ${elevUnit}</span>
     </div>
   `;
 }
 
 /**
- * Background SVG elevation & progress sparkline behind the Route-Mode Distance cell.
+ * Clean bottom-strip SVG elevation & progress sparkline for the Route-Mode `DIST` cell.
+ * Confined to the bottom 14 px strip below the text so it never overlaps `22.9 mi 140.1 LEFT`.
  * Brighter sky-cyan on completed `0..progress`, muted slate on remaining `progress..1`.
  * @param {number[]} samples
  * @param {number} progress
  */
 export function renderRouteSparkline(samples, progress) {
-  const W = 240;
-  const H = 64;
-  const yTop = 30;
-  const yBot = 62;
+  const W = 200;
+  const H = 14;
+  const yTop = 2;
+  const yBot = 13;
   const spanY = yBot - yTop;
   const clampedP = Math.max(0, Math.min(1, Number.isFinite(progress) ? progress : 0));
   const splitX = clampedP * W;
@@ -592,19 +597,19 @@ export function renderRouteSparkline(samples, progress) {
           d=${lineD}
           fill="none"
           stroke="#38bdf8"
-          stroke-opacity="0.68"
-          stroke-width="1.75"
+          stroke-opacity="0.78"
+          stroke-width="1.6"
           vector-effect="non-scaling-stroke"
         />
       </g>
       <g clip-path="url(#route-rem-clip)">
-        <path d=${areaD} fill="#64748b" fill-opacity="0.14" />
+        <path d=${areaD} fill="#64748b" fill-opacity="0.16" />
         <path
           d=${lineD}
           fill="none"
           stroke="#94a3b8"
-          stroke-opacity="0.34"
-          stroke-width="1.5"
+          stroke-opacity="0.38"
+          stroke-width="1.4"
           vector-effect="non-scaling-stroke"
         />
       </g>
@@ -617,7 +622,7 @@ export function renderRouteSparkline(samples, progress) {
                 x2=${splitX.toFixed(1)}
                 y2=${H}
                 stroke="#7dd3fc"
-                stroke-opacity="0.52"
+                stroke-opacity="0.6"
                 stroke-width="1"
                 vector-effect="non-scaling-stroke"
               />

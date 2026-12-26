@@ -804,6 +804,7 @@ pub async fn run_bridge_with_embedded(
         session_resumed,
         pos_x: 0.0,
         pos_y: 0.0,
+        elev_m: last_elev_m,
         heading_rad: 0.0,
         active_route: initial_active_route,
         history: live_history.iter().copied().collect(),
@@ -1490,6 +1491,24 @@ pub async fn run_bridge_with_embedded(
                 if ctrl.mock.mock_ftms {
                     flags |= cmd_flags::MOCK_MODE;
                 }
+                if ctrl.mock.mock_hrm {
+                    flags |= cmd_flags::MOCK_HRM;
+                }
+                if ctrl.mock.mock_sterzo {
+                    flags |= cmd_flags::MOCK_STERZO;
+                }
+                if resolved.ftms_status.native_scanning {
+                    flags |= cmd_flags::FTMS_SCANNING;
+                }
+                if resolved.hrm_status.native_scanning {
+                    flags |= cmd_flags::HRM_SCANNING;
+                }
+                if resolved.sterzo_status.native_scanning {
+                    flags |= cmd_flags::STERZO_SCANNING;
+                }
+                if ctrl.mock.mock_grade_override {
+                    flags |= cmd_flags::GRADE_OVERRIDE;
+                }
                 if use_native_steer {
                     flags |= cmd_flags::NATIVE_STEER;
                 }
@@ -1502,6 +1521,12 @@ pub async fn run_bridge_with_embedded(
                 if ctrl.persisted.equip_cycling_kit {
                     flags |= cmd_flags::EQUIP_CYCLING_KIT;
                 }
+
+                let grade_override_pct = if ctrl.mock.mock_grade_override {
+                    ctrl.mock.mock_grade_pct
+                } else {
+                    0.0
+                };
 
                 seq = seq.wrapping_add(1);
                 let cmd = CommandPacket {
@@ -1521,6 +1546,8 @@ pub async fn run_bridge_with_embedded(
                     action_arg: plugin_action_arg,
                     rider_weight_kg: ctrl.persisted.rider_weight_kg,
                     ftp_w: ctrl.persisted.ftp_w,
+                    trainer_grade_pct: display_trainer_grade,
+                    grade_override_pct,
                 };
                 let cmd_bytes = BridgeToPlugin::Command(cmd).to_bytes();
                 let _ = socket.send_to(&cmd_bytes, active_plugin_addr).await;
@@ -1632,6 +1659,7 @@ pub async fn run_bridge_with_embedded(
                         session_resumed,
                         pos_x,
                         pos_y,
+                        elev_m: last_elev_m,
                         heading_rad,
                         active_route: active_route_summary,
                         history: live_history.iter().copied().collect(),
