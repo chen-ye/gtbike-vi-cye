@@ -1,6 +1,6 @@
 /**
  * Pure SVG renderers for the `#routes` floating elevation profile, surface strip,
- * live progress cursor, route sparkline, shape silhouette thumbnail, and chevron icon.
+ * live progress cursor, route sparkline, and shape silhouette thumbnail.
  */
 
 import { html, svg } from 'lit';
@@ -111,15 +111,6 @@ export function renderShapeThumbnail(points, active) {
         stroke="#0a0e14"
         stroke-width="5"
       />
-    </svg>
-  `;
-}
-
-/** @param {boolean} collapsed */
-export function renderChevronIcon(collapsed) {
-  return svg`
-    <svg class="routes-chevron ${collapsed ? 'is-collapsed' : ''}" viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
-      <path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" />
     </svg>
   `;
 }
@@ -442,8 +433,7 @@ export function renderElevationProfile(params) {
   const tickCount = W >= 900 ? 6 : W >= 620 ? 5 : W >= 440 ? 4 : 3;
   const ticks = showTicks ? buildDistTicks(viewStartM, viewEndM, tickCount) : [];
 
-  const curveStrokeFor = (/** @type {{ color: string }} */ run) =>
-    hasDraft ? '#f8fafc' : run.color;
+  const curveStrokeFor = (/** @type {{ color: string }} */ run) => run.color;
 
   // Overview minimap strip (shown when zoomed)
   const miniH = 24;

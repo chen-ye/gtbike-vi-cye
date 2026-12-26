@@ -1,7 +1,88 @@
 //! Integration tests that load the real local Leonida road graph from
 //! `~/.config/gtbikevi/leonida-map` when present on disk.
 
-use gtbikevi_physics::{RoadGraph, RouteAnchor};
+use std::collections::{HashMap, HashSet};
+
+use gtbikevi_physics::{RoadGraph, RouteAnchor, ROAD_CLASS_HIGHWAY};
+
+/// Count antiparallel nearby strictly one-way edge pairs (`dot < -0.95`, lateral `5..=45 m`,
+/// `|along| < 30 m`, `|dz| <= 5 m`, length `>= 15 m`) in `(left_rhd, right_lhd)` order.
+fn count_oneway_polarity(g: &RoadGraph, highway_only: bool) -> (usize, usize) {
+    const CELL_M: f32 = 60.0;
+    struct Seg {
+        mx: f32,
+        my: f32,
+        mz: f32,
+        dx: f32,
+        dy: f32,
+    }
+    let mut segs: Vec<Seg> = Vec::new();
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+    for (u, v) in g.oneway_edges() {
+        if highway_only && g.edge_class(u, v) != ROAD_CLASS_HIGHWAY {
+            continue;
+        }
+        let (Some(a), Some(b)) = (g.node_pos(u as usize), g.node_pos(v as usize)) else {
+            continue;
+        };
+        let vx = b[0] - a[0];
+        let vy = b[1] - a[1];
+        let len = vx.hypot(vy);
+        if !len.is_finite() || len < 15.0 {
+            continue;
+        }
+        let mx = (a[0] + b[0]) * 0.5;
+        let my = (a[1] + b[1]) * 0.5;
+        let mz = (a[2] + b[2]) * 0.5;
+        let idx = segs.len();
+        segs.push(Seg {
+            mx,
+            my,
+            mz,
+            dx: vx / len,
+            dy: vy / len,
+        });
+        grid.entry(((mx / CELL_M).floor() as i32, (my / CELL_M).floor() as i32))
+            .or_default()
+            .push(idx);
+    }
+    let mut left = 0usize;
+    let mut right = 0usize;
+    for (i, s) in segs.iter().enumerate() {
+        let cx = (s.mx / CELL_M).floor() as i32;
+        let cy = (s.my / CELL_M).floor() as i32;
+        for oy in -1..=1 {
+            for ox in -1..=1 {
+                let Some(bucket) = grid.get(&(cx + ox, cy + oy)) else {
+                    continue;
+                };
+                for &j in bucket {
+                    if j <= i {
+                        continue;
+                    }
+                    let o = &segs[j];
+                    if (o.mz - s.mz).abs() > 5.0 || s.dx * o.dx + s.dy * o.dy >= -0.95 {
+                        continue;
+                    }
+                    let rx = o.mx - s.mx;
+                    let ry = o.my - s.my;
+                    if (rx * s.dx + ry * s.dy).abs() >= 30.0 {
+                        continue;
+                    }
+                    let cross = s.dx * ry - s.dy * rx;
+                    if (5.0..=45.0).contains(&cross.abs()) {
+                        if cross > 0.0 {
+                            left += 1;
+                        } else {
+                            right += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (left, right)
+}
 
 #[test]
 fn real_leonida_road_graph_load_and_snap() {
@@ -136,7 +217,39 @@ fn real_leonida_road_graph_load_and_snap() {
     assert!(ocean.surface.is_empty());
     assert!(ocean.surface_spans.is_empty());
 
-    // Divided-highway twin 19486 -> 21725 routes cleanly (< 1.4x direct distance instead of 5.87x).
+    // Verify US RHD one-way polarity on the loaded Leonida graph (opposing carriageways on LEFT).
+    let oneway_set: HashSet<(u32, u32)> = g.oneway_edges().into_iter().collect();
+    assert!(
+        oneway_set.contains(&(21_575, 19_486)),
+        "SW carriageway 21575->19486 must be SE-bound legal one-way"
+    );
+    assert!(
+        !oneway_set.contains(&(19_486, 21_575)),
+        "wrong-way edge 19486->21575 must NOT be legal one-way"
+    );
+    assert!(oneway_set.contains(&(19_626, 21_617)));
+    assert!(oneway_set.contains(&(21_617, 21_689)));
+    assert!(oneway_set.contains(&(21_689, 21_725)));
+
+    let (all_left, all_right) = count_oneway_polarity(&g, false);
+    eprintln!(
+        "leonida one-way polarity (all edges): left(RHD)={all_left}, right(LHD)={all_right}, RHD%={:.2}%",
+        100.0 * all_left as f64 / (all_left + all_right).max(1) as f64
+    );
+    if has_meta {
+        let (hwy_left, hwy_right) = count_oneway_polarity(&g, true);
+        let hwy_pct = 100.0 * hwy_left as f64 / (hwy_left + hwy_right).max(1) as f64;
+        eprintln!(
+            "leonida one-way polarity (highway): left(RHD)={hwy_left}, right(LHD)={hwy_right}, RHD%={hwy_pct:.2}%"
+        );
+        assert!(
+            hwy_left > hwy_right * 10 && hwy_pct > 95.0,
+            "expected US RHD highway polarity (>95% LEFT, >10x): left={hwy_left}, right={hwy_right}, pct={hwy_pct:.2}%"
+        );
+    }
+
+    // Divided-highway twin 19486 -> 21725 snaps onto the legal NW-bound NE carriageway
+    // (19626 -> 21617 -> 21689 -> 21725) instead of the wrong-way SW carriageway 19486 -> 21575.
     let p_start = g.node_pos(19_486).unwrap();
     let p_end = g.node_pos(21_725).unwrap();
     let direct_m = ((p_end[0] - p_start[0]).powi(2) + (p_end[1] - p_start[1]).powi(2)).sqrt();
@@ -152,9 +265,21 @@ fn real_leonida_road_graph_load_and_snap() {
         .unwrap();
     let twin_ms = t_twin.elapsed().as_secs_f64() * 1000.0;
     let ratio = twin.total_distance_m / direct_m.max(1.0);
+    let dist2d = |a: [f32; 3], b: [f32; 3]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let matched_nodes: Vec<usize> = twin
+        .geometry
+        .iter()
+        .filter_map(|pt| {
+            let n = g.nearest_node(pt.x, pt.y)?;
+            let np = g.node_pos(n)?;
+            (dist2d([pt.x, pt.y, pt.z], np) < 1.0).then_some(n)
+        })
+        .collect();
     eprintln!(
-        "divided-highway twin 19486->21725 took {twin_ms:.2} ms (dist={:.1}m, direct={:.1}m, ratio={ratio:.2}x)",
-        twin.total_distance_m, direct_m
+        "divided-highway twin 19486->21725 took {twin_ms:.2} ms (dist={:.1}m, direct={:.1}m, ratio={ratio:.2}x, geom={}, nodes={matched_nodes:?})",
+        twin.total_distance_m,
+        direct_m,
+        twin.geometry.len()
     );
     assert!(twin.snapped_to_graph);
     assert!(
@@ -163,6 +288,20 @@ fn real_leonida_road_graph_load_and_snap() {
         twin.total_distance_m,
         direct_m
     );
+    assert!(
+        !matched_nodes.windows(2).any(|w| w == [19_486, 21_575]),
+        "route used wrong-way SW carriageway 19486->21575: {matched_nodes:?}"
+    );
+    assert!(
+        !matched_nodes.contains(&21_575),
+        "route touched wrong-way SW carriageway node 21575: {matched_nodes:?}"
+    );
+    for &legal_node in &[19_626usize, 21_617, 21_689, 21_725] {
+        assert!(
+            matched_nodes.contains(&legal_node),
+            "expected legal NE carriageway node {legal_node} in route: {matched_nodes:?}"
+        );
+    }
 
     // Multi-anchor timing check (5 anchors across Vice City).
     let multi_anchors = vec![

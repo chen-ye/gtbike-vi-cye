@@ -227,13 +227,13 @@ All modes default to `OFF` (zero code patching, zero per-frame overhead). Pressi
 
 ---
 
-## 4. UDP v7 Wire Protocol (`crates/protocol`)
+## 4. UDP v8 Wire Protocol (`crates/protocol`)
 
 Typed `serde` + `postcard` binary envelopes exchanged over localhost UDP, prefixed with a 6-byte header (`[MAGIC: u32 LE][PROTOCOL_VERSION: u16 LE][postcard payload]`):
 
-- `MAGIC = 0x4754_4237` (`"GTB7"`), `PROTOCOL_VERSION = 7`
+- `MAGIC = 0x4754_4238` (`"GTB8"`), `PROTOCOL_VERSION = 8`
 - Default ports: Bridge → Plugin `127.0.0.1:47610`, Plugin → Bridge `127.0.0.1:47611`
-- Decoder rejects bad magic, non-v7 versions, truncated frames, invalid variants/bools, and trailing bytes.
+- Decoder rejects bad magic, non-v8 versions, truncated frames, invalid variants/bools, and trailing bytes.
 - **Stale-link fail-safes:**
   - If `GTBikeVI.asi` receives no `BridgeToPlugin::Command` for `> 1000 ms`, it releases speed/steering override and displays offline status on the HUD; `BridgeToPlugin::Route` expires after `> 3000 ms`.
   - If `gtbikevi-bridge` receives no `PluginToBridge::Telemetry` for `> 1000 ms`, it sends `0%` grade to any connected FTMS smart trainer (and forces `0%` whenever FTMS is mocked).
@@ -241,7 +241,7 @@ Typed `serde` + `postcard` binary envelopes exchanged over localhost UDP, prefix
 ### 4.1 `BridgeToPlugin` (Bridge → Plugin, port `47610`)
 
 - **`BridgeToPlugin::Command(CommandPacket)` (~30 Hz):** `seq`, `flags` (`cmd_flags`), `target_speed_mps`, `power_w`, `cadence_rpm`, `heart_rate_bpm`, `steer_norm`, `steer_angle_deg`, `brake`, `distance_m`, `elapsed_s`, `action_seq`, `action_code`, `action_arg`, `rider_weight_kg`, `ftp_w`, `trainer_grade_pct` (difficulty-scaled or manually overridden trainer resistance grade matching `UiSnapshot::trainer_grade_pct`; physical FTMS hardware still receives `0.0` when mocked), `grade_override_pct` (manual grade override in percent when `cmd_flags::GRADE_OVERRIDE` is set).
-- **`BridgeToPlugin::Route(RouteTarget)` (~5 Hz + immediate on route change):** `active`, `is_final`, `loop_route`, `wp_index`, `wp_total`, `target_x`/`y`/`z`, `distance_done_m`, `distance_remaining_m`, `distance_to_next_m`, `total_distance_m`, `profile_samples: Vec<u8>` (24 normalized elevation points `0..=255` for the Distance cell progress sparkline), `upcoming_step_m: u16` (step distance in meters between consecutive samples in `upcoming_elev_dm`, `0` when unavailable), `upcoming_elev_dm: Vec<i16>` (upcoming route elevation samples in decimeters, `(z_m * 10.0).round() as i16`, used for the 2 km Band 3 upcoming terrain plot).
+- **`BridgeToPlugin::Route(RouteTarget)` (~5 Hz + immediate on route change):** `active`, `is_final`, `loop_route`, `wp_index`, `wp_total`, `target_x`/`y`/`z`, `distance_done_m`, `distance_remaining_m`, `distance_to_next_m`, `total_distance_m`, `profile_samples: Vec<u8>` (24 normalized elevation points `0..=255` for the Distance cell progress sparkline), `upcoming_step_m: u16` (fixed world-anchored station spacing in meters, `UPCOMING_STEP_M = 25.0`, `0` when unavailable), `upcoming_origin_m: f32` (signed offset in meters of `upcoming_elev_dm[0]` relative to `NOW`, always in `(-upcoming_step_m, 0.0]`, keeping terrain samples fixed to world stations so the Band 3 profile translates smoothly at 5 Hz without vertical morphing), `upcoming_elev_dm: Vec<i16>` (upcoming route elevation samples in decimeters, `(z_m * 10.0).round() as i16`, used for the 2 km Band 3 upcoming terrain plot).
 - **`BridgeToPlugin::SpawnAt(SpawnAtTarget)` (on demand):** `bike_idx: u8`, `pos: [f32; 3]` — spawns the selected bicycle and seats the player at the specified Leonida world coordinates (used by `Menu -> Respawn Bike -> At Last Ride Pos`).
 - **`cmd_flags`:** `ACTIVE (1<<0)`, `AUTOPILOT (1<<1)`, `TRAINER_OK (1<<2)`, `STERZO_OK (1<<3)`, `RECORDING (1<<4)`, `MOCK_MODE (1<<5)`, `NATIVE_STEER (1<<6)`, `AUTO_NATIVE_AI (1<<7)`, `IMPERIAL_UNITS (1<<8)`, `EQUIP_CYCLING_KIT (1<<9)`, `MOCK_HRM (1<<10)`, `MOCK_STERZO (1<<11)`, `HRM_SCANNING (1<<12)`, `STERZO_SCANNING (1<<13)`, `GRADE_OVERRIDE (1<<14)`, `FTMS_SCANNING (1<<15)`.
 - **`plugin_action`:** `NONE (0)`, `SPAWN_BIKE (1)`, `CYCLE_BIKE (2)`, `TOGGLE_OVERRIDE (3)`, `TOGGLE_AUTOPILOT (4)`, `TOGGLE_HUD (5)`, `SELECT_BIKE (6)`, `SET_HUD_MODE (7)`.
@@ -309,10 +309,13 @@ Verified directly against GTA VI `1.0.2.1`'s `levels.rpf/levels/americas/road_no
 | `_0x2FEEA5D2` (nodes) | `_0xD2CFA3BC` | `u32` hex | Street-name hash (`!= 0` marks `named_street`, `35.52%` of nodes) |
 | `_0x2FEEA5D2` (nodes) | `_0xBDA79497` | `u8` enum | Road class/hierarchy: `0` = interstate/expressway, `1` = major arterial, `5` = dirt/off-road, `9`/`10` = service/parking/alley, `11` = rail/Metrorail (`w = 1.50 m`), `12` = narrow path/boardwalk/bike/ATV (`w_p50 = 1.60 m`) |
 | `_0x2FEEA5D2` (nodes) | `_0xBD3CA0C8` | `u8` tier | Surface roughness (`>= 3` marks `rough_surface` and classifies non-primary roads `bda ∉ {0, 1, 2, 3}` as `dirt`) |
-| `_0xD6353998` (links) | `_0xA0227AD4` | struct (`_0x9E70E58E`, `_0x3DBCF2F4`) | Source node address `(area_id, node_id)` |
-| `_0xD6353998` (links) | `_0x5E323133` | `u8` | Lane count (direction 1) |
-| `_0xD6353998` (links) | `_0xD85153A7` | `u8` | Lane count (direction 2); summed with `_0x5E323133` for total lanes (`1..5`) |
+| `_0xD6353998` (links) | `_0xA0227AD4` | struct (`_0x9E70E58E`, `_0x3DBCF2F4`) | Source node address `A` `(area_id, node_id)` |
+| `_0xD6353998` (links) | `_0x888306FE` | struct (`_0x9E70E58E`, `_0x3DBCF2F4`) | Target node address `B` `(area_id, node_id)`, forming directed link `(A, B)` |
+| `_0xD6353998` (links) | `_0x5E323133` | `u8` | `LanesFromOtherNode` — lane count traveling `B -> A` (toward source node `A`) |
+| `_0xD6353998` (links) | `_0xD85153A7` | `u8` | `LanesToOtherNode` — lane count traveling `A -> B` (toward target node `B`); summed with `_0x5E323133` for total lanes (`1..5`) |
 | `_0xD6353998` (links) | `_0x028EA656` | `f32` (meters) | Road/lane width (aggregated as max per node, stored in decimeters; `P10 = 3.0 m`, `P50 = 4.0 m`, `P90 = 5.8 m`, `max = 25.0 m`) |
+
+- **`GTAVIMap` `road-graph.json` polarity inversion quirk:** Upstream `GTAVIMap` emitted strictly one-way directed links from `_0x5E323133` (`LanesFromOtherNode`, `B -> A`) instead of `_0xD85153A7` (`LanesToOtherNode`, `A -> B`), placing opposing divided-highway carriageways on the wrong side (LHD) relative to US RHD driving polarity. `RoadGraph` (`normalize_raw_oneway_polarity` in `crates/physics/src/routes/graph.rs`) checks antiparallel nearby strictly one-way edge pairs (skipping rail nodes when `road-meta.json` is loaded) and transposes directed links in-place when at least 100 pairs are observed and inverted pairs exceed RHD pairs by more than 3× — leaving synthetic fixtures untouched and staying idempotent if upstream fixes its exporter.
 
 ### 7.3 Verified `road-meta.json` Class & Flag Distribution (`59,186` Nodes)
 

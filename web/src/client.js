@@ -82,6 +82,7 @@
  * @property {number} hr_bpm
  * @property {number} elev_m
  * @property {number} grade_pct
+ * @property {number} [distance_m]
  */
 
 /**
@@ -212,6 +213,7 @@
  * @property {boolean} finished
  * @property {number[]} profile_samples
  * @property {number} [upcoming_step_m]
+ * @property {number} [upcoming_origin_m]
  * @property {number[]} [upcoming_elev_m]
  */
 

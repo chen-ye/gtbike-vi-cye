@@ -114,4 +114,4 @@ cd web && bun run lint && bun run typecheck && bun test && bun run test:e2e
 - [docs/PHYSICS.md](docs/PHYSICS.md): Power-to-speed solver, per-bike profiles, wind, surface rolling resistance, FTMS safety, and autopilot control.
 - [AGENTS.md](AGENTS.md): Repository layout, build/test commands, and engineering invariants.
 - [docs/STATUS.md](docs/STATUS.md): Verification matrix, test counts, limitations, and backlog.
-- [docs/RESEARCH.md](docs/RESEARCH.md): GTA VI + ViceHook technical reference, UDP v7 protocol, and `road_nodes.rpf` schema.
+- [docs/RESEARCH.md](docs/RESEARCH.md): GTA VI + ViceHook technical reference, UDP v8 protocol, and `road_nodes.rpf` schema.

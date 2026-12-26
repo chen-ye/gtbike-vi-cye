@@ -1,6 +1,7 @@
 import * as maplibregl from 'maplibre-gl';
 import { Protocol } from 'pmtiles';
-import { landmarkIconId } from './map-icons.js';
+import { highwayShieldIconId, landmarkIconId } from './map-icons.js';
+import { gradeColor } from './telemetry-format.js';
 
 export { landmarkIconId };
 
@@ -18,8 +19,6 @@ export const MAP_MAX_BOUNDS = [
   [-1.40625, 0],
   [0, 1.4061088],
 ];
-
-export const SVG_WORLD_DEFAULT = { minX: -9400, maxX: 2800, minY: -7800, maxY: 8800 };
 
 /** @type {GeoJSON.FeatureCollection<GeoJSON.LineString>} */
 export const EMPTY_LINE_FC = { type: 'FeatureCollection', features: [] };
@@ -195,7 +194,19 @@ export function buildRegionSymbolLayers(theme, opts = {}) {
 }
 
 /**
- * Shared MapLibre symbol layer for highway shields (`I-97`, `US-1`, etc.).
+ * Strip route prefix (`I-`, `US-`, `SR-`, `CR-`) for rendering inside a shield sprite.
+ * @param {string} ref
+ * @returns {string}
+ */
+export function shieldDisplayNumber(ref) {
+  const trimmed = ref.trim();
+  const stripped = trimmed.replace(/^(?:I|US|SR|CR)-/i, '');
+  return stripped || trimmed;
+}
+
+/**
+ * Shared MapLibre symbol layer for highway shields (`I-97`, `US-35`, `SR-1A`, `CR-62`, toll `SR-1A`).
+ * Pairs 2× Canvas2D sprites from `registerHighwayShieldIcons` with `icon-text-fit: 'both'`.
  * @param {'night' | 'day'} theme
  * @param {{ subtle?: boolean }} [opts]
  * @returns {import('maplibre-gl').SymbolLayerSpecification}
@@ -207,26 +218,155 @@ export function buildShieldSymbolLayer(theme, opts = {}) {
     id: 'highway-shields-labels',
     type: 'symbol',
     source: 'highway-shields',
-    minzoom: 10,
-    maxzoom: 15,
+    minzoom: 9.5,
+    maxzoom: 15.5,
     layout: {
-      'text-field': ['get', 'ref'],
+      'icon-image': [
+        'match',
+        ['get', 'kind'],
+        'interstate',
+        highwayShieldIconId('interstate', theme),
+        'us',
+        highwayShieldIconId('us', theme),
+        'state',
+        highwayShieldIconId('state', theme),
+        'county',
+        highwayShieldIconId('county', theme),
+        'toll',
+        highwayShieldIconId('toll', theme),
+        highwayShieldIconId('state', theme),
+      ],
+      'icon-text-fit': 'both',
+      'icon-text-fit-padding': subtle ? [0.5, 1.5, 0.5, 1.5] : [1, 2, 1, 2],
+      'icon-padding': 4,
+      'icon-allow-overlap': false,
+      'text-field': ['get', 'shieldNum'],
       'text-font': [MAP_FONT_BOLD],
-      'text-size': ['interpolate', ['linear'], ['zoom'], 10, 10.5, 13, 12],
-      'text-padding': 6,
-      'text-letter-spacing': 0.03,
-      'symbol-sort-key': ['match', ['get', 'kind'], 'interstate', 0, 'us', 1, 2],
+      'text-size': subtle ? 8.5 : 9.5,
+      'text-letter-spacing': 0.01,
+      'text-anchor': 'center',
+      'text-allow-overlap': false,
+      'symbol-sort-key': [
+        'match',
+        ['get', 'kind'],
+        'interstate',
+        0,
+        'us',
+        1,
+        'toll',
+        2,
+        'state',
+        3,
+        4,
+      ],
     },
     paint: {
-      'text-color': '#f8fafc',
-      'text-opacity': subtle ? 0.78 : 0.94,
-      'text-halo-color': isDay
-        ? ['match', ['get', 'kind'], 'interstate', '#1e40af', 'us', '#1e293b', '#334155']
-        : ['match', ['get', 'kind'], 'interstate', '#1d4ed8', 'us', '#334155', '#475569'],
-      'text-halo-width': 2.4,
-      'text-halo-blur': 0.25,
+      'icon-opacity': subtle ? 0.78 : 0.94,
+      'text-opacity': subtle ? 0.78 : 0.96,
+      'text-color': isDay
+        ? ['match', ['get', 'kind'], 'us', '#0f172a', 'state', '#0f172a', '#f8fafc']
+        : ['match', ['get', 'kind'], 'us', '#0f172a', '#f8fafc'],
     },
   };
+}
+
+/**
+ * Shared MapLibre layers for curated scenic landmarks (`scenic-landmarks` source).
+ * Reused by both `#routes` and `#ride` minimap so styling stays in one place.
+ * @param {'night' | 'day'} theme
+ * @param {{ subtle?: boolean; visible?: boolean; includeSelection?: boolean }} [opts]
+ * @returns {Array<import('maplibre-gl').CircleLayerSpecification | import('maplibre-gl').SymbolLayerSpecification>}
+ */
+export function buildLandmarkLayers(theme, opts = {}) {
+  const isDay = theme === 'day';
+  const subtle = Boolean(opts.subtle);
+  const visibility = opts.visible ? 'visible' : 'none';
+  const includeSelection = opts.includeSelection !== false;
+  /** @type {Array<import('maplibre-gl').CircleLayerSpecification | import('maplibre-gl').SymbolLayerSpecification>} */
+  const layers = [];
+  if (includeSelection) {
+    layers.push({
+      id: 'landmarks-selected',
+      type: 'circle',
+      source: 'scenic-landmarks',
+      minzoom: 9.5,
+      filter: ['==', ['get', 'id'], ''],
+      layout: { visibility },
+      paint: {
+        'circle-radius': ['interpolate', ['linear'], ['zoom'], 9.5, 14, 12, 17, 14.5, 19.5],
+        'circle-color': isDay ? 'rgba(248, 250, 252, 0.32)' : 'rgba(56, 189, 248, 0.2)',
+        'circle-stroke-width': 2.5,
+        'circle-stroke-color': isDay ? '#0f172a' : '#f8fafc',
+      },
+    });
+  }
+  layers.push(
+    {
+      id: 'landmarks-layer',
+      type: 'symbol',
+      source: 'scenic-landmarks',
+      minzoom: 9.5,
+      layout: {
+        visibility,
+        'icon-image': ['get', 'icon'],
+        'icon-size': subtle
+          ? ['interpolate', ['linear'], ['zoom'], 9.5, 0.58, 12, 0.72, 14.5, 0.82]
+          : ['interpolate', ['linear'], ['zoom'], 9.5, 0.72, 12, 0.92, 14.5, 1.05],
+        'icon-padding': 2,
+        'icon-allow-overlap': false,
+        'symbol-sort-key': [
+          'match',
+          ['get', 'category'],
+          'native_waink_landmarks',
+          0,
+          'challenge_skyscrapers',
+          1,
+          'native_waink_curiosities',
+          2,
+          'native_golf_courses',
+          3,
+          'native_meditations',
+          4,
+          'native_waink_sculptures',
+          5,
+          'native_1010_murals',
+          6,
+          'native_book_swaps',
+          7,
+          'native_minigolf_venues',
+          8,
+          9,
+        ],
+      },
+      paint: {
+        'icon-opacity': subtle ? 0.78 : 1,
+      },
+    },
+    {
+      id: 'landmarks-labels',
+      type: 'symbol',
+      source: 'scenic-landmarks',
+      minzoom: 13,
+      layout: {
+        visibility,
+        'text-field': ['get', 'mapLabel'],
+        'text-font': [MAP_FONT_REGULAR],
+        'text-size': subtle ? 10.5 : 11,
+        'text-optional': true,
+        'text-anchor': 'top',
+        'text-offset': [0, subtle ? 1.2 : 1.35],
+        'text-padding': 4,
+        'text-max-width': 10,
+      },
+      paint: {
+        'text-color': isDay ? '#1e293b' : subtle ? '#cbd5e1' : '#e2e8f0',
+        'text-opacity': subtle ? 0.78 : 1,
+        'text-halo-color': isDay ? 'rgba(244, 241, 234, 0.92)' : 'rgba(10, 14, 20, 0.92)',
+        'text-halo-width': 1.4,
+      },
+    },
+  );
+  return layers;
 }
 
 /** @type {Readonly<Record<string, string>>} */
@@ -381,6 +521,7 @@ export function buildShieldsGeoJson(shields) {
       type: 'Feature',
       properties: {
         ref: s.ref,
+        shieldNum: shieldDisplayNumber(s.ref),
         kind: typeof s.kind === 'string' ? s.kind : 'state',
       },
       geometry: {
@@ -425,30 +566,6 @@ export function buildLandmarksGeoJson(landmarks) {
     });
   }
   return features.length > 0 ? { type: 'FeatureCollection', features } : EMPTY_POINT_FC;
-}
-
-/**
- * Flatten `regions.json` groups to `tier <= 2` markers for SVG fallback labels.
- * @param {Array<import('./client.js').MapRegionGroup> | null | undefined} groups
- * @returns {Array<{ title: string; x: number; y: number; tier: 0 | 1 | 2 }>}
- */
-export function extractSvgRegionLabels(groups) {
-  if (!Array.isArray(groups) || groups.length === 0) return [];
-  /** @type {Array<{ title: string; x: number; y: number; tier: 0 | 1 | 2 }>} */
-  const out = [];
-  for (const g of groups) {
-    if (!g || !Array.isArray(g.markers)) continue;
-    for (const m of g.markers) {
-      if (!m || typeof m.title !== 'string' || !Number.isFinite(m.x) || !Number.isFinite(m.y)) {
-        continue;
-      }
-      const tier = regionTier(m);
-      if (tier <= 2) {
-        out.push({ title: m.title, x: m.x, y: m.y, tier: /** @type {0 | 1 | 2} */ (tier) });
-      }
-    }
-  }
-  return out;
 }
 
 let pmtilesProtocolRegistered = false;
@@ -534,60 +651,13 @@ export function buildRouteArrowLayer(id, source, theme) {
   };
 }
 
-/**
- * Sample evenly-spaced directional arrow markers along a route polyline in SVG Y-inverted space.
- * Angles are in degrees CW from `+x` (right) matching a `>` chevron glyph.
- * @param {Array<{ x: number; y: number }>} points
- * @param {number} spacingWorld
- * @param {number} [maxCount]
- * @returns {Array<{ x: number; y: number; angleDeg: number }>}
- */
-export function sampleRouteArrows(points, spacingWorld, maxCount = 60) {
-  if (!Array.isArray(points) || points.length < 2 || !Number.isFinite(spacingWorld)) {
-    return [];
-  }
-  const step = Math.max(1e-3, spacingWorld);
-  let totalLen = 0;
-  for (let i = 0; i < points.length - 1; i += 1) {
-    totalLen += Math.hypot(points[i + 1].x - points[i].x, points[i + 1].y - points[i].y);
-  }
-  if (!(totalLen > 1e-3)) return [];
-
-  /** @type {Array<{ x: number; y: number; angleDeg: number }>} */
-  const out = [];
-  const effectiveStep = Math.max(step, totalLen / Math.max(1, maxCount));
-  let nextDist = totalLen < step * 1.1 ? totalLen * 0.5 : effectiveStep * 0.5;
-  let accum = 0;
-
-  for (let i = 0; i < points.length - 1 && out.length < maxCount; i += 1) {
-    const a = points[i];
-    const b = points[i + 1];
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const segLen = Math.hypot(dx, dy);
-    if (segLen <= 1e-6) continue;
-    const angleDeg = (Math.atan2(-dy, dx) * 180) / Math.PI;
-    while (nextDist <= accum + segLen && out.length < maxCount) {
-      const t = (nextDist - accum) / segLen;
-      out.push({
-        x: a.x + dx * t,
-        y: a.y + dy * t,
-        angleDeg,
-      });
-      nextDist += effectiveStep;
-    }
-    accum += segLen;
-  }
-  return out;
-}
-
-export function canUseWebGL() {
+export function isWebGLAvailable() {
   try {
-    const win = /** @type {{ __forceSvgMap?: boolean }} */ (/** @type {unknown} */ (window));
-    if (win.__forceSvgMap) return false;
     const canvas = document.createElement('canvas');
     const gl = canvas.getContext('webgl2') || canvas.getContext('webgl');
-    return Boolean(gl);
+    if (!gl) return false;
+    gl.getExtension('WEBGL_lose_context')?.loseContext();
+    return true;
   } catch {
     return false;
   }
@@ -599,24 +669,6 @@ export function prefersReducedMotion() {
   } catch {
     return false;
   }
-}
-
-/**
- * Convert a GeoJSON ring array `[[x, y], ...]` to an SVG path string in world coordinates (Y inverted).
- * @param {Array<Array<[number, number]>>} rings
- */
-export function ringsToSvgPath(rings) {
-  let d = '';
-  for (const ring of rings) {
-    if (!Array.isArray(ring) || ring.length < 3) continue;
-    for (let i = 0; i < ring.length; i += 1) {
-      const pt = ring[i];
-      const cmd = i === 0 ? 'M' : 'L';
-      d += `${cmd}${pt[0].toFixed(0)} ${(-pt[1]).toFixed(0)} `;
-    }
-    d += 'Z ';
-  }
-  return d.trim();
 }
 
 /**
@@ -641,4 +693,54 @@ export function pointsToLineFc(points) {
       },
     ],
   };
+}
+
+/**
+ * Build a GeoJSON FeatureCollection of contiguous grade-colored LineString runs.
+ * Consecutive segments with the same `gradeColor(gradePct)` share a single feature.
+ * @param {Array<{ x: number; y: number; z?: number | null }>} points
+ * @returns {GeoJSON.FeatureCollection<GeoJSON.LineString>}
+ */
+export function pointsToGradeLineFc(points) {
+  if (!Array.isArray(points) || points.length < 2) {
+    return EMPTY_LINE_FC;
+  }
+  const lngLatPts = points.map((p) => gameToLngLat(p.x, p.y));
+  /** @param {number} i */
+  const segColor = (i) => {
+    const a = points[i];
+    const b = points[i + 1];
+    const dd = Math.hypot(b.x - a.x, b.y - a.y);
+    const za = typeof a.z === 'number' && Number.isFinite(a.z) ? a.z : 0;
+    const zb = typeof b.z === 'number' && Number.isFinite(b.z) ? b.z : 0;
+    const gradePct = dd > 1e-3 ? ((zb - za) / dd) * 100 : 0;
+    return gradeColor(gradePct);
+  };
+
+  /** @type {Array<GeoJSON.Feature<GeoJSON.LineString>>} */
+  const features = [];
+  let runColor = segColor(0);
+  /** @type {Array<[number, number]>} */
+  let runCoords = [lngLatPts[0], lngLatPts[1]];
+
+  for (let i = 1; i < points.length - 1; i += 1) {
+    const nextColor = segColor(i);
+    if (nextColor === runColor) {
+      runCoords.push(lngLatPts[i + 1]);
+    } else {
+      features.push({
+        type: 'Feature',
+        properties: { color: runColor },
+        geometry: { type: 'LineString', coordinates: runCoords },
+      });
+      runColor = nextColor;
+      runCoords = [lngLatPts[i], lngLatPts[i + 1]];
+    }
+  }
+  features.push({
+    type: 'Feature',
+    properties: { color: runColor },
+    geometry: { type: 'LineString', coordinates: runCoords },
+  });
+  return { type: 'FeatureCollection', features };
 }

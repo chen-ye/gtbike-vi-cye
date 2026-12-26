@@ -2,36 +2,16 @@ import { LitElement, html, svg } from 'lit';
 import {
   LANDMARK_COLOR_KEY,
   MAP_ATTRIBUTION_TEXT,
-  canUseWebGL,
   gameToLngLat,
+  isWebGLAvailable,
   landmarkCategoryLabel,
   lngLatToGame,
   normalizeLandmarkScreenshotUrl,
 } from './map-common.js';
 import { landmarkIconId, renderPoiIconSvg } from './map-icons.js';
-import {
-  formatRoutesHash,
-  mapCameraToSvgView,
-  parseRoutesHashParams,
-  svgViewToMapCamera,
-} from './map-url-state.js';
+import { formatRoutesHash, parseRoutesHashParams } from './map-url-state.js';
 import { resolveRiderMarkerPos } from './ride-store.js';
-import {
-  IDLE,
-  SHAPE_DRAG_THRESHOLD_PX,
-  canShowLineHover,
-  canSyncMarkers,
-  cancelInteraction,
-  commitInteraction,
-  expireCooldown,
-  isInteractiveDrag,
-  moveAnchorDrag,
-  moveLegShape,
-  startAnchorDrag,
-  startLegShape,
-  startPan,
-  updatePan,
-} from './route-interaction.js';
+import { IDLE, canSyncMarkers, cancelInteraction, isInteractiveDrag } from './route-interaction.js';
 import {
   DEFAULT_ROUTING_OPTIONS,
   DRAFT_STORAGE_KEY,
@@ -73,19 +53,10 @@ import {
   undoDraft,
 } from './route-model.js';
 import {
-  renderChevronIcon,
   renderElevationProfile,
   renderShapeThumbnail,
   renderTinySparkline,
 } from './routes-elevation.js';
-import {
-  buildSvgRoadPaths,
-  defaultSvgView,
-  renderSvgFallbackMap,
-  svgClientToWorld,
-  svgFitBounds,
-  svgZoomView,
-} from './routes-map-svg.js';
 import {
   ROAD_LAYER_SPECS,
   ROAD_LEGEND_ITEMS,
@@ -93,6 +64,16 @@ import {
   roadColorForTheme,
 } from './routes-maplibre.js';
 import { formatDistance, formatElevation, formatNextWpDist } from './telemetry-format.js';
+import './ui/gtb-collapsible-section.js';
+import './ui/gtb-floating-card.js';
+import './ui/gtb-segmented.js';
+import './ui/gtb-slider-field.js';
+import {
+  renderArrowDownIcon,
+  renderArrowUpIcon,
+  renderChevronIcon,
+  renderCloseIcon,
+} from './ui/icons.js';
 
 export { gameToLngLat, lngLatToGame };
 
@@ -107,7 +88,6 @@ export { gameToLngLat, lngLatToGame };
  * @typedef {import('./client.js').MapLandmark} MapLandmark
  * @typedef {import('./client.js').MapRegionGroup} MapRegionGroup
  * @typedef {import('./client.js').MapRoadsPayload} MapRoadsPayload
- * @typedef {import('./client.js').BasemapData} BasemapData
  * @typedef {import('./client.js').RecordingInfo} RecordingInfo
  * @typedef {import('./ride-store.js').RideSessionStore} RideSessionStore
  * @typedef {import('./route-interaction.js').MapInteraction} MapInteraction
@@ -119,9 +99,9 @@ export { gameToLngLat, lngLatToGame };
  * @typedef {import('./route-model.js').RouteView} RouteView
  * @typedef {import('./route-model.js').RouteViewMode} RouteViewMode
  * @typedef {import('./client.js').RoutingOptions} RoutingOptions
- * @typedef {import('./routes-map-svg.js').SvgRoadPath} SvgRoadPath
  * @typedef {import('./routes-maplibre.js').MapEngineState} MapEngineState
  * @typedef {import('./routes-maplibre.js').RoadsOverlayState} RoadsOverlayState
+ * @typedef {import('./ui/gtb-segmented.js').SegmentOption} SegmentOption
  */
 
 const DELETE_CONFIRM_TIMEOUT_MS = 8000;
@@ -132,7 +112,7 @@ const ROUTING_SNAP_DEBOUNCE_MS = 180;
 
 /**
  * Crisp 18×18 Lucide-style stroke icons for the `#routes` map tools bar.
- * @param {'sun' | 'moon' | 'roads' | 'landmarks' | 'fit' | 'center' | 'zoom-in' | 'zoom-out'} icon
+ * @param {'sun' | 'moon' | 'roads' | 'landmarks' | 'center' | 'zoom-in' | 'zoom-out'} icon
  */
 function renderMapToolIcon(icon) {
   switch (icon) {
@@ -160,13 +140,6 @@ function renderMapToolIcon(icon) {
         <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M12 21s-6.5-5.6-6.5-10.7a6.5 6.5 0 1 1 13 0C18.5 15.4 12 21 12 21Z" />
           <circle cx="12" cy="10.2" r="2.3" />
-        </svg>
-      `;
-    case 'fit':
-      return svg`
-        <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M4 9V5.5A1.5 1.5 0 0 1 5.5 4H9M15 4h3.5A1.5 1.5 0 0 1 20 5.5V9M20 15v3.5a1.5 1.5 0 0 1-1.5 1.5H15M9 20H5.5A1.5 1.5 0 0 1 4 18.5V15" />
-          <circle cx="12" cy="12" r="2" />
         </svg>
       `;
     case 'center':
@@ -248,7 +221,6 @@ export class GtbRoutesView extends LitElement {
     engineState: { state: true },
     roadsState: { state: true },
     mapConfig: { state: true },
-    basemap: { state: true },
     savedRoutes: { state: true },
     activeRouteDef: { state: true },
     trail: { state: true },
@@ -261,7 +233,6 @@ export class GtbRoutesView extends LitElement {
     recordingsOpen: { state: true },
     recordings: { state: true },
     recordingsLoading: { state: true },
-    svgView: { state: true },
     builderCollapsed: { state: true },
     savedCollapsed: { state: true },
     mobileTab: { state: true },
@@ -272,8 +243,6 @@ export class GtbRoutesView extends LitElement {
     focusedAnchorIdx: { state: true },
     hoveredAnchorIdx: { state: true },
     hoverRouteSample: { state: true },
-    svgRubberBand: { state: true },
-    svgLineHover: { state: true },
     roadsData: { state: true },
     roadsError: { state: true },
     regionsData: { state: true },
@@ -304,12 +273,6 @@ export class GtbRoutesView extends LitElement {
   #onStoreChange;
   /** @type {RouteView} */
   #routeView;
-  /** @type {SvgRoadPath[] | null} */
-  #svgRoadPaths = null;
-  /** @type {MapRoadsPayload | null} */
-  #svgRoadPathsSource = null;
-  /** @type {'night' | 'day' | null} */
-  #svgRoadPathsTheme = null;
   /** @type {MapInteraction} */
   #interaction = IDLE;
   #markersDirty = false;
@@ -342,7 +305,7 @@ export class GtbRoutesView extends LitElement {
   #lastCamera = null;
   #urlStateHydrated = false;
   #initialWantRoads = false;
-  #initialWantLandmarks = false;
+  #landmarksFetchInFlight = false;
   /** @type {() => void} */
   #onHashChange;
   /** @type {(ev: KeyboardEvent) => void} */
@@ -376,13 +339,11 @@ export class GtbRoutesView extends LitElement {
     /** @type {'night' | 'day'} */
     this.mapTheme = 'night';
     /** @type {MapEngineState} */
-    this.engineState = canUseWebGL() ? 'maplibre' : 'svg-fallback';
+    this.engineState = isWebGLAvailable() ? 'maplibre' : 'webgl-error';
     /** @type {RoadsOverlayState} */
     this.roadsState = 'hidden';
     /** @type {MapConfig | null} */
     this.mapConfig = null;
-    /** @type {BasemapData | null} */
-    this.basemap = null;
     /** @type {RouteSummary[]} */
     this.savedRoutes = [];
     /** @type {RouteDefinition | null} */
@@ -418,10 +379,6 @@ export class GtbRoutesView extends LitElement {
     this.hoveredAnchorIdx = null;
     /** @type {(RouteSample & { source: 'elevation' | 'map' }) | null} */
     this.hoverRouteSample = null;
-    /** @type {RoutePoint[]} */
-    this.svgRubberBand = [];
-    /** @type {{ x: number; y: number } | null} */
-    this.svgLineHover = null;
     /** @type {MapRoadsPayload | null} */
     this.roadsData = null;
     /** @type {string | null} */
@@ -433,7 +390,7 @@ export class GtbRoutesView extends LitElement {
     /** @type {MapLandmark[] | null} */
     this.landmarksData = null;
     /** @type {RoadsOverlayState} */
-    this.landmarksState = 'hidden';
+    this.landmarksState = 'ready';
     /** @type {string | null} */
     this.landmarksError = null;
     /** @type {{ landmark: MapLandmark; x: number; y: number } | null} */
@@ -454,7 +411,6 @@ export class GtbRoutesView extends LitElement {
     this.draftHistory = EMPTY_DRAFT_HISTORY;
     /** @type {{ route: RouteSummary; distToStartM: number; distToNearestM: number } | null} */
     this.startChoice = null;
-    this.svgView = defaultSvgView();
     this.#routeView = deriveRouteView(this.draft, this.derivedSnap);
 
     this.#mapCtrl = new RoutesMapLibreController({
@@ -466,6 +422,7 @@ export class GtbRoutesView extends LitElement {
       getReverseRoute: () => this.draft.reverseRoute,
       getFocusedAnchorIdx: () => this.focusedAnchorIdx,
       getHoveredAnchorIdx: () => this.hoveredAnchorIdx,
+      getLandmarksVisible: () => this.#landmarksVisible(),
       getInteraction: () => this.#interaction,
       setInteraction: (next) => {
         this.#interaction = next;
@@ -534,7 +491,7 @@ export class GtbRoutesView extends LitElement {
         this.#mapCtrl.syncRiderMarker(resolveRiderMarkerPos(this.snapshot, this.trail));
         this.#maybeAutoFrame();
       },
-      onFallbackToSvg: () => this.#activateSvgFallback(),
+      onWebGLUnavailable: () => this.#markWebGLUnavailable(),
     });
 
     this.#onHashChange = () => {
@@ -603,6 +560,11 @@ export class GtbRoutesView extends LitElement {
       this.#gradeLegendPinned = false;
       this.gradeLegendOpen = false;
     };
+  }
+
+  /** @returns {import('maplibre-gl').Map | null} */
+  get mapInstance() {
+    return this.#mapCtrl.map;
   }
 
   createRenderRoot() {
@@ -675,13 +637,15 @@ export class GtbRoutesView extends LitElement {
       if (this.landmarksData) {
         this.landmarksState = 'ready';
       } else if (isInitial) {
-        this.#initialWantLandmarks = true;
-      } else {
+        this.landmarksState = 'ready';
+      } else if (!this.#landmarksVisible()) {
         void this.#loadLandmarks();
       }
-    } else if (!isInitial && this.#landmarksVisible()) {
-      this.landmarksState = 'hidden';
-      this.selectedLandmark = null;
+    } else {
+      if (this.#landmarksVisible()) {
+        this.landmarksState = 'hidden';
+        this.selectedLandmark = null;
+      }
     }
 
     if (
@@ -694,11 +658,8 @@ export class GtbRoutesView extends LitElement {
       this.#lastCamera = cam;
       if (isInitial) {
         this.#initialCamera = cam;
-        this.svgView = mapCameraToSvgView(cam.x, cam.y, cam.z);
       } else if (this.#mapCtrl.mounted) {
         this.#mapCtrl.jumpToCamera(cam.x, cam.y, cam.z);
-      } else {
-        this.svgView = mapCameraToSvgView(cam.x, cam.y, cam.z);
       }
     }
   }
@@ -733,7 +694,7 @@ export class GtbRoutesView extends LitElement {
       ...(cam ? { x: cam.x, y: cam.y, z: cam.z } : {}),
       theme: this.mapTheme,
       roads: this.#roadsVisible() || this.#initialWantRoads,
-      landmarks: this.#landmarksVisible() || this.#initialWantLandmarks,
+      landmarks: this.#landmarksVisible(),
     });
     if (window.location.hash !== nextHash) {
       window.history.replaceState(
@@ -993,12 +954,6 @@ export class GtbRoutesView extends LitElement {
           this.#lastFollowPosKey = posKey;
           if (this.#mapCtrl.mounted) {
             this.#mapCtrl.panToPoint(riderPos.x, riderPos.y);
-          } else {
-            this.svgView = {
-              ...this.svgView,
-              x: riderPos.x - this.svgView.w * 0.5,
-              y: -riderPos.y - this.svgView.h * 0.5,
-            };
           }
         }
       }
@@ -1070,10 +1025,6 @@ export class GtbRoutesView extends LitElement {
     } else if (changed.has('activeRouteDef') || changed.has('trail')) {
       this.#maybeAutoFrame();
     }
-    if (changed.has('svgView') && this.engineState === 'svg-fallback') {
-      this.#lastCamera = svgViewToMapCamera(this.svgView);
-      this.#scheduleUrlStateSync();
-    }
     if (changed.has('mapTheme') || changed.has('roadsState') || changed.has('landmarksState')) {
       this.#scheduleUrlStateSync(true);
     }
@@ -1103,16 +1054,9 @@ export class GtbRoutesView extends LitElement {
     if (listRes.status === 'fulfilled') {
       this.savedRoutes = listRes.value.routes ?? [];
     }
-    if (this.engineState === 'svg-fallback' && this.mapConfig?.has_basemap) {
-      void this.#loadBasemap();
-    }
     if (this.#initialWantRoads && !this.#roadsVisible()) {
       this.#initialWantRoads = false;
       void this.#loadRoads();
-    }
-    if (this.#initialWantLandmarks && !this.#landmarksVisible()) {
-      this.#initialWantLandmarks = false;
-      void this.#loadLandmarks();
     }
     void this.#loadMapMetadataOverlays();
     this.#maybeAutoFrame();
@@ -1120,9 +1064,17 @@ export class GtbRoutesView extends LitElement {
 
   async #loadMapMetadataOverlays() {
     if (!this.client) return;
-    const [regionsRes, shieldsRes] = await Promise.allSettled([
+    const wantLandmarks =
+      this.#landmarksVisible() && !this.landmarksData && !this.#landmarksFetchInFlight;
+    if (wantLandmarks) {
+      this.#landmarksFetchInFlight = true;
+      this.landmarksState = 'loading';
+      this.landmarksError = null;
+    }
+    const [regionsRes, shieldsRes, landmarksRes] = await Promise.allSettled([
       this.client.getMapRegions(),
       this.client.getMapShields(),
+      wantLandmarks ? this.client.getMapLandmarks() : Promise.resolve(null),
     ]);
     if (regionsRes.status === 'fulfilled' && Array.isArray(regionsRes.value)) {
       this.regionsData = regionsRes.value;
@@ -1130,17 +1082,20 @@ export class GtbRoutesView extends LitElement {
     if (shieldsRes.status === 'fulfilled' && Array.isArray(shieldsRes.value)) {
       this.shieldsData = shieldsRes.value;
     }
-  }
-
-  async #loadBasemap() {
-    if (!this.client || this.basemap) return;
-    try {
-      const data = await this.client.getBasemap();
-      if (data?.bounds) {
-        this.basemap = data;
+    if (wantLandmarks) {
+      this.#landmarksFetchInFlight = false;
+      if (landmarksRes.status === 'fulfilled' && Array.isArray(landmarksRes.value)) {
+        this.landmarksData = landmarksRes.value;
+        if (this.landmarksState === 'loading') {
+          this.landmarksState = 'ready';
+        }
+      } else if (landmarksRes.status === 'rejected') {
+        const err = landmarksRes.reason;
+        this.landmarksError = err instanceof Error ? err.message : 'Failed to load landmarks';
+        if (this.landmarksState === 'loading') {
+          this.landmarksState = 'error';
+        }
       }
-    } catch {
-      // Grid-only fallback remains fully functional if basemap JSON isn't installed.
     }
   }
 
@@ -1226,15 +1181,12 @@ export class GtbRoutesView extends LitElement {
     }
   }
 
-  #activateSvgFallback() {
-    if (this.engineState === 'svg-fallback') return;
+  #markWebGLUnavailable() {
+    if (this.engineState === 'webgl-error') return;
     this.#cancelInteraction();
     this.#markersDirty = false;
     this.#mapCtrl.destroy();
-    this.engineState = 'svg-fallback';
-    if (this.mapConfig?.has_basemap) {
-      void this.#loadBasemap();
-    }
+    this.engineState = 'webgl-error';
   }
 
   /** @param {MapInteraction} next */
@@ -1245,12 +1197,10 @@ export class GtbRoutesView extends LitElement {
 
     if (prev.kind === 'shaping-leg' || prev.kind === 'dragging-anchor') {
       this.#mapCtrl.cleanupLegShapeListeners();
-      this.svgLineHover = null;
     }
 
     if (isInteractiveDrag(prev) && !isInteractiveDrag(next)) {
       this.#mapCtrl.syncRubberBand([]);
-      this.svgRubberBand = [];
       if (prev.kind === 'dragging-anchor' && next.kind === 'idle') {
         this.#markersDirty = true;
       }
@@ -1736,21 +1686,6 @@ export class GtbRoutesView extends LitElement {
     }
   }
 
-  #getSvgRoadPaths() {
-    if (!this.#roadsVisible() || !this.roadsData?.lines) return [];
-    const theme = this.mapTheme;
-    if (
-      this.#svgRoadPathsSource !== this.roadsData ||
-      this.#svgRoadPathsTheme !== theme ||
-      !this.#svgRoadPaths
-    ) {
-      this.#svgRoadPathsSource = this.roadsData;
-      this.#svgRoadPathsTheme = theme;
-      this.#svgRoadPaths = buildSvgRoadPaths(this.roadsData, theme);
-    }
-    return this.#svgRoadPaths;
-  }
-
   /** @param {'night' | 'day'} theme */
   #setMapTheme(theme) {
     if (this.mapTheme === theme) return;
@@ -1761,28 +1696,11 @@ export class GtbRoutesView extends LitElement {
   }
 
   #zoomIn() {
-    if (this.#mapCtrl.mounted) {
-      this.#mapCtrl.zoomIn();
-    } else {
-      this.svgView = svgZoomView(this.svgView, 0.75);
-    }
+    this.#mapCtrl.zoomIn();
   }
 
   #zoomOut() {
-    if (this.#mapCtrl.mounted) {
-      this.#mapCtrl.zoomOut();
-    } else {
-      this.svgView = svgZoomView(this.svgView, 1.33);
-    }
-  }
-
-  #resetView() {
-    this.#stopFollowingRider();
-    if (this.#mapCtrl.mounted) {
-      this.#mapCtrl.resetView();
-    } else {
-      this.svgView = defaultSvgView();
-    }
+    this.#mapCtrl.zoomOut();
   }
 
   #stopFollowingRider() {
@@ -1798,22 +1716,16 @@ export class GtbRoutesView extends LitElement {
     this.followingRider = true;
     this.#lastFollowPosKey = `${riderPos.x.toFixed(1)},${riderPos.y.toFixed(1)}`;
     this.#hasAutoFramed = true;
-    if (this.#mapCtrl.mounted) {
-      this.#mapCtrl.centerOnPoint(riderPos.x, riderPos.y);
-    } else {
-      const span = Math.min(this.svgView.w, 2200);
-      this.svgView = { x: riderPos.x - span * 0.5, y: -riderPos.y - span * 0.5, w: span, h: span };
-    }
+    this.#mapCtrl.centerOnPoint(riderPos.x, riderPos.y);
   }
 
   /** @param {RoutePoint[]} points */
   #fitPoints(points) {
     if (points.length === 0) return;
     this.#stopFollowingRider();
-    if (points.length === 0) return;
     let minX = Number.POSITIVE_INFINITY;
     let maxX = Number.NEGATIVE_INFINITY;
-    let minY = Number.POSITIVE_INFINITY;
+    let minY = Number.NEGATIVE_INFINITY;
     let maxY = Number.NEGATIVE_INFINITY;
     for (const p of points) {
       if (p.x < minX) minX = p.x;
@@ -1834,8 +1746,6 @@ export class GtbRoutesView extends LitElement {
           }
         : { top: 88, bottom: 28, left: 28, right: 28 };
       this.#mapCtrl.fitBounds(minX, maxX, minY, maxY, padding);
-    } else {
-      this.svgView = svgFitBounds(minX, maxX, minY, maxY);
     }
   }
 
@@ -1905,12 +1815,7 @@ export class GtbRoutesView extends LitElement {
     if (!a) return;
     this.#stopFollowingRider();
     this.focusedAnchorIdx = index;
-    if (this.#mapCtrl.mounted) {
-      this.#mapCtrl.flyToAnchor(a.x, a.y);
-    } else {
-      const span = Math.min(this.svgView.w, 3600);
-      this.svgView = { x: a.x - span * 0.5, y: -a.y - span * 0.5, w: span, h: span };
-    }
+    this.#mapCtrl.flyToAnchor(a.x, a.y);
   }
 
   /** @param {RouteDraft} targetDraft @param {DraftHistory} nextHistory */
@@ -1981,8 +1886,6 @@ export class GtbRoutesView extends LitElement {
     this.hoveredAnchorIdx = null;
     this.hoverRouteSample = null;
     this.showAllRoutePoints = false;
-    this.svgRubberBand = [];
-    this.svgLineHover = null;
   }
 
   /** @param {boolean} loop */
@@ -2300,214 +2203,6 @@ export class GtbRoutesView extends LitElement {
     }
   }
 
-  /* ---------- Interactive SVG Basemap Fallback Handlers ---------- */
-
-  /** @param {WheelEvent} ev */
-  #onSvgWheel(ev) {
-    this.#hasAutoFramed = true;
-    if (this.selectedLandmark) {
-      this.selectedLandmark = null;
-    }
-    ev.preventDefault();
-    const factor = ev.deltaY > 0 ? 1.2 : 0.82;
-    this.svgView = svgZoomView(this.svgView, factor);
-  }
-
-  /** @param {number} idx @param {PointerEvent} ev */
-  #onSvgAnchorPointerDown(idx, ev) {
-    if (this.viewMode !== 'edit' || ev.button !== 0) return;
-    const svgEl = this.querySelector('.routes-svg-canvas');
-    if (!(svgEl instanceof SVGSVGElement)) return;
-    const view = this.#routeView;
-    const a = view.displayPoints[idx];
-    if (!a) return;
-    const { prev, next: nextAnchor } = this.#neighborAnchors(idx, view.displayPoints);
-    const next = startAnchorDrag(this.#interaction, {
-      index: idx,
-      startX: ev.clientX,
-      startY: ev.clientY,
-      x: a.x,
-      y: a.y,
-      prev,
-      next: nextAnchor,
-    });
-    if (next === this.#interaction) return;
-    ev.stopPropagation();
-    svgEl.setPointerCapture(ev.pointerId);
-    this.svgLineHover = null;
-    this.focusedAnchorIdx = idx;
-    this.#transition(next);
-  }
-
-  /** @param {PointerEvent} ev */
-  #onSvgRouteHover(ev) {
-    if (!canShowLineHover(this.#interaction)) {
-      return;
-    }
-    const svgEl = this.querySelector('.routes-svg-canvas');
-    if (!(svgEl instanceof SVGSVGElement)) return;
-    const pt = svgClientToWorld(svgEl, this.svgView, ev.clientX, ev.clientY);
-    if (!pt) return;
-    this.#setHoverFromWorld(pt[0], pt[1]);
-    if (this.viewMode === 'edit' && this.draft.controlPoints.length >= 2) {
-      const leg = this.#findClosestLeg(pt[0], pt[1]);
-      this.svgLineHover = leg ? { x: leg.closestX, y: leg.closestY } : null;
-    }
-  }
-
-  /** @param {PointerEvent} ev */
-  #onSvgRoutePointerDown(ev) {
-    if (this.viewMode !== 'edit' || ev.button !== 0 || this.draft.controlPoints.length < 2) return;
-    const svgEl = this.querySelector('.routes-svg-canvas');
-    if (!(svgEl instanceof SVGSVGElement)) return;
-    const pt = svgClientToWorld(svgEl, this.svgView, ev.clientX, ev.clientY);
-    if (!pt) return;
-    const leg = this.#findClosestLeg(pt[0], pt[1]);
-    if (!leg) return;
-    const next = startLegShape(this.#interaction, {
-      insertIndex: leg.insertIndex,
-      prev: leg.prev,
-      next: leg.next,
-      startX: ev.clientX,
-      startY: ev.clientY,
-      x: leg.closestX,
-      y: leg.closestY,
-    });
-    if (next === this.#interaction) return;
-    ev.stopPropagation();
-    svgEl.setPointerCapture(ev.pointerId);
-    this.#transition(next);
-    this.svgLineHover = { x: leg.closestX, y: leg.closestY };
-  }
-
-  /** @param {PointerEvent} ev */
-  #onSvgPointerDown(ev) {
-    if (ev.button !== 0) return;
-    const now = Date.now();
-    this.#interaction = expireCooldown(this.#interaction, now);
-    const next = startPan(
-      this.#interaction,
-      {
-        startX: ev.clientX,
-        startY: ev.clientY,
-        vx: this.svgView.x,
-        vy: this.svgView.y,
-      },
-      now,
-    );
-    if (next === this.#interaction) return;
-    const el = /** @type {SVGSVGElement} */ (ev.currentTarget);
-    el.setPointerCapture(ev.pointerId);
-    this.#transition(next);
-  }
-
-  /** @param {PointerEvent} ev */
-  #onSvgPointerMove(ev) {
-    const el = /** @type {SVGSVGElement} */ (ev.currentTarget);
-    const cur = this.#interaction;
-    switch (cur.kind) {
-      case 'dragging-anchor': {
-        const moved =
-          cur.moved || Math.hypot(ev.clientX - cur.startX, ev.clientY - cur.startY) >= 4;
-        if (!moved) return;
-        const pt = svgClientToWorld(el, this.svgView, ev.clientX, ev.clientY);
-        if (!pt) return;
-        const [wx, wy] = pt;
-        const next = moveAnchorDrag(cur, { x: wx, y: wy, moved: true });
-        this.#transition(next);
-        this.svgRubberBand = this.#rubberBandPts(cur.prev, wx, wy, cur.next);
-        return;
-      }
-      case 'shaping-leg': {
-        const moved =
-          cur.moved ||
-          Math.hypot(ev.clientX - cur.startX, ev.clientY - cur.startY) >= SHAPE_DRAG_THRESHOLD_PX;
-        if (!moved) return;
-        const pt = svgClientToWorld(el, this.svgView, ev.clientX, ev.clientY);
-        if (!pt) return;
-        const [wx, wy] = pt;
-        const next = moveLegShape(cur, { x: wx, y: wy, moved: true });
-        this.#transition(next);
-        this.svgLineHover = { x: wx, y: wy };
-        this.svgRubberBand = this.#rubberBandPts(cur.prev, wx, wy, cur.next);
-        return;
-      }
-      case 'panning': {
-        const rect = el.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) return;
-        const scale = Math.max(this.svgView.w / rect.width, this.svgView.h / rect.height);
-        const { state: next, viewBox } = updatePan(cur, {
-          clientX: ev.clientX,
-          clientY: ev.clientY,
-          scale,
-          thresholdPx: 6,
-        });
-        if (next !== cur) {
-          this.#transition(next);
-        }
-        if (viewBox) {
-          this.#hasAutoFramed = true;
-          this.#stopFollowingRider();
-          if (this.selectedLandmark) {
-            this.selectedLandmark = null;
-          }
-          this.svgView = { ...this.svgView, x: viewBox.x, y: viewBox.y };
-        }
-        return;
-      }
-      case 'idle':
-      case 'just-committed':
-        return;
-    }
-  }
-
-  /** @param {PointerEvent} ev */
-  #onSvgPointerUp(ev) {
-    const cur = this.#interaction;
-    switch (cur.kind) {
-      case 'dragging-anchor': {
-        const { state: committed, effect } = commitInteraction(cur, Date.now());
-        if (effect.type === 'move-anchor') {
-          if (this.#updateAnchorPosition(effect.index, effect.x, effect.y)) {
-            this.#markersDirty = false;
-          }
-        }
-        this.#transition(committed);
-        return;
-      }
-      case 'shaping-leg': {
-        const { state: committed, effect } = commitInteraction(cur, Date.now());
-        if (effect.type === 'insert-anchor') {
-          if (this.#insertAnchor(effect.insertIndex, effect.x, effect.y)) {
-            this.#markersDirty = false;
-          }
-        }
-        this.#transition(committed);
-        return;
-      }
-      case 'panning': {
-        if (cur.moved) {
-          const { state: committed } = commitInteraction(cur, Date.now());
-          this.#transition(committed);
-          return;
-        }
-        this.#cancelInteraction();
-        if (this.selectedLandmark) {
-          this.selectedLandmark = null;
-        }
-        if (this.viewMode !== 'edit') return;
-        const el = /** @type {SVGSVGElement} */ (ev.currentTarget);
-        const pt = svgClientToWorld(el, this.svgView, ev.clientX, ev.clientY);
-        if (!pt) return;
-        this.#appendAnchor(pt[0], pt[1]);
-        return;
-      }
-      case 'idle':
-      case 'just-committed':
-        return;
-    }
-  }
-
   /** @param {boolean} floating */
   #renderMapDownloadBanner(floating) {
     if (!this.mapConfig || this.mapConfig.graph_loaded || this.mapConfig.graph_loading) {
@@ -2548,12 +2243,22 @@ export class GtbRoutesView extends LitElement {
     const isDefault = isDefaultRoutingOptions(r);
     const summary = summarizeRoutingOptions(r);
 
-    /** @type {ReadonlyArray<{ key: 'balanced' | 'prefer_paved' | 'prefer_dirt'; label: string }>} */
+    /** @type {readonly SegmentOption[]} */
     const surfaces = [
-      { key: 'balanced', label: 'Balanced' },
-      { key: 'prefer_paved', label: 'Paved' },
-      { key: 'prefer_dirt', label: 'Dirt' },
+      { value: 'balanced', label: 'Balanced' },
+      { value: 'prefer_paved', label: 'Paved', tone: 'sky' },
+      { value: 'prefer_dirt', label: 'Dirt', tone: 'sky' },
     ];
+
+    /** @type {readonly SegmentOption[]} */
+    const highwayOptions = HIGHWAY_PRESETS.map((preset) => ({
+      value: preset.id,
+      label: preset.label,
+      tone: preset.id === 'allow' ? undefined : 'amber',
+    }));
+    const activeHighwayPreset = HIGHWAY_PRESETS.find(
+      (preset) => Math.abs(r.highway_penalty - preset.value) < 0.01,
+    );
 
     /**
      * @type {ReadonlyArray<{
@@ -2620,131 +2325,102 @@ export class GtbRoutesView extends LitElement {
       },
     ];
 
-    return html`
-      <div class="routing-section" data-testid="routing-section">
-        <button
-          type="button"
-          class="routing-toggle-btn"
-          data-testid="btn-toggle-routing"
-          aria-expanded=${String(this.routingOpen)}
-          @click=${() => {
-            this.routingOpen = !this.routingOpen;
-          }}
-        >
-          <span class="routing-toggle-label">Routing</span>
-          <span class="routing-toggle-right">
-            <span
-              class="routing-summary-badge ${isDefault ? '' : 'is-custom'}"
-              data-testid="routing-summary-badge"
-            >
-              ${summary}
-            </span>
-            ${renderChevronIcon(!this.routingOpen)}
-          </span>
-        </button>
+    const routingBody = html`
+      <div class="routing-body">
+        <div class="routing-group">
+          <span class="section-kicker">SURFACE</span>
+          <gtb-segmented
+            full
+            size="compact"
+            label="Routing surface preference"
+            data-testid="seg-routing-surface"
+            .value=${r.surface_preference}
+            .options=${surfaces}
+            @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ ev) => {
+              const val = ev.detail.value;
+              if (val === 'balanced' || val === 'prefer_paved' || val === 'prefer_dirt') {
+                this.#setRoutingOptions({ surface_preference: val });
+              }
+            }}
+          ></gtb-segmented>
+        </div>
+
+        <div class="routing-group">
+          <span class="section-kicker">HIGHWAYS</span>
+          <gtb-segmented
+            full
+            size="compact"
+            label="Highway avoidance preset"
+            data-testid="seg-routing-highways"
+            .value=${activeHighwayPreset?.id ?? ''}
+            .options=${highwayOptions}
+            @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ ev) => {
+              const preset = HIGHWAY_PRESETS.find((p) => p.id === ev.detail.value);
+              if (preset) {
+                this.#setRoutingOptions({ highway_penalty: preset.value });
+              }
+            }}
+          ></gtb-segmented>
+        </div>
+
+        <div class="routing-sliders">
+          ${sliders.map((s) => {
+            const val = r[s.field];
+            return html`
+              <gtb-slider-field
+                density="compact"
+                input-id=${s.testId}
+                input-test-id=${s.testId}
+                label=${s.label}
+                .min=${s.min}
+                .max=${s.max}
+                .step=${s.step}
+                .value=${val}
+                display-value=${`${val.toFixed(s.digits)}${s.unit}`}
+                @gtb-input=${(/** @type {CustomEvent<{ value: number }>} */ ev) => {
+                  const parsed = ev.detail.value;
+                  if (Number.isFinite(parsed)) {
+                    this.#setRoutingOptions({ [s.field]: parsed });
+                  }
+                }}
+              ></gtb-slider-field>
+            `;
+          })}
+        </div>
 
         ${
-          this.routingOpen
+          !isDefault
             ? html`
-                <div class="routing-body" data-testid="routing-panel">
-                  <div class="routing-group">
-                    <span class="lcd-label">SURFACE</span>
-                    <div
-                      class="seg-control is-full"
-                      role="group"
-                      aria-label="Routing surface preference"
-                      data-testid="seg-routing-surface"
-                    >
-                      ${surfaces.map(
-                        (s) => html`
-                          <button
-                            type="button"
-                            class="seg-btn"
-                            aria-pressed=${String(r.surface_preference === s.key)}
-                            @click=${() => this.#setRoutingOptions({ surface_preference: s.key })}
-                          >
-                            ${s.label}
-                          </button>
-                        `,
-                      )}
-                    </div>
-                  </div>
-
-                  <div class="routing-group">
-                    <span class="lcd-label">HIGHWAYS</span>
-                    <div
-                      class="seg-control is-full"
-                      role="group"
-                      aria-label="Highway avoidance preset"
-                      data-testid="seg-routing-highways"
-                    >
-                      ${HIGHWAY_PRESETS.map(
-                        (preset) => html`
-                          <button
-                            type="button"
-                            class="seg-btn"
-                            aria-pressed=${String(Math.abs(r.highway_penalty - preset.value) < 0.01)}
-                            @click=${() =>
-                              this.#setRoutingOptions({ highway_penalty: preset.value })}
-                          >
-                            ${preset.label}
-                          </button>
-                        `,
-                      )}
-                    </div>
-                  </div>
-
-                  <div class="routing-sliders">
-                    ${sliders.map((s) => {
-                      const val = r[s.field];
-                      return html`
-                        <div class="routing-slider-row">
-                          <div class="routing-slider-head">
-                            <label for=${s.testId}>${s.label}</label>
-                            <span class="routing-slider-val">${val.toFixed(s.digits)}${s.unit}</span>
-                          </div>
-                          <input
-                            id=${s.testId}
-                            type="range"
-                            class="routing-slider"
-                            data-testid=${s.testId}
-                            min=${String(s.min)}
-                            max=${String(s.max)}
-                            step=${String(s.step)}
-                            .value=${String(val)}
-                            @input=${(/** @type {Event} */ e) => {
-                              const parsed = Number(
-                                /** @type {HTMLInputElement} */ (e.currentTarget).value,
-                              );
-                              if (Number.isFinite(parsed)) {
-                                this.#setRoutingOptions({ [s.field]: parsed });
-                              }
-                            }}
-                          />
-                        </div>
-                      `;
-                    })}
-                  </div>
-
-                  ${
-                    !isDefault
-                      ? html`
-                          <button
-                            type="button"
-                            class="keycap compact routing-reset-btn"
-                            data-testid="btn-routing-reset"
-                            @click=${() => this.#setRoutingOptions({ ...DEFAULT_ROUTING_OPTIONS })}
-                          >
-                            Reset Defaults
-                          </button>
-                        `
-                      : null
-                  }
-                </div>
+                <button
+                  type="button"
+                  class="keycap compact routing-reset-btn"
+                  data-testid="btn-routing-reset"
+                  @click=${() => this.#setRoutingOptions({ ...DEFAULT_ROUTING_OPTIONS })}
+                >
+                  Reset Defaults
+                </button>
               `
             : null
         }
       </div>
+    `;
+
+    return html`
+      <gtb-collapsible-section
+        class="routing-section"
+        data-testid="routing-section"
+        label="Routing"
+        ?open=${this.routingOpen}
+        summary=${summary}
+        ?summary-accent=${!isDefault}
+        toggle-test-id="btn-toggle-routing"
+        summary-test-id="routing-summary-badge"
+        body-test-id="routing-panel"
+        .body=${routingBody}
+        @gtb-toggle=${(/** @type {CustomEvent<{ open: boolean }>} */ ev) => {
+          this.routingOpen = ev.detail.open;
+        }}
+      ></gtb-collapsible-section>
     `;
   }
 
@@ -2781,7 +2457,7 @@ export class GtbRoutesView extends LitElement {
     return html`
       <div class="route-points-section" data-testid="route-points-section">
         <div class="route-points-head">
-          <span class="lcd-label">ROUTE POINTS</span>
+          <span class="section-kicker">ROUTE POINTS</span>
           <span class="route-points-count">${effList.length}</span>
         </div>
         <div class="route-points-list" data-testid="route-points-list">
@@ -2837,35 +2513,35 @@ export class GtbRoutesView extends LitElement {
                 <div class="route-point-actions">
                   <button
                     type="button"
-                    class="route-pt-btn"
+                    class="icon-btn is-xs"
                     data-testid="btn-point-up-${idx}"
                     title="Move point up"
                     aria-label="Move point ${dispIdx + 1} up"
                     ?disabled=${dispIdx === 0}
                     @click=${() => this.#moveAnchor(idx, rev ? 1 : -1)}
                   >
-                    ↑
+                    ${renderArrowUpIcon()}
                   </button>
                   <button
                     type="button"
-                    class="route-pt-btn"
+                    class="icon-btn is-xs"
                     data-testid="btn-point-down-${idx}"
                     title="Move point down"
                     aria-label="Move point ${dispIdx + 1} down"
                     ?disabled=${dispIdx === effList.length - 1}
                     @click=${() => this.#moveAnchor(idx, rev ? -1 : 1)}
                   >
-                    ↓
+                    ${renderArrowDownIcon()}
                   </button>
                   <button
                     type="button"
-                    class="route-pt-btn is-del"
+                    class="icon-btn is-xs is-danger"
                     data-testid="btn-point-remove-${idx}"
                     title="Remove point"
                     aria-label="Remove point ${dispIdx + 1}"
                     @click=${() => this.#removeAnchor(idx)}
                   >
-                    ×
+                    ${renderCloseIcon()}
                   </button>
                 </div>
               </div>
@@ -2899,13 +2575,13 @@ export class GtbRoutesView extends LitElement {
     const isErr = this.feedback.tone === 'err';
     return html`
       <div
-        class="routes-feedback is-${this.feedback.tone}"
+        class="gtb-toast routes-feedback is-${this.feedback.tone}"
         role=${isErr ? 'alert' : 'status'}
         aria-live=${isErr ? 'assertive' : 'polite'}
         data-testid="routes-feedback"
         data-map-theme=${this.mapTheme}
       >
-        <span class="routes-feedback-text">${this.feedback.text}</span>
+        <span class="gtb-toast-text">${this.feedback.text}</span>
         <button
           type="button"
           class="toast-close-btn"
@@ -2953,14 +2629,14 @@ export class GtbRoutesView extends LitElement {
           </span>
           <button
             type="button"
-            class="landmark-popover-close"
+            class="icon-btn is-sm"
             data-testid="btn-landmark-close"
             aria-label="Close landmark details"
             @click=${() => {
               this.selectedLandmark = null;
             }}
           >
-            ×
+            ${renderCloseIcon()}
           </button>
         </div>
         ${
@@ -3136,7 +2812,6 @@ export class GtbRoutesView extends LitElement {
     const isEdit = this.viewMode === 'edit';
     const hasRideTrail = this.trail.length >= 2 || (snap?.trackpoints ?? 0) >= 2;
     const activeGeom = this.#activeOverlayGeometry();
-    const zoomGeom = this.#zoomOverlayGeometry();
 
     return html`
       <div
@@ -3161,46 +2836,11 @@ export class GtbRoutesView extends LitElement {
           ${
             this.engineState === 'maplibre'
               ? html`<div class="routes-maplibre-host" data-testid="routes-maplibre"></div>`
-              : renderSvgFallbackMap({
-                  view,
-                  viewMode: this.viewMode,
-                  svgView: this.svgView,
-                  mapTheme: this.mapTheme,
-                  basemap: this.basemap,
-                  regions: this.regionsData,
-                  landmarks: this.landmarksData,
-                  showLandmarks: this.#landmarksVisible(),
-                  selectedLandmarkId: this.selectedLandmark?.landmark.id ?? null,
-                  svgRoads: this.#getSvgRoadPaths(),
-                  activeGeom,
-                  zoomGeom,
-                  trail: this.trail,
-                  svgRubberBand: this.svgRubberBand,
-                  svgLineHover: this.svgLineHover,
-                  hoverRouteSample: this.hoverRouteSample,
-                  reverseRoute: this.draft.reverseRoute,
-                  focusedAnchorIdx: this.focusedAnchorIdx,
-                  interaction: this.#interaction,
-                  riderPos,
-                  onWheel: (ev) => this.#onSvgWheel(ev),
-                  onPointerDown: (ev) => this.#onSvgPointerDown(ev),
-                  onPointerMove: (ev) => this.#onSvgPointerMove(ev),
-                  onPointerUp: (ev) => this.#onSvgPointerUp(ev),
-                  onPointerCancel: () => this.#cancelInteraction(),
-                  onRouteHover: (ev) => this.#onSvgRouteHover(ev),
-                  onRouteLeave: () => {
-                    if (this.#interaction.kind !== 'shaping-leg') this.svgLineHover = null;
-                    this.#clearHoverSampleIfSource('map');
-                  },
-                  onRoutePointerDown: (ev) => this.#onSvgRoutePointerDown(ev),
-                  onAnchorPointerDown: (idx, ev) => this.#onSvgAnchorPointerDown(idx, ev),
-                  onFocusAnchor: (idx) => {
-                    this.focusedAnchorIdx = idx;
-                  },
-                  onSelectLandmark: (landmark, point) => {
-                    this.#selectLandmark(landmark, point);
-                  },
-                })
+              : html`
+                  <div class="map-webgl-notice" data-testid="map-webgl-notice" role="status">
+                    WebGL is required to display the map.
+                  </div>
+                `
           }
 
           <div class="routes-map-top-right">
@@ -3229,22 +2869,6 @@ export class GtbRoutesView extends LitElement {
                 </button>
               </div>
               <span class="routes-tool-sep" aria-hidden="true"></span>
-              ${
-                this.engineState !== 'maplibre'
-                  ? html`
-                      <button
-                        type="button"
-                        class="routes-tool-btn"
-                        data-testid="btn-map-fit"
-                        aria-label="Reset map view"
-                        title="Reset map view"
-                        @click=${() => this.#resetView()}
-                      >
-                        ${renderMapToolIcon('fit')}
-                      </button>
-                    `
-                  : null
-              }
               <button
                 type="button"
                 class="routes-tool-btn routes-roads-toggle ${this.#roadsVisible() ? 'is-selected' : ''} ${this.roadsState === 'loading' ? 'is-loading' : ''}"
@@ -3387,36 +3011,28 @@ export class GtbRoutesView extends LitElement {
             isEdit
               ? html`
                   <div class="routes-sheet-tabs">
-                    <div class="seg-control is-full" role="tablist" aria-label="Route tools">
-                      <button
-                        type="button"
-                        role="tab"
-                        class="seg-btn"
-                        aria-selected=${String(this.mobileTab === 'builder')}
-                        aria-pressed=${String(this.mobileTab === 'builder')}
-                        data-testid="tab-mobile-builder"
-                        @click=${() => {
-                          this.mobileTab = 'builder';
-                          this.mobileSheetCollapsed = false;
-                        }}
-                      >
-                        Builder${pointCount > 0 ? ` (${pointCount})` : ''}
-                      </button>
-                      <button
-                        type="button"
-                        role="tab"
-                        class="seg-btn"
-                        aria-selected=${String(this.mobileTab === 'saved')}
-                        aria-pressed=${String(this.mobileTab === 'saved')}
-                        data-testid="tab-mobile-saved"
-                        @click=${() => {
-                          this.mobileTab = 'saved';
-                          this.mobileSheetCollapsed = false;
-                        }}
-                      >
-                        Saved (${this.savedRoutes.length})
-                      </button>
-                    </div>
+                    <gtb-segmented
+                      role-mode="tablist"
+                      full
+                      label="Route tools"
+                      .value=${this.mobileTab}
+                      .options=${[
+                        {
+                          value: 'builder',
+                          label: `Builder${pointCount > 0 ? ` (${pointCount})` : ''}`,
+                          testId: 'tab-mobile-builder',
+                        },
+                        {
+                          value: 'saved',
+                          label: `Saved (${this.savedRoutes.length})`,
+                          testId: 'tab-mobile-saved',
+                        },
+                      ]}
+                      @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ ev) => {
+                        this.mobileTab = ev.detail.value === 'saved' ? 'saved' : 'builder';
+                        this.mobileSheetCollapsed = false;
+                      }}
+                    ></gtb-segmented>
                     <button
                       type="button"
                       class="keycap compact routes-mobile-done-btn"
@@ -3427,7 +3043,7 @@ export class GtbRoutesView extends LitElement {
                     </button>
                     <button
                       type="button"
-                      class="routes-collapse-btn routes-sheet-collapse-btn"
+                      class="icon-btn is-outlined routes-sheet-collapse-btn"
                       data-testid="btn-toggle-mobile-sheet"
                       aria-expanded=${String(!this.mobileSheetCollapsed)}
                       aria-label=${this.mobileSheetCollapsed ? 'Expand route drawer' : 'Collapse route drawer'}
@@ -3480,7 +3096,7 @@ export class GtbRoutesView extends LitElement {
                     </div>
                     <button
                       type="button"
-                      class="routes-collapse-btn routes-sheet-collapse-btn routes-view-sheet-collapse"
+                      class="icon-btn is-outlined routes-sheet-collapse-btn routes-view-sheet-collapse"
                       data-testid="btn-toggle-mobile-sheet"
                       aria-expanded=${String(!this.mobileSheetCollapsed)}
                       aria-label=${this.mobileSheetCollapsed ? 'Expand saved routes' : 'Collapse saved routes'}
@@ -3499,11 +3115,15 @@ export class GtbRoutesView extends LitElement {
           ${
             isEdit
               ? html`
-                  <section
+                  <gtb-floating-card
                     class="routes-card routes-float-builder ${this.builderCollapsed ? 'is-collapsed' : ''}"
-                    aria-label="Route builder"
-                  >
-                    <div class="routes-card-head routes-builder-head">
+                    card-label="Route builder"
+                    header-class="routes-builder-head"
+                    ?collapsible=${true}
+                    ?collapsed=${this.builderCollapsed}
+                    collapse-test-id="btn-toggle-builder"
+                    collapse-label=${this.builderCollapsed ? 'Expand route builder' : 'Collapse route builder'}
+                    .headerContent=${html`
                       <input
                         type="text"
                         class="route-name-input is-header"
@@ -3521,247 +3141,198 @@ export class GtbRoutesView extends LitElement {
                           this.draft = next;
                         }}
                       />
-                      <div class="routes-card-head-actions">
-                        ${
-                          this.snapping
-                            ? html`<span class="status-token is-warn">SNAPPING</span>`
-                            : graphUnavailable && this.builderCollapsed
-                              ? html`<span class="status-token is-nominal" title="Road graph unavailable — using direct chords">Chord</span>`
-                              : hasUnsnappedLegs
-                                ? html`<span class="status-token is-warn" data-testid="routes-unsnapped-badge" title="Some off-road segments fell back to straight lines">Off-road</span>`
-                                : null
-                        }
+                    `}
+                    .headerActions=${
+                      this.snapping
+                        ? html`<span class="status-token is-warn">SNAPPING</span>`
+                        : graphUnavailable && this.builderCollapsed
+                          ? html`<span class="status-token is-nominal" title="Road graph unavailable — using direct chords">Chord</span>`
+                          : hasUnsnappedLegs
+                            ? html`<span class="status-token is-warn" data-testid="routes-unsnapped-badge" title="Some off-road segments fell back to straight lines">Off-road</span>`
+                            : null
+                    }
+                    .body=${html`
+                      <div class="routes-builder-commit-bar">
                         <button
                           type="button"
-                          class="routes-collapse-btn"
-                          data-testid="btn-toggle-builder"
-                          aria-expanded=${String(!this.builderCollapsed)}
-                          aria-label=${this.builderCollapsed ? 'Expand route builder' : 'Collapse route builder'}
-                          title=${this.builderCollapsed ? 'Expand route builder' : 'Collapse route builder'}
-                          @click=${() => {
-                            this.builderCollapsed = !this.builderCollapsed;
-                          }}
+                          class="keycap compact"
+                          data-testid="btn-exit-edit"
+                          @click=${() => this.#exitEditMode()}
                         >
-                          ${renderChevronIcon(this.builderCollapsed)}
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          class="keycap compact primary"
+                          data-testid="btn-route-save"
+                          ?disabled=${pointCount < 2 || this.saving || this.snapping}
+                          @click=${() => this.#saveCurrentRoute()}
+                        >
+                          ${this.saving ? 'Saving…' : 'Save'}
                         </button>
                       </div>
-                    </div>
+                      ${this.#renderMapDownloadBanner(false)}
+                      <div class="routes-builder-switches">
+                        <gtb-segmented
+                          full
+                          size="compact"
+                          label="Route loop mode"
+                          data-testid="seg-route-loop"
+                          .value=${this.draft.loopRoute ? 'loop' : 'one-way'}
+                          .options=${[
+                            { value: 'one-way', label: 'One-Way' },
+                            { value: 'loop', label: 'Loop', tone: 'sky' },
+                          ]}
+                          @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ ev) => {
+                            this.#setLoopRoute(ev.detail.value === 'loop');
+                          }}
+                        ></gtb-segmented>
 
-            <div class="routes-card-body">
-              <div class="routes-builder-commit-bar">
-                <button
-                  type="button"
-                  class="keycap compact"
-                  data-testid="btn-exit-edit"
-                  @click=${() => this.#exitEditMode()}
-                >
-                  Cancel
-                </button>
-                <button
-                  type="button"
-                  class="keycap compact primary"
-                  data-testid="btn-route-save"
-                  ?disabled=${pointCount < 2 || this.saving || this.snapping}
-                  @click=${() => this.#saveCurrentRoute()}
-                >
-                  ${this.saving ? 'Saving…' : 'Save'}
-                </button>
-              </div>
-              ${this.#renderMapDownloadBanner(false)}
-              <div class="routes-builder-switches">
-                <div
-                  class="seg-control is-full"
-                  role="group"
-                  aria-label="Route loop mode"
-                  data-testid="seg-route-loop"
-                >
-                  <button
-                    type="button"
-                    class="seg-btn"
-                    aria-pressed=${String(!this.draft.loopRoute)}
-                    @click=${() => this.#setLoopRoute(false)}
-                  >
-                    One-Way
-                  </button>
-                  <button
-                    type="button"
-                    class="seg-btn tone-sky"
-                    aria-pressed=${String(this.draft.loopRoute)}
-                    @click=${() => this.#setLoopRoute(true)}
-                  >
-                    Loop
-                  </button>
-                </div>
-
-                <div
-                  class="seg-control is-full"
-                  role="group"
-                  aria-label="Route direction"
-                  data-testid="seg-route-reverse"
-                >
-                  <button
-                    type="button"
-                    class="seg-btn"
-                    aria-pressed=${String(!this.draft.reverseRoute)}
-                    @click=${() => this.#setReverseRoute(false)}
-                  >
-                    Forward
-                  </button>
-                  <button
-                    type="button"
-                    class="seg-btn tone-amber"
-                    aria-pressed=${String(this.draft.reverseRoute)}
-                    @click=${() => this.#setReverseRoute(true)}
-                  >
-                    Reverse
-                  </button>
-                </div>
-              </div>
-
-              <div class="routes-builder-actions">
-                <button
-                  type="button"
-                  class="keycap compact"
-                  data-testid="btn-route-undo"
-                  title="Undo (Ctrl+Z)"
-                  ?disabled=${this.draftHistory.undoStack.length === 0}
-                  @click=${() => this.#undoDraftEdit()}
-                >
-                  Undo
-                </button>
-                <button
-                  type="button"
-                  class="keycap compact"
-                  data-testid="btn-route-redo"
-                  title="Redo (Ctrl+Shift+Z)"
-                  ?disabled=${this.draftHistory.redoStack.length === 0}
-                  @click=${() => this.#redoDraftEdit()}
-                >
-                  Redo
-                </button>
-                <button
-                  type="button"
-                  class="keycap compact"
-                  data-testid="btn-route-import-gpx"
-                  @click=${() => this.#triggerImportGpx()}
-                >
-                  Import GPX
-                </button>
-                <button
-                  type="button"
-                  class="keycap compact ${this.recordingsOpen ? 'is-selected' : ''}"
-                  data-testid="btn-route-from-ride"
-                  aria-expanded=${String(this.recordingsOpen)}
-                  @click=${() => this.#toggleRecordingsDrawer()}
-                >
-                  From Ride
-                </button>
-              </div>
-
-              ${
-                this.recordingsOpen
-                  ? html`
-                      <div class="routes-recordings-drawer" data-testid="recordings-drawer">
-                        <div class="routes-recordings-head">
-                          <span class="lcd-label">CONVERT RIDE TO ROUTE</span>
-                          <button
-                            type="button"
-                            class="keycap compact"
-                            @click=${() => {
-                              this.recordingsOpen = false;
-                            }}
-                          >
-                            Close
-                          </button>
-                        </div>
-                        <div class="routes-recordings-list">
-                          <div class="recording-row">
-                            <div class="recording-info">
-                              <span class="recording-name">Active Ride Track</span>
-                              <span class="recording-meta">${snap?.trackpoints ?? 0} trackpoints</span>
-                            </div>
-                            <button
-                              type="button"
-                              class="keycap compact"
-                              data-testid="btn-convert-active-ride"
-                              ?disabled=${(snap?.trackpoints ?? 0) < 2}
-                              @click=${() => this.#convertFromRecording()}
-                            >
-                              Convert
-                            </button>
-                          </div>
-                          ${
-                            this.recordingsLoading
-                              ? html`<p class="muted">Loading saved GPX rides…</p>`
-                              : this.recordings.map(
-                                  (rec) => html`
-                                    <div class="recording-row">
-                                      <div class="recording-info">
-                                        <span class="recording-name">${rec.filename}</span>
-                                        <span class="recording-meta">
-                                          ${Math.max(1, Math.round(rec.size_bytes / 1024))} KB
-                                        </span>
-                                      </div>
-                                      <button
-                                        type="button"
-                                        class="keycap compact"
-                                        @click=${() => this.#convertFromRecording(rec.filename)}
-                                      >
-                                        Convert
-                                      </button>
-                                    </div>
-                                  `,
-                                )
-                          }
-                        </div>
+                        <gtb-segmented
+                          full
+                          size="compact"
+                          label="Route direction"
+                          data-testid="seg-route-reverse"
+                          .value=${this.draft.reverseRoute ? 'reverse' : 'forward'}
+                          .options=${[
+                            { value: 'forward', label: 'Forward' },
+                            { value: 'reverse', label: 'Reverse', tone: 'amber' },
+                          ]}
+                          @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ ev) => {
+                            this.#setReverseRoute(ev.detail.value === 'reverse');
+                          }}
+                        ></gtb-segmented>
                       </div>
-                    `
-                  : null
-              }
 
-              ${this.#renderRoutingControls()}
+                      <div class="routes-builder-actions">
+                        <button
+                          type="button"
+                          class="keycap compact"
+                          data-testid="btn-route-undo"
+                          title="Undo (Ctrl+Z)"
+                          ?disabled=${this.draftHistory.undoStack.length === 0}
+                          @click=${() => this.#undoDraftEdit()}
+                        >
+                          Undo
+                        </button>
+                        <button
+                          type="button"
+                          class="keycap compact"
+                          data-testid="btn-route-redo"
+                          title="Redo (Ctrl+Shift+Z)"
+                          ?disabled=${this.draftHistory.redoStack.length === 0}
+                          @click=${() => this.#redoDraftEdit()}
+                        >
+                          Redo
+                        </button>
+                        <button
+                          type="button"
+                          class="keycap compact"
+                          data-testid="btn-route-import-gpx"
+                          @click=${() => this.#triggerImportGpx()}
+                        >
+                          Import GPX
+                        </button>
+                        <button
+                          type="button"
+                          class="keycap compact ${this.recordingsOpen ? 'is-selected' : ''}"
+                          data-testid="btn-route-from-ride"
+                          aria-expanded=${String(this.recordingsOpen)}
+                          @click=${() => this.#toggleRecordingsDrawer()}
+                        >
+                          From Ride
+                        </button>
+                      </div>
 
-              ${this.#renderRoutePointsList(view)}
+                      ${
+                        this.recordingsOpen
+                          ? html`
+                              <div class="routes-recordings-drawer" data-testid="recordings-drawer">
+                                <div class="routes-recordings-head">
+                                  <span class="section-kicker">CONVERT RIDE TO ROUTE</span>
+                                  <button
+                                    type="button"
+                                    class="keycap compact"
+                                    @click=${() => {
+                                      this.recordingsOpen = false;
+                                    }}
+                                  >
+                                    Close
+                                  </button>
+                                </div>
+                                <div class="routes-recordings-list">
+                                  <div class="recording-row">
+                                    <div class="recording-info">
+                                      <span class="recording-name">Active Ride Track</span>
+                                      <span class="recording-meta">${snap?.trackpoints ?? 0} trackpoints</span>
+                                    </div>
+                                    <button
+                                      type="button"
+                                      class="keycap compact"
+                                      data-testid="btn-convert-active-ride"
+                                      ?disabled=${(snap?.trackpoints ?? 0) < 2}
+                                      @click=${() => this.#convertFromRecording()}
+                                    >
+                                      Convert
+                                    </button>
+                                  </div>
+                                  ${
+                                    this.recordingsLoading
+                                      ? html`<p class="muted">Loading saved GPX rides…</p>`
+                                      : this.recordings.map(
+                                          (rec) => html`
+                                            <div class="recording-row">
+                                              <div class="recording-info">
+                                                <span class="recording-name">${rec.filename}</span>
+                                                <span class="recording-meta">
+                                                  ${Math.max(1, Math.round(rec.size_bytes / 1024))} KB
+                                                </span>
+                                              </div>
+                                              <button
+                                                type="button"
+                                                class="keycap compact"
+                                                @click=${() => this.#convertFromRecording(rec.filename)}
+                                              >
+                                                Convert
+                                              </button>
+                                            </div>
+                                          `,
+                                        )
+                                  }
+                                </div>
+                              </div>
+                            `
+                          : null
+                      }
 
-              ${
-                pointCount === 0 && !this.recordingsOpen
-                  ? html`<p class="routes-builder-hint">Click map to plot route</p>`
-                  : null
-              }
-            </div>
-          </section>
+                      ${this.#renderRoutingControls()}
+
+                      ${this.#renderRoutePointsList(view)}
+
+                      ${
+                        pointCount === 0 && !this.recordingsOpen
+                          ? html`<p class="routes-builder-hint">Click map to plot route</p>`
+                          : null
+                      }
+                    `}
+                    @gtb-toggle=${(/** @type {CustomEvent<{ collapsed: boolean }>} */ ev) => {
+                      this.builderCollapsed = ev.detail.collapsed;
+                    }}
+                  ></gtb-floating-card>
                 `
               : null
           }
 
-          <section
+          <gtb-floating-card
             class="routes-card routes-float-saved ${this.savedCollapsed ? 'is-collapsed' : ''}"
-            aria-label="Saved routes"
-          >
-            <div class="routes-card-head">
-              <div class="routes-card-title">
-                <h2>
-                  Saved Routes <span class="routes-count">(${this.savedRoutes.length})</span>
-                </h2>
-              </div>
-              <div class="routes-card-head-actions">
-                <button
-                  type="button"
-                  class="routes-collapse-btn"
-                  data-testid="btn-toggle-saved"
-                  aria-expanded=${String(!this.savedCollapsed)}
-                  aria-label=${this.savedCollapsed ? 'Expand saved routes' : 'Collapse saved routes'}
-                  title=${this.savedCollapsed ? 'Expand saved routes' : 'Collapse saved routes'}
-                  @click=${() => {
-                    this.savedCollapsed = !this.savedCollapsed;
-                  }}
-                >
-                  ${renderChevronIcon(this.savedCollapsed)}
-                </button>
-              </div>
-            </div>
-
-            <div class="routes-card-body">
+            card-label="Saved routes"
+            heading="Saved Routes"
+            count=${`(${this.savedRoutes.length})`}
+            ?collapsible=${true}
+            ?collapsed=${this.savedCollapsed}
+            collapse-test-id="btn-toggle-saved"
+            collapse-label=${this.savedCollapsed ? 'Expand saved routes' : 'Collapse saved routes'}
+            .body=${html`
               ${
                 sortedRoutes.length === 0
                   ? html`
@@ -3910,7 +3481,7 @@ export class GtbRoutesView extends LitElement {
                                             </button>
                                             <button
                                               type="button"
-                                              class="route-icon-btn"
+                                              class="icon-btn is-sm"
                                               data-testid="btn-start-choice-cancel"
                                               aria-label="Cancel start choice"
                                               title="Cancel"
@@ -3918,7 +3489,7 @@ export class GtbRoutesView extends LitElement {
                                                 this.startChoice = null;
                                               }}
                                             >
-                                              ×
+                                              ${renderCloseIcon()}
                                             </button>
                                           </div>
                                         `
@@ -3958,7 +3529,7 @@ export class GtbRoutesView extends LitElement {
                                         </div>
                                         <div class="route-card-actions-util">
                                           <a
-                                            class="route-icon-btn route-export-link"
+                                            class="icon-btn is-sm route-export-link"
                                             href=${this.client ? this.client.exportGpxUrl(r.id) : '#routes'}
                                             download="${r.id}.gpx"
                                             data-testid="btn-route-export-${r.id}"
@@ -3969,7 +3540,7 @@ export class GtbRoutesView extends LitElement {
                                           </a>
                                           <button
                                             type="button"
-                                            class="route-icon-btn is-danger"
+                                            class="icon-btn is-sm is-danger"
                                             data-testid="btn-route-delete-${r.id}"
                                             aria-label="Delete route"
                                             title="Delete route"
@@ -3987,8 +3558,11 @@ export class GtbRoutesView extends LitElement {
                       </div>
                     `
               }
-            </div>
-          </section>
+            `}
+            @gtb-toggle=${(/** @type {CustomEvent<{ collapsed: boolean }>} */ ev) => {
+              this.savedCollapsed = ev.detail.collapsed;
+            }}
+          ></gtb-floating-card>
         </div>
       </div>
     `;

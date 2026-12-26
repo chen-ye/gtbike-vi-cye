@@ -2,8 +2,8 @@
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
-pub const MAGIC: u32 = 0x4754_4237; // "GTB7"
-pub const PROTOCOL_VERSION: u16 = 7;
+pub const MAGIC: u32 = 0x4754_4238; // "GTB8"
+pub const PROTOCOL_VERSION: u16 = 8;
 const HEADER_SIZE: usize = 6;
 
 pub const PLUGIN_UDP_ADDR: &str = "127.0.0.1:47610";
@@ -479,6 +479,8 @@ pub struct RouteTarget {
     pub profile_samples: Vec<u8>,
     /// Step distance in meters between consecutive samples in `upcoming_elev_dm` (`0` when unavailable).
     pub upcoming_step_m: u16,
+    /// Signed offset in meters of `upcoming_elev_dm[0]` relative to `NOW` (`(-upcoming_step_m, 0.0]`).
+    pub upcoming_origin_m: f32,
     /// Upcoming route elevation samples in decimeters (`(z_m * 10.0).round() as i16`).
     pub upcoming_elev_dm: Vec<i16>,
 }
@@ -603,9 +605,9 @@ mod tests {
         };
         let env = BridgeToPlugin::Command(pkt);
         let bytes = env.to_bytes();
-        assert_eq!(MAGIC, 0x4754_4237);
-        assert_eq!(&MAGIC.to_le_bytes(), b"7BTG");
-        assert_eq!(PROTOCOL_VERSION, 7);
+        assert_eq!(MAGIC, 0x4754_4238);
+        assert_eq!(&MAGIC.to_le_bytes(), b"8BTG");
+        assert_eq!(PROTOCOL_VERSION, 8);
         assert_eq!(&bytes[0..4], &MAGIC.to_le_bytes());
         assert_eq!(&bytes[4..6], &PROTOCOL_VERSION.to_le_bytes());
         assert!(bytes.len() < 128, "command envelope too large: {}", bytes.len());
@@ -657,14 +659,15 @@ mod tests {
             distance_to_next_m: 412.5,
             total_distance_m: 8000.0,
             profile_samples: (0u8..24).map(|i| i.saturating_mul(11)).collect(),
-            upcoming_step_m: 50,
-            upcoming_elev_dm: (0i16..41).map(|i| -20 + i * 15).collect(),
+            upcoming_step_m: 25,
+            upcoming_origin_m: -12.5,
+            upcoming_elev_dm: (0i16..82).map(|i| -20 + i * 10).collect(),
         };
         let env = BridgeToPlugin::Route(route);
         let bytes = env.to_bytes();
         assert_eq!(&bytes[0..4], &MAGIC.to_le_bytes());
         assert_eq!(&bytes[4..6], &PROTOCOL_VERSION.to_le_bytes());
-        assert!(bytes.len() < 256, "route envelope too large: {}", bytes.len());
+        assert!(bytes.len() < 384, "route envelope too large: {}", bytes.len());
         assert_eq!(BridgeToPlugin::from_bytes(&bytes), Some(env));
         assert!(PluginToBridge::from_bytes(&bytes).is_none());
 
@@ -927,12 +930,17 @@ mod tests {
         assert!(BridgeToPlugin::from_bytes(&cmd_bytes).is_none());
 
         let mut cmd_bytes = BridgeToPlugin::Command(CommandPacket::default()).to_bytes();
-        cmd_bytes[0..4].copy_from_slice(&0x4754_4236u32.to_le_bytes()); // old GTB6 magic
-        cmd_bytes[4..6].copy_from_slice(&6u16.to_le_bytes()); // old v6
+        cmd_bytes[0..4].copy_from_slice(&0x4754_4237u32.to_le_bytes()); // old GTB7 magic
+        cmd_bytes[4..6].copy_from_slice(&7u16.to_le_bytes()); // old v7
         assert!(BridgeToPlugin::from_bytes(&cmd_bytes).is_none());
 
         let mut cmd_bytes = BridgeToPlugin::Command(CommandPacket::default()).to_bytes();
-        cmd_bytes[4..6].copy_from_slice(&6u16.to_le_bytes()); // GTB7 magic with old v6
+        cmd_bytes[4..6].copy_from_slice(&7u16.to_le_bytes()); // GTB8 magic with old v7
+        assert!(BridgeToPlugin::from_bytes(&cmd_bytes).is_none());
+
+        let mut cmd_bytes = BridgeToPlugin::Command(CommandPacket::default()).to_bytes();
+        cmd_bytes[0..4].copy_from_slice(&0x4754_4236u32.to_le_bytes()); // old GTB6 magic
+        cmd_bytes[4..6].copy_from_slice(&6u16.to_le_bytes()); // old v6
         assert!(BridgeToPlugin::from_bytes(&cmd_bytes).is_none());
 
         let mut cmd_bytes = BridgeToPlugin::Command(CommandPacket::default()).to_bytes();

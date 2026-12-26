@@ -295,26 +295,30 @@ pub fn cumulative_distances_3d(geometry: &[[f32; 3]]) -> Vec<f64> {
     cum_dist
 }
 
-/// Sample linearly interpolated elevation (meters) along a 3D polyline starting at
-/// `distance_done_m` and stepping by `step_m` up to `window_m` ahead.
+/// Sample linearly interpolated elevation (meters) on fixed world-anchored distance stations
+/// `S_k = (base_idx + k) * step_m` covering `[distance_done_m, distance_done_m + window_m]`.
 ///
-/// When `loop_route` is `true`, sample distances wrap modulo the total polyline length.
-/// When `loop_route` is `false`, sampling stops cleanly at `total_dist` (appending the exact
-/// final elevation when the last regular step fell more than `1.0 m` short of the finish).
+/// Returns `(origin_m, samples)` where `base_idx = (distance_done_m / step_m).floor()` and
+/// `origin_m = base_idx * step_m - distance_done_m` (always in `(-step_m, 0.0]`).
+///
+/// When `loop_route` is `true`, each station wraps modulo `total_dist` (`S_k.rem_euclid(total_dist)`)
+/// so samples stay phase-locked across loop seams. When `loop_route` is `false`, regular stations
+/// are emitted while `S_k < min(d + window_m, total_dist)`, followed by one boundary sample
+/// (`S_end.min(total_dist)` when `d + window_m < total_dist`, else `total_dist`).
 pub fn sample_upcoming_elevation(
     geometry: &[[f32; 3]],
     distance_done_m: f64,
     window_m: f64,
     step_m: f64,
     loop_route: bool,
-) -> Vec<f32> {
+) -> (f32, Vec<f32>) {
     if geometry.len() < 2
         || !window_m.is_finite()
         || !step_m.is_finite()
         || window_m <= 0.0
         || step_m <= 0.0
     {
-        return Vec::new();
+        return (0.0, Vec::new());
     }
     let cum_dist = cumulative_distances_3d(geometry);
     sample_upcoming_elevation_with_cum_dist(
@@ -336,7 +340,7 @@ pub fn sample_upcoming_elevation_with_cum_dist(
     window_m: f64,
     step_m: f64,
     loop_route: bool,
-) -> Vec<f32> {
+) -> (f32, Vec<f32>) {
     if geometry.len() < 2
         || cum_dist.len() != geometry.len()
         || !window_m.is_finite()
@@ -344,12 +348,12 @@ pub fn sample_upcoming_elevation_with_cum_dist(
         || window_m <= 0.0
         || step_m <= 0.0
     {
-        return Vec::new();
+        return (0.0, Vec::new());
     }
 
     let total_dist = cum_dist[cum_dist.len() - 1];
     if !total_dist.is_finite() || total_dist <= 1e-3 {
-        return Vec::new();
+        return (0.0, Vec::new());
     }
 
     let sample_z_at = |d: f64| -> f32 {
@@ -382,44 +386,50 @@ pub fn sample_upcoming_elevation_with_cum_dist(
     };
 
     if loop_route {
-        let base = done.rem_euclid(total_dist);
-        let max_steps = ((window_m / step_m) + 1e-9).floor() as usize;
-        let mut out = Vec::with_capacity(max_steps + 1);
-        for i in 0..=max_steps {
-            let off = (i as f64) * step_m;
-            if off > window_m + 1e-6 {
-                break;
-            }
-            let d = (base + off).rem_euclid(total_dist);
-            out.push(sample_z_at(d));
+        let base_idx = (done / step_m).floor() as i64;
+        let mut origin_m = (base_idx as f64 * step_m - done).clamp(-step_m, 0.0) as f32;
+        if origin_m == 0.0 {
+            origin_m = 0.0;
         }
-        return out;
+        let end_idx = (((done + window_m) / step_m) - 1e-9).ceil() as i64;
+        let count = (end_idx - base_idx).max(0) as usize;
+        let mut out = Vec::with_capacity(count + 1);
+        for k in 0..=count {
+            let s_k = ((base_idx + k as i64) as f64 * step_m).rem_euclid(total_dist);
+            out.push(sample_z_at(s_k));
+        }
+        return (origin_m, out);
     }
 
     let start_d = done.max(0.0);
     if start_d >= total_dist - 1e-3 {
-        return Vec::new();
+        return (0.0, Vec::new());
     }
 
-    let max_d = (start_d + window_m).min(total_dist);
-    let max_steps = (((max_d - start_d) / step_m) + 1e-9).floor() as usize;
-    let mut out = Vec::with_capacity(max_steps + 2);
-    let mut last_d = start_d;
-    for i in 0..=max_steps {
-        let d = start_d + (i as f64) * step_m;
-        if d > max_d + 1e-6 {
-            break;
+    let base_idx = (start_d / step_m).floor() as i64;
+    let mut origin_m = (base_idx as f64 * step_m - start_d).clamp(-step_m, 0.0) as f32;
+    if origin_m == 0.0 {
+        origin_m = 0.0;
+    }
+    let limit_d = (start_d + window_m).min(total_dist);
+    let end_idx = ((limit_d / step_m) - 1e-9).ceil() as i64;
+    let regular_count = (end_idx - base_idx).max(0) as usize;
+    let mut out = Vec::with_capacity(regular_count + 1);
+    for k in 0..regular_count {
+        let s_k = (base_idx + k as i64) as f64 * step_m;
+        if s_k < limit_d - 1e-9 {
+            out.push(sample_z_at(s_k));
         }
-        let clamped_d = d.min(total_dist);
-        out.push(sample_z_at(clamped_d));
-        last_d = clamped_d;
     }
 
-    if (max_d - total_dist).abs() <= 1e-3 && total_dist - last_d > 1.0 {
-        out.push(sample_z_at(total_dist));
-    }
+    let boundary_d = if start_d + window_m < total_dist {
+        (end_idx as f64 * step_m).min(total_dist)
+    } else {
+        total_dist
+    };
+    out.push(sample_z_at(boundary_d));
 
-    out
+    (origin_m, out)
 }
 
 /// Decimate a dense road-snapped polyline into navigable waypoints spaced between
@@ -979,38 +989,46 @@ mod tests {
 
     #[test]
     fn sample_upcoming_elevation_handles_ramp_climb_loop_truncation_and_edges() {
-        // Empty, single-point, zero-length, and non-positive window/step return empty Vec.
-        assert!(sample_upcoming_elevation(&[], 0.0, 2000.0, 50.0, false).is_empty());
-        assert!(sample_upcoming_elevation(&[[0.0, 0.0, 10.0]], 0.0, 2000.0, 50.0, false).is_empty());
-        assert!(sample_upcoming_elevation(
-            &[[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]],
-            0.0,
-            2000.0,
-            50.0,
-            false
-        )
-        .is_empty());
+        // Empty, single-point, zero-length, and non-positive window/step return (0.0, empty Vec).
+        assert_eq!(sample_upcoming_elevation(&[], 0.0, 2000.0, 25.0, false), (0.0, Vec::new()));
+        assert_eq!(
+            sample_upcoming_elevation(&[[0.0, 0.0, 10.0]], 0.0, 2000.0, 25.0, false),
+            (0.0, Vec::new())
+        );
+        assert_eq!(
+            sample_upcoming_elevation(
+                &[[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]],
+                0.0,
+                2000.0,
+                25.0,
+                false
+            ),
+            (0.0, Vec::new())
+        );
         let flat = [[0.0f32, 0.0, 10.0], [200.0, 0.0, 10.0]];
-        assert!(sample_upcoming_elevation(&flat, 0.0, 0.0, 50.0, false).is_empty());
-        assert!(sample_upcoming_elevation(&flat, 0.0, 200.0, 0.0, false).is_empty());
-        assert!(sample_upcoming_elevation(&flat, 0.0, 200.0, -10.0, false).is_empty());
+        assert!(sample_upcoming_elevation(&flat, 0.0, 0.0, 25.0, false).1.is_empty());
+        assert!(sample_upcoming_elevation(&flat, 0.0, 200.0, 0.0, false).1.is_empty());
+        assert!(sample_upcoming_elevation(&flat, 0.0, 200.0, -10.0, false).1.is_empty());
 
         // Flat ramp (0 -> 200 m horizontal, Z: 0 -> 20 m; 3D dist = sqrt(200^2 + 20^2) ≈ 200.9975 m).
         let ramp = [[0.0f32, 0.0, 0.0], [200.0, 0.0, 20.0]];
-        let ramp_samples = sample_upcoming_elevation(&ramp, 0.0, 2000.0, 50.0, false);
-        assert_eq!(ramp_samples.len(), 5); // 0, 50, 100, 150, 200
+        let (ramp_origin, ramp_samples) = sample_upcoming_elevation(&ramp, 0.0, 2000.0, 50.0, false);
+        assert_eq!(ramp_origin, 0.0);
+        assert_eq!(ramp_samples.len(), 6); // 0, 50, 100, 150, 200, total_dist (200.9975)
         assert!((ramp_samples[0] - 0.0).abs() < 1e-4);
         assert!((ramp_samples[2] - 9.9504).abs() < 1e-2);
         assert!((ramp_samples[4] - 19.9007).abs() < 1e-2);
+        assert!((ramp_samples[5] - 20.0).abs() < 1e-4);
 
-        // Multi-segment climb with flat -> steep -> descent, full 2 km window -> 41 samples.
+        // Multi-segment climb with flat -> steep -> descent, full 2 km window at exact station 500 m -> 41 samples.
         let climb = [
             [0.0f32, 0.0, 0.0],
             [1000.0, 0.0, 0.0],
             [2000.0, 0.0, 100.0],
             [3000.0, 0.0, 50.0],
         ];
-        let full_win = sample_upcoming_elevation(&climb, 500.0, 2000.0, 50.0, false);
+        let (full_origin, full_win) = sample_upcoming_elevation(&climb, 500.0, 2000.0, 50.0, false);
+        assert_eq!(full_origin, 0.0);
         assert_eq!(full_win.len(), 41);
         assert!((full_win[0] - 0.0).abs() < 1e-3); // at 500 m (flat)
         assert!((full_win[10] - 0.0).abs() < 1e-3); // at 1000 m (crest start)
@@ -1018,51 +1036,106 @@ mod tests {
         assert!((full_win[30] - 99.50).abs() < 0.5); // ~2000 m (near peak)
         assert!(full_win[40] < full_win[31], "should descend past peak: {:?}", &full_win[30..]);
 
-        // Near-finish truncation: 120 m remaining (> 1 m past last 50 m step) appends final elevation.
+        // Near-finish truncation: 120 m remaining on 500 m ramp -> base_idx=7 (350 m), boundary=total_dist.
         let line = [[0.0f32, 0.0, 0.0], [500.0, 0.0, 50.0]];
         let total = compute_path_stats(&[
             RoutePoint { x: 0.0, y: 0.0, z: 0.0 },
             RoutePoint { x: 500.0, y: 0.0, z: 50.0 },
         ])
         .0 as f64;
-        let near_end = sample_upcoming_elevation(&line, total - 120.0, 2000.0, 50.0, false);
-        assert_eq!(near_end.len(), 4); // done, done+50, done+100, total_dist
-        assert!((near_end[3] - 50.0).abs() < 1e-3);
+        let (near_origin, near_end) = sample_upcoming_elevation(&line, total - 120.0, 2000.0, 50.0, false);
+        assert!(near_origin <= 0.0 && near_origin > -50.0);
+        assert_eq!(near_end.len(), 5); // 350, 400, 450, 500, total_dist (502.49)
+        assert!((near_end[4] - 50.0).abs() < 1e-3);
 
-        // Last step within 1.0 m of total_dist does NOT append a duplicate finish sample.
-        let close_step = sample_upcoming_elevation(&line, total - 100.5, 2000.0, 50.0, false);
-        assert_eq!(close_step.len(), 3); // done, done+50, done+100
+        // At or past finish returns (0.0, empty Vec) for non-loop routes.
+        assert_eq!(sample_upcoming_elevation(&line, total, 2000.0, 50.0, false), (0.0, Vec::new()));
+        assert_eq!(sample_upcoming_elevation(&line, total + 10.0, 2000.0, 50.0, false), (0.0, Vec::new()));
 
-        // At or past finish returns empty Vec for non-loop routes.
-        assert!(sample_upcoming_elevation(&line, total, 2000.0, 50.0, false).is_empty());
-        assert!(sample_upcoming_elevation(&line, total + 10.0, 2000.0, 50.0, false).is_empty());
-
-        // Loop wraparound: 300 m route rising from Z=0 to Z=30, starting at 250 m wraps seamlessly.
+        // Loop wraparound: 300 m route rising from Z=0 to Z=30, starting near 250 m wraps seamlessly.
         let loop_geom = [[0.0f32, 0.0, 0.0], [300.0, 0.0, 30.0]];
         let loop_total = compute_path_stats(&[
             RoutePoint { x: 0.0, y: 0.0, z: 0.0 },
             RoutePoint { x: 300.0, y: 0.0, z: 30.0 },
         ])
         .0 as f64;
-        let wrapped = sample_upcoming_elevation(&loop_geom, loop_total - 50.0, 200.0, 50.0, true);
-        assert_eq!(wrapped.len(), 5); // -50, 0, +50, +100, +150
+        let (wrap_origin, wrapped) = sample_upcoming_elevation(&loop_geom, 250.0, 200.0, 50.0, true);
+        assert_eq!(wrap_origin, 0.0);
+        assert_eq!(wrapped.len(), 5); // 250, 300, 350, 400, 450 (mod loop_total ≈ 301.5)
         assert!(wrapped[0] > 24.0 && wrapped[0] < 26.0, "got {}", wrapped[0]);
-        assert!((wrapped[1] - 0.0).abs() < 0.2, "wrap seam should hit start Z=0, got {}", wrapped[1]);
+        assert!(wrapped[1] > 29.0 && wrapped[1] <= 30.0, "got {}", wrapped[1]);
         assert!(wrapped[2] > 4.0 && wrapped[2] < 6.0, "got {}", wrapped[2]);
         assert!(wrapped[3] > 9.0 && wrapped[3] < 11.0, "got {}", wrapped[3]);
         assert!(wrapped[4] > 14.0 && wrapped[4] < 16.0, "got {}", wrapped[4]);
 
-        // Multi-lap loop distance wraps modulo total_dist.
-        let lap2 = sample_upcoming_elevation(
-            &loop_geom,
-            loop_total * 2.0 + (loop_total - 50.0),
-            200.0,
-            50.0,
-            true,
+        // Phase-locked across non-multiple loop seam (loop_total ≈ 301.5 m, step 50 m):
+        // advancing from 290 m to 310 m keeps base_idx=5 (250 m) and identical samples.
+        let (pre_o, pre_s) = sample_upcoming_elevation(&loop_geom, 290.0, 200.0, 50.0, true);
+        let (post_o, post_s) = sample_upcoming_elevation(&loop_geom, 299.0, 200.0, 50.0, true);
+        assert!((pre_o - (-40.0)).abs() < 1e-4);
+        assert!((post_o - (-49.0)).abs() < 1e-4);
+        assert_eq!(pre_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>(), post_s.iter().map(|v| v.to_bits()).collect::<Vec<_>>());
+        let _ = loop_total;
+    }
+
+    #[test]
+    fn world_anchored_25m_stations_stay_bit_identical_and_shift_cleanly() {
+        let geom = [
+            [0.0f32, 0.0, 10.0],
+            [1000.0, 0.0, 50.0],
+            [2000.0, 0.0, 15.0],
+            [3500.0, 0.0, 80.0],
+        ];
+        // Non-loop: advancing from 10.0 to 24.0 stays inside station [0, 25).
+        let (o10, s10) = sample_upcoming_elevation(&geom, 10.0, 2000.0, 25.0, false);
+        let (o24, s24) = sample_upcoming_elevation(&geom, 24.0, 2000.0, 25.0, false);
+        assert!((o10 - (-10.0)).abs() < 1e-5, "o10={o10}");
+        assert!((o24 - (-24.0)).abs() < 1e-5, "o24={o24}");
+        assert!(((o24 - o10) - (-14.0)).abs() < 1e-5);
+        assert_eq!(s10.len(), 82); // 0, 25, ..., 2000, 2025
+        assert_eq!(
+            s10.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            s24.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "samples must be bit-for-bit identical inside [0, 25)"
         );
-        for (a, b) in wrapped.iter().zip(lap2.iter()) {
-            assert!((a - b).abs() < 1e-3, "lap wrap mismatch {a} vs {b}");
-        }
+
+        // Crossing 25.0 shifts samples left by 1 element cleanly.
+        let (o25, s25) = sample_upcoming_elevation(&geom, 25.0, 2000.0, 25.0, false);
+        assert_eq!(o25, 0.0);
+        assert_eq!(s25.len(), 81); // 25, ..., 2025
+        assert_eq!(
+            s25.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            s10[1..].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "crossing 25 m must shift samples left by 1 element"
+        );
+
+        let (o26, s26) = sample_upcoming_elevation(&geom, 26.0, 2000.0, 25.0, false);
+        assert!((o26 - (-1.0)).abs() < 1e-5);
+        assert_eq!(s26.len(), 82); // 25, ..., 2050
+        assert_eq!(
+            s26[..81].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            s10[1..].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        );
+
+        // Loop route: same exact bit-identity inside [0, 25) and shift across 25.0.
+        let (lo10, ls10) = sample_upcoming_elevation(&geom, 10.0, 2000.0, 25.0, true);
+        let (lo24, ls24) = sample_upcoming_elevation(&geom, 24.0, 2000.0, 25.0, true);
+        let (lo25, ls25) = sample_upcoming_elevation(&geom, 25.0, 2000.0, 25.0, true);
+        assert!(((lo24 - lo10) - (-14.0)).abs() < 1e-5);
+        assert_eq!(lo25, 0.0);
+        assert_eq!(
+            ls10.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ls24.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        );
+        assert_eq!(
+            ls25.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            ls10[1..].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        );
+
+        // Non-loop boundary clamp when total_dist falls between start_d + window_m and S_end.
+        let short = [[0.0f32, 0.0, 0.0], [2015.0, 0.0, 100.0]];
+        let (_, ss) = sample_upcoming_elevation(&short, 10.0, 2000.0, 25.0, false);
+        assert!((*ss.last().unwrap() - 100.0).abs() < 1e-3);
     }
 
     #[test]

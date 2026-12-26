@@ -344,11 +344,13 @@ export class RideSessionStore extends EventTarget {
         Math.abs(hrBpm - prev.hr_bpm) >= 4);
 
     if (this.#localHistory.length === 0 || elapsedMs >= 1000 || significantDelta) {
+      const distanceM = Number.isFinite(snap.distance_m) ? Math.max(0, snap.distance_m) : 0;
       this.#localHistory.push({
         power_w: powerW,
         hr_bpm: hrBpm,
         elev_m: this.#localElevM,
         grade_pct: gradePct,
+        distance_m: distanceM,
       });
       if (this.#localHistory.length > HISTORY_CAPACITY) {
         this.#localHistory.shift();

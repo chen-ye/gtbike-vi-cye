@@ -249,37 +249,62 @@ fn save_gpx_now(
     Ok(Some(filename))
 }
 
-fn make_history_point(power_w: f32, hr_bpm: f32, elev_m: f32, grade_pct: f32) -> UiHistoryPoint {
+fn make_history_point(
+    power_w: f32,
+    hr_bpm: f32,
+    elev_m: f32,
+    grade_pct: f32,
+    distance_m: f32,
+) -> UiHistoryPoint {
     UiHistoryPoint {
         power_w: power_w.max(0.0).round(),
         hr_bpm: hr_bpm.max(0.0).round(),
         elev_m: (elev_m * 10.0).round() / 10.0,
         grade_pct: (grade_pct * 10.0).round() / 10.0,
+        distance_m: (finite_or(distance_m, 0.0).max(0.0) * 10.0).round() / 10.0,
     }
 }
 
 fn seed_history_from_recorder(recorder: &GpxRecorder) -> VecDeque<UiHistoryPoint> {
     let mut history = VecDeque::with_capacity(MAX_HISTORY_POINTS);
     let mut last_ts: Option<chrono::DateTime<Utc>> = None;
+    let mut prev_pos: Option<[f32; 3]> = None;
+    let mut cum_dist_m = 0.0f32;
     let mut bucketed = Vec::new();
     for pt in recorder.points() {
+        let (x, y) =
+            wgs84_to_world(gpx::DEFAULT_ORIGIN_LAT, gpx::DEFAULT_ORIGIN_LON, pt.lat, pt.lon);
+        let pos = [x, y, pt.ele_m];
+        if let Some(prev) = prev_pos {
+            let dx = pos[0] - prev[0];
+            let dy = pos[1] - prev[1];
+            let dz = pos[2] - prev[2];
+            let step = (dx * dx + dy * dy + dz * dz).sqrt();
+            if step.is_finite() && step < 100.0 {
+                cum_dist_m += step;
+            }
+        }
+        prev_pos = Some(pos);
+
         let take = match last_ts {
             None => true,
             Some(prev) => (pt.time_utc - prev).num_milliseconds() >= 1900,
         };
         if take {
-            bucketed.push(make_history_point(
-                pt.power_w,
-                pt.heart_rate_bpm,
-                pt.ele_m,
-                pt.grade_pct,
-            ));
+            bucketed.push((pt, cum_dist_m));
             last_ts = Some(pt.time_utc);
         }
     }
+    let offset_m = (recorder.total_distance_m - cum_dist_m).max(0.0);
     let skip = bucketed.len().saturating_sub(MAX_HISTORY_POINTS);
-    for item in bucketed.into_iter().skip(skip) {
-        history.push_back(item);
+    for (pt, d_m) in bucketed.into_iter().skip(skip) {
+        history.push_back(make_history_point(
+            pt.power_w,
+            pt.heart_rate_bpm,
+            pt.ele_m,
+            pt.grade_pct,
+            d_m + offset_m,
+        ));
     }
     history
 }
@@ -1453,6 +1478,7 @@ pub async fn run_bridge_with_embedded(
                         hr_bpm,
                         last_elev_m,
                         grade_pct,
+                        recorder.total_distance_m,
                     ));
                 }
 
@@ -1744,4 +1770,77 @@ pub async fn run_bridge_with_embedded(
     journal.flush_now();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn seed_history_from_recorder_reconstructs_distance_without_teleport_spike() {
+        // Normal continuous ride reconstructs exact cumulative distances.
+        let mut normal = GpxRecorder::default();
+        let t0 = Utc::now();
+        assert!(normal.record_sample_with_grade(t0, [0.0, 0.0, 10.0], 10.0, 200.0, 85.0, 140.0, 1.0));
+        assert!(normal.record_sample_with_grade(
+            t0 + chrono::Duration::seconds(2),
+            [20.0, 0.0, 10.0],
+            10.0,
+            210.0,
+            86.0,
+            142.0,
+            2.0,
+        ));
+        assert!(normal.record_sample_with_grade(
+            t0 + chrono::Duration::seconds(4),
+            [50.0, 0.0, 10.0],
+            15.0,
+            220.0,
+            87.0,
+            144.0,
+            0.0,
+        ));
+        let normal_seeded = seed_history_from_recorder(&normal);
+        assert_eq!(normal_seeded.len(), 3);
+        assert!((normal_seeded[0].distance_m - 0.0).abs() < 0.2);
+        assert!((normal_seeded[1].distance_m - 20.0).abs() < 0.2);
+        assert!((normal_seeded[2].distance_m - 50.0).abs() < 0.2);
+
+        // Teleport (>= 100 m) does not inflate distance_m, and tail anchors to total_distance_m.
+        let mut rec = GpxRecorder::default();
+        assert!(rec.record_sample_with_grade(t0, [0.0, 0.0, 10.0], 10.0, 200.0, 85.0, 140.0, 1.0));
+        assert!(rec.record_sample_with_grade(
+            t0 + chrono::Duration::seconds(2),
+            [20.0, 0.0, 10.0],
+            10.0,
+            210.0,
+            86.0,
+            142.0,
+            2.0,
+        ));
+        let _ = rec.record_sample_with_grade(
+            t0 + chrono::Duration::seconds(4),
+            [500.0, 0.0, 20.0],
+            10.0,
+            210.0,
+            86.0,
+            142.0,
+            2.0,
+        );
+        assert!(rec.record_sample_with_grade(
+            t0 + chrono::Duration::seconds(6),
+            [530.0, 0.0, 20.0],
+            10.0,
+            220.0,
+            87.0,
+            144.0,
+            0.0,
+        ));
+
+        let seeded = seed_history_from_recorder(&rec);
+        assert_eq!(seeded.len(), 3);
+        assert!(((seeded[1].distance_m - seeded[0].distance_m) - 20.0).abs() < 0.2);
+        assert!((seeded[2].distance_m - rec.total_distance_m).abs() < 0.2);
+        assert!(seeded[2].distance_m < 100.0, "teleport spike leaked into distance_m: {seeded:?}");
+    }
 }

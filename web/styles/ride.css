@@ -192,7 +192,9 @@
   color: var(--text);
 }
 
-.hw-tok-txt {
+.hw-tok-txt,
+.hw-stop-txt,
+.hw-route-prefix {
   display: inline-block;
 }
 
@@ -269,7 +271,7 @@
 .band-primary,
 .band-secondary {
   display: grid;
-  gap: 6px;
+  gap: 11px;
   min-width: 0;
 }
 
@@ -296,25 +298,13 @@
 
 .cell-label-row {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   justify-content: space-between;
   flex-wrap: nowrap;
   gap: 4px;
   min-height: 14px;
   height: 14px;
   min-width: 0;
-}
-
-.lcd-label {
-  font-family: var(--font-display);
-  font-stretch: condensed;
-  font-size: var(--text-2xs);
-  font-weight: 600;
-  letter-spacing: 0.09em;
-  text-transform: uppercase;
-  color: var(--hw-muted);
-  line-height: 1.2;
-  white-space: nowrap;
 }
 
 /* Borderless Quiet-Dark HUD Status Token (hidden when nominal live) */
@@ -545,12 +535,16 @@
 
 .hw-route-title {
   display: inline-flex;
-  align-items: center;
+  align-items: baseline;
   gap: 3px;
   flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
+}
+
+.hw-route-prefix {
+  flex: 0 0 auto;
 }
 
 .route-name-link {
@@ -587,15 +581,12 @@
   min-height: 0;
   height: auto;
   border: 0;
-  padding: 2px 5px;
-  margin: 0;
+  padding: 3px 5px;
+  margin: -3px 0;
   border-radius: 3px;
   background: rgba(239, 68, 68, 0.18);
   color: var(--red-text);
   font-family: var(--hw-font);
-  font-size: var(--t-tag);
-  font-weight: 700;
-  letter-spacing: 0.04em;
   line-height: 1;
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
@@ -704,7 +695,7 @@ gtb-ride-minimap {
   font-size: var(--text-2xs);
   line-height: 1.25;
   pointer-events: none;
-  max-width: calc(100% - 16px);
+  max-width: calc(100% - 54px);
 }
 
 .head-unit-lcd .minimap-attribution {
@@ -714,6 +705,56 @@ gtb-ride-minimap {
 
 .lcd-page-map .minimap-attribution {
   bottom: 52px;
+}
+
+.minimap-zoom-controls {
+  position: absolute;
+  right: 8px;
+  bottom: 8px;
+  z-index: 6;
+  display: grid;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--scrim-dark);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+
+.lcd-page-map .minimap-zoom-controls {
+  bottom: 52px;
+}
+
+.minimap-zoom-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out),
+    opacity var(--dur-fast) var(--ease-out);
+}
+
+.minimap-zoom-btn + .minimap-zoom-btn {
+  border-top: 1px solid var(--lcd-divider);
+}
+
+.minimap-zoom-btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+}
+
+.minimap-zoom-btn:active:not(:disabled) {
+  background: var(--bezel-btn-active-bg);
+}
+
+.minimap-zoom-btn:disabled {
+  color: var(--hw-muted);
+  opacity: 0.45;
+  cursor: default;
 }
 
 .lcd-side-map {
@@ -748,11 +789,23 @@ gtb-ride-minimap {
   box-shadow: inset 0 2px 8px rgba(0, 0, 0, 0.62);
 }
 
-.minimap-maplibre-host,
-.minimap-svg-fallback {
+.minimap-maplibre-host {
   display: block;
   width: 100%;
   height: 100%;
+}
+
+.map-webgl-notice {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  padding: var(--space-4);
+  text-align: center;
+  color: var(--text-secondary);
+  font-size: var(--text-sm);
+  background: var(--surface-lcd);
 }
 
 .minimap-chevron {
@@ -1248,32 +1301,18 @@ gtb-ride-minimap {
 }
 
 .bezel-hud-rail {
+  --seg-track-bg: var(--track-bg);
+  --seg-font: var(--hw-font);
+  --seg-font-size: var(--t-tag);
+  --seg-font-weight: 700;
+  --seg-tracking: 0.04em;
+  --seg-muted: var(--hw-muted);
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
   padding-top: 6px;
   border-top: 1px solid rgba(255, 255, 255, 0.07);
-}
-
-.bezel-hud-rail .seg-control {
-  background: var(--track-bg);
-  border-color: var(--border);
-  padding: 2px;
-  border-radius: 6px;
-}
-
-.bezel-hud-rail .seg-btn {
-  min-height: 26px;
-  font-family: var(--hw-font);
-  font-size: var(--t-tag);
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  color: var(--hw-muted);
-}
-
-.bezel-hud-rail .seg-btn[aria-pressed="true"] {
-  color: var(--text);
 }
 
 .switch-group-label {
@@ -1439,6 +1478,11 @@ gtb-ride-minimap {
   .bezel-btn {
     min-height: 44px;
   }
+
+  .minimap-zoom-btn {
+    width: 34px;
+    height: 34px;
+  }
 }
 
 @media (max-width: 640px) {
@@ -1509,9 +1553,14 @@ gtb-ride-minimap {
     padding-top: 6px;
   }
 
-  .bezel-hud-rail .seg-control {
+  .bezel-hud-rail > gtb-segmented {
     flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  .bezel-hud-rail .seg-control {
     display: grid;
+    width: 100%;
   }
 
   .bezel-hud-rail .seg-btn {
@@ -1578,6 +1627,7 @@ gtb-ride-minimap {
   .led-bar,
   .hud-token,
   .hud-route-stop,
+  .minimap-zoom-btn,
   .bike-radio-card,
   .bike-radio-dot {
     transition: none;

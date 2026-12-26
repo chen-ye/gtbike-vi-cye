@@ -21,13 +21,10 @@
   --text-secondary: #cbd5e1;
   --muted: #94a3b8;
   --hw-muted: #7c8ba1;
-  --label: #94a3b8;
-  --dim: #94a3b8;
 
   /* Quiet-Dark Hardware Interactive Tokens */
   --key-primary-bg: #e6edf3;
   --key-primary-hover: #f8fafc;
-  --key-primary-text: #0b0f15;
   --btn-bg: #1b2028;
   --btn-hover: #222834;
   --btn-active: #13171e;
@@ -66,8 +63,14 @@
   --danger-armed-border-hover: #f87171;
   --border-bezel: #2f3848;
   --border-sep: #2e3746;
+  --hairline: rgba(255, 255, 255, 0.075);
+  --border-glass: rgba(255, 255, 255, 0.1);
+  --border-glass-hover: rgba(255, 255, 255, 0.22);
+  --tint-hover: rgba(255, 255, 255, 0.04);
+  --tint-active: rgba(255, 255, 255, 0.08);
   --card-glass: rgba(16, 20, 27, 0.92);
   --scrim-dark: rgba(10, 14, 20, 0.82);
+  --shadow-float: inset 0 1px 0 var(--bevel-top), 0 12px 30px var(--scrim-dark);
   --day-card-glass: rgba(244, 241, 234, 0.94);
   --day-card-border: rgba(15, 23, 42, 0.16);
   --day-card-ink: #1e293b;
@@ -89,6 +92,7 @@
   /* Semantic-Only Telemetry Accents (matched to crates/plugin/src/charts.rs + hud.rs) */
   --sky: #38bdf8;
   --sky-text: #7dd3fc;
+  --sky-subtle: rgba(56, 189, 248, 0.1);
   --sky-soft: rgba(56, 189, 248, 0.14);
   --sky-border: rgba(56, 189, 248, 0.42);
   --green: #22c55e;
@@ -109,7 +113,9 @@
   --qr-ink: #000000;
 
   /* 4px spacing scale */
+  --space-0-5: 2px;
   --space-1: 4px;
+  --space-1-5: 6px;
   --space-2: 8px;
   --space-3: 12px;
   --space-4: 16px;
@@ -121,6 +127,7 @@
   --radius-bezel: 14px;
   --radius: 10px;
   --radius-sm: 7px;
+  --radius-xs: 5px;
   --radius-pill: 999px;
 
   /* Fixed rem type scale */
@@ -129,9 +136,13 @@
   --text-sm: 0.8125rem;
   --text-base: 0.9375rem;
   --text-md: 1rem;
-  --text-lg: 1.375rem;
-  --text-xl: 1.875rem;
-  --text-hero: 2.5rem;
+  --text-title: 1.25rem;
+
+  /* Tracking & Leading */
+  --tracking-ui: 0.05em;
+  --tracking-kicker: 0.08em;
+  --leading-tight: 1.2;
+  --leading-ui: 1.35;
 
   /* Typography */
   --font-display: "Bahnschrift", "DIN Alternate", "Barlow Condensed", "Segoe UI", system-ui,
@@ -144,15 +155,17 @@
   --dur-fast: 130ms;
   --dur-med: 190ms;
 
-  /* Control height */
+  /* Control heights & misc surfaces */
   --track-bg: #141820;
   --slate-muted: #64748b;
   --red-pale: #fecaca;
-  --menu-btn-hover-bg: #18202c;
   --surface-grad-top: #191e27;
   --input-border: #2b3545;
   --sheet-bg: #10141b;
+  --control-h-xs: 24px;
+  --control-h-sm: 28px;
   --control-h: 34px;
+  --control-h-touch: 44px;
 }
 
 @media (max-width: 640px), (pointer: coarse) {

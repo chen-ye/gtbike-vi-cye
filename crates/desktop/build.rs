@@ -117,6 +117,7 @@ fn collect_dir(
             {
                 continue;
             }
+            println!("cargo:rerun-if-changed={}", path.display());
             collect_dir(web_root, &path, skip_dev_node_dirs, is_maplibre, out);
         } else if path.is_file() {
             if should_skip_file(name, is_maplibre) {

@@ -30,7 +30,7 @@ const PROJECTION_MIN_WINDOW_VERTS: usize = 8;
 const PROJECTION_BACK_WINDOW_M: f64 = MAX_LOOKAHEAD_RADIUS_M as f64 + 40.0;
 const WP_EXACT_MATCH_TOL_M: f64 = 1e-3;
 pub const UPCOMING_WINDOW_M: f64 = 2000.0;
-pub const UPCOMING_STEP_M: f64 = 50.0;
+pub const UPCOMING_STEP_M: f64 = 25.0;
 
 #[inline]
 fn now_unix_s() -> u64 {
@@ -275,6 +275,7 @@ pub struct ActiveRouteSummary {
     pub finished: bool,
     pub profile_samples: Vec<u8>,
     pub upcoming_step_m: u16,
+    pub upcoming_origin_m: f32,
     pub upcoming_elev_m: Vec<f32>,
 }
 
@@ -611,11 +612,11 @@ impl ActiveRouteRunner {
         }
     }
 
-    pub fn effective_upcoming_elevation(&self) -> (u16, Vec<f32>) {
+    pub fn effective_upcoming_elevation(&self) -> (u16, f32, Vec<f32>) {
         if self.finished || self.geom_points.len() < 2 {
-            return (0, Vec::new());
+            return (0, 0.0, Vec::new());
         }
-        let samples = sample_upcoming_elevation_with_cum_dist(
+        let (origin_m, samples) = sample_upcoming_elevation_with_cum_dist(
             &self.geom_points,
             &self.geom_cum_dist,
             self.distance_done_m as f64,
@@ -624,9 +625,9 @@ impl ActiveRouteRunner {
             self.loop_route,
         );
         if samples.len() >= 2 {
-            (UPCOMING_STEP_M as u16, samples)
+            (UPCOMING_STEP_M as u16, origin_m, samples)
         } else {
-            (0, Vec::new())
+            (0, 0.0, Vec::new())
         }
     }
 
@@ -764,7 +765,8 @@ impl ActiveRouteRunner {
         }
         let idx = self.current_index.min(wps.len() - 1);
         let wp = wps[idx];
-        let (upcoming_step_m, upcoming_elev_m) = self.effective_upcoming_elevation();
+        let (upcoming_step_m, upcoming_origin_m, upcoming_elev_m) =
+            self.effective_upcoming_elevation();
         let upcoming_elev_dm = upcoming_elev_m
             .into_iter()
             .map(|z_m| {
@@ -790,12 +792,14 @@ impl ActiveRouteRunner {
             total_distance_m: self.total_distance_m(),
             profile_samples: self.effective_profile_samples(),
             upcoming_step_m,
+            upcoming_origin_m,
             upcoming_elev_dm,
         }
     }
 
     pub fn to_ui_summary(&self) -> ActiveRouteSummary {
-        let (upcoming_step_m, upcoming_elev_m) = self.effective_upcoming_elevation();
+        let (upcoming_step_m, upcoming_origin_m, upcoming_elev_m) =
+            self.effective_upcoming_elevation();
         ActiveRouteSummary {
             id: self.route.id.clone(),
             name: self.route.name.clone(),
@@ -810,6 +814,7 @@ impl ActiveRouteRunner {
             finished: self.finished,
             profile_samples: self.effective_profile_samples(),
             upcoming_step_m,
+            upcoming_origin_m,
             upcoming_elev_m,
         }
     }
@@ -1923,14 +1928,16 @@ mod tests {
         ];
         route.total_distance_m = compute_path_stats(&route.geometry).0;
 
-        // Forward non-loop: starts at z=0, climbs toward z=30.
+        // Forward non-loop: starts at z=0, climbs toward z=30 on 25 m world-anchored stations.
         let fwd = ActiveRouteRunner::new(route.clone(), Some(false), Some(false));
         let fwd_ui = fwd.to_ui_summary();
         let fwd_pkt = fwd.to_protocol_target();
-        assert_eq!(fwd_ui.upcoming_step_m, 50);
-        assert_eq!(fwd_pkt.upcoming_step_m, 50);
+        assert_eq!(fwd_ui.upcoming_step_m, 25);
+        assert_eq!(fwd_pkt.upcoming_step_m, 25);
+        assert_eq!(fwd_ui.upcoming_origin_m, 0.0);
+        assert_eq!(fwd_pkt.upcoming_origin_m, 0.0);
         assert_eq!(fwd_ui.upcoming_elev_m.len(), fwd_pkt.upcoming_elev_dm.len());
-        assert!(fwd_ui.upcoming_elev_m.len() >= 6);
+        assert!(fwd_ui.upcoming_elev_m.len() >= 13);
         assert!((fwd_ui.upcoming_elev_m[0] - 0.0).abs() < 1e-3);
         assert!((*fwd_ui.upcoming_elev_m.last().unwrap() - 30.0).abs() < 1e-3);
         assert_eq!(fwd_pkt.upcoming_elev_dm[0], 0);
@@ -1940,24 +1947,29 @@ mod tests {
         let rev = ActiveRouteRunner::new(route.clone(), Some(false), Some(true));
         let rev_ui = rev.to_ui_summary();
         let rev_pkt = rev.to_protocol_target();
-        assert_eq!(rev_ui.upcoming_step_m, 50);
-        assert_eq!(rev_pkt.upcoming_step_m, 50);
+        assert_eq!(rev_ui.upcoming_step_m, 25);
+        assert_eq!(rev_pkt.upcoming_step_m, 25);
+        assert_eq!(rev_ui.upcoming_origin_m, 0.0);
+        assert_eq!(rev_pkt.upcoming_origin_m, 0.0);
         assert!((rev_ui.upcoming_elev_m[0] - 30.0).abs() < 1e-3);
         assert!((*rev_ui.upcoming_elev_m.last().unwrap() - 0.0).abs() < 1e-3);
         assert_eq!(rev_pkt.upcoming_elev_dm[0], 300);
         assert_eq!(*rev_pkt.upcoming_elev_dm.last().unwrap(), 0);
 
-        // Looping route fills full 2 km window (41 samples at 50 m step) and wraps across start.
+        // Looping route fills full 2 km window at 25 m step and wraps phase-locked across start.
         let mut lp = ActiveRouteRunner::new(route.clone(), Some(true), Some(false));
         lp.distance_done_m = lp.route.total_distance_m - 50.0;
         let lp_ui = lp.to_ui_summary();
         let lp_pkt = lp.to_protocol_target();
-        assert_eq!(lp_ui.upcoming_step_m, 50);
-        assert_eq!(lp_ui.upcoming_elev_m.len(), 41);
-        assert_eq!(lp_pkt.upcoming_elev_dm.len(), 41);
+        assert_eq!(lp_ui.upcoming_step_m, 25);
+        assert!(lp_ui.upcoming_origin_m <= 0.0 && lp_ui.upcoming_origin_m > -25.0);
+        assert_eq!(lp_ui.upcoming_origin_m, lp_pkt.upcoming_origin_m);
+        assert!(lp_ui.upcoming_elev_m.len() >= 81);
+        assert_eq!(lp_ui.upcoming_elev_m.len(), lp_pkt.upcoming_elev_dm.len());
         assert!(lp_ui.upcoming_elev_m[0] > 24.0 && lp_ui.upcoming_elev_m[0] < 26.0);
-        assert!(lp_ui.upcoming_elev_m[1] < 0.5, "loop wrap should hit start near Z=0, got {}", lp_ui.upcoming_elev_m[1]);
-        assert!(lp_ui.upcoming_elev_m[2] > 4.0 && lp_ui.upcoming_elev_m[2] < 6.0);
+        assert!(lp_ui.upcoming_elev_m[1] > 26.5 && lp_ui.upcoming_elev_m[1] < 28.5);
+        assert!(lp_ui.upcoming_elev_m[2] > 29.0 && lp_ui.upcoming_elev_m[2] <= 30.0);
+        assert!(lp_ui.upcoming_elev_m[3] > 1.5 && lp_ui.upcoming_elev_m[3] < 3.5);
 
         // Finished route clears upcoming elevation cleanly.
         let mut fin = ActiveRouteRunner::new(route, Some(false), Some(false));
@@ -1965,8 +1977,10 @@ mod tests {
         let fin_ui = fin.to_ui_summary();
         let fin_pkt = fin.to_protocol_target();
         assert_eq!(fin_ui.upcoming_step_m, 0);
+        assert_eq!(fin_ui.upcoming_origin_m, 0.0);
         assert!(fin_ui.upcoming_elev_m.is_empty());
         assert_eq!(fin_pkt.upcoming_step_m, 0);
+        assert_eq!(fin_pkt.upcoming_origin_m, 0.0);
         assert!(fin_pkt.upcoming_elev_dm.is_empty());
     }
 
@@ -2169,6 +2183,11 @@ mod tests {
             "fixture must have significant chord loss: geom={geom_total:.2} wp={wp_chord_len:.2}"
         );
 
+        let interp_now = |step_m: u16, origin_m: f32, elev: &[f32]| -> f32 {
+            let t = (-origin_m / f32::from(step_m)).clamp(0.0, 1.0);
+            elev[0] + (elev[1] - elev[0]) * t
+        };
+
         // Forward: Start at wp[0] and update at wp[0] must stay at distance 0 with exact Z.
         let mut fwd = ActiveRouteRunner::new_with_start_mode(
             route.clone(),
@@ -2179,8 +2198,8 @@ mod tests {
         );
         assert_eq!(fwd.distance_done_m, 0.0);
         assert!(((fwd.distance_done_m + fwd.distance_remaining_m) as f64 - geom_total).abs() < 1e-2);
-        let (_, start_elev) = fwd.effective_upcoming_elevation();
-        assert!((start_elev[0] - route.geometry[0].z).abs() < 0.15);
+        let (start_step, start_origin, start_elev) = fwd.effective_upcoming_elevation();
+        assert!((interp_now(start_step, start_origin, &start_elev) - route.geometry[0].z).abs() < 0.15);
 
         fwd.update(route.geometry[0].x, route.geometry[0].y, 0.0);
         assert!(
@@ -2189,11 +2208,11 @@ mod tests {
             fwd.distance_done_m
         );
         assert!(((fwd.distance_done_m + fwd.distance_remaining_m) as f64 - geom_total).abs() < 1e-2);
-        let (_, tick1_elev) = fwd.effective_upcoming_elevation();
+        let (t1_step, t1_origin, tick1_elev) = fwd.effective_upcoming_elevation();
         assert!(
-            (tick1_elev[0] - route.geometry[0].z).abs() < 0.15,
+            (interp_now(t1_step, t1_origin, &tick1_elev) - route.geometry[0].z).abs() < 0.15,
             "NOW elev cliff at wp[0]: {} vs {}",
-            tick1_elev[0],
+            interp_now(t1_step, t1_origin, &tick1_elev),
             route.geometry[0].z
         );
 
@@ -2216,11 +2235,11 @@ mod tests {
             fwd.distance_done_m,
             cum[mid_idx]
         );
-        let (_, mid_elev) = fwd.effective_upcoming_elevation();
+        let (mid_step, mid_origin, mid_elev) = fwd.effective_upcoming_elevation();
         assert!(
-            (mid_elev[0] - mid_pt.z).abs() < 0.15,
+            (interp_now(mid_step, mid_origin, &mid_elev) - mid_pt.z).abs() < 0.25,
             "NOW elev cliff at midpoint: {} vs {}",
-            mid_elev[0],
+            interp_now(mid_step, mid_origin, &mid_elev),
             mid_pt.z
         );
 
@@ -2242,8 +2261,8 @@ mod tests {
         let restored = ActiveRouteRunner::restore(route.clone(), restore_wp, restore_wp, false, false);
         let restored_wp = route.waypoints[restore_wp];
         assert!(((restored.distance_done_m + restored.distance_remaining_m) as f64 - geom_total).abs() < 1e-2);
-        let (_, rest_elev) = restored.effective_upcoming_elevation();
-        assert!((rest_elev[0] - restored_wp.z).abs() < 0.15);
+        let (rest_step, rest_origin, rest_elev) = restored.effective_upcoming_elevation();
+        assert!((interp_now(rest_step, rest_origin, &rest_elev) - restored_wp.z).abs() < 0.25);
 
         // Reverse: wp[0] is geometry.last(), zero jump and exact Z at start and midpoint.
         let mut rev = ActiveRouteRunner::new_with_start_mode(
@@ -2258,19 +2277,19 @@ mod tests {
         rev.update(last_pt.x, last_pt.y, 0.0);
         assert!(rev.distance_done_m.abs() < 1e-2);
         assert!(((rev.distance_done_m + rev.distance_remaining_m) as f64 - geom_total).abs() < 1e-2);
-        let (_, rev_start_elev) = rev.effective_upcoming_elevation();
-        assert!((rev_start_elev[0] - last_pt.z).abs() < 0.15);
+        let (rs_step, rs_origin, rev_start_elev) = rev.effective_upcoming_elevation();
+        assert!((interp_now(rs_step, rs_origin, &rev_start_elev) - last_pt.z).abs() < 0.15);
 
         for &p in route.geometry.iter().rev().skip(1).take(mid_idx) {
             rev.update(p.x, p.y, 20.0);
         }
         let rev_mid_pt = route.geometry[route.geometry.len() - 1 - mid_idx];
         assert!(((rev.distance_done_m + rev.distance_remaining_m) as f64 - geom_total).abs() < 1e-2);
-        let (_, rev_mid_elev) = rev.effective_upcoming_elevation();
+        let (rm_step, rm_origin, rev_mid_elev) = rev.effective_upcoming_elevation();
         assert!(
-            (rev_mid_elev[0] - rev_mid_pt.z).abs() < 0.15,
+            (interp_now(rm_step, rm_origin, &rev_mid_elev) - rev_mid_pt.z).abs() < 0.25,
             "reverse NOW elev cliff at midpoint: {} vs {}",
-            rev_mid_elev[0],
+            interp_now(rm_step, rm_origin, &rev_mid_elev),
             rev_mid_pt.z
         );
     }
@@ -2337,11 +2356,12 @@ mod tests {
                 runner.visited_count
             );
             prev_done = runner.distance_done_m;
-            let (_, elev) = runner.effective_upcoming_elevation();
+            let (step_m, origin_m, elev) = runner.effective_upcoming_elevation();
+            let t = (-origin_m / f32::from(step_m)).clamp(0.0, 1.0);
+            let now_elev = elev[0] + (elev[1] - elev[0]) * t;
             assert!(
-                (elev[0] - p.z).abs() < 0.15,
-                "elev mismatch at step={step} idx={idx}: {} vs {} (done={:.2}, total={geom_total:.2})",
-                elev[0],
+                (now_elev - p.z).abs() < 0.2,
+                "elev mismatch at step={step} idx={idx}: {now_elev} vs {} (done={:.2}, total={geom_total:.2})",
                 p.z,
                 runner.distance_done_m
             );

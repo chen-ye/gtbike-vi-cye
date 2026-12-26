@@ -15,13 +15,389 @@ import {
 
 /** 5-minute rolling window at 0.5 Hz (2 s cadence from bridge `MAX_HISTORY_POINTS = 150`). */
 const POWER_WINDOW_SLOTS = 150;
-/** 2-minute recent past window on split upcoming terrain chart at 0.5 Hz. */
-const PAST_SPLIT_SLOTS = 60;
+const UPCOMING_WINDOW_M = 2000;
+const ELEV_W = 420;
+const ELEV_H = 96;
+const ELEV_PAD_TOP = 28;
+const ELEV_PAD_BOT = 6;
+const ELEV_PAD_LEFT = 4;
+const ELEV_PAD_RIGHT = 7;
+
+export const ELEV_MIN_SPAN_M = 20.0;
+export const ELEV_SNAP_M = 5.0;
+export const ELEV_INIT_HEADROOM = 1.35;
+export const ELEV_EXPAND_HEADROOM = 1.2;
+export const ELEV_EXPAND_MARGIN_FRAC = 0.08;
+export const ELEV_SHRINK_RATIO = 0.45;
+export const ELEV_SHRINK_MIN_SPAN_M = 25.0;
+export const ELEV_SHRINK_SLEW = 0.12;
 
 /**
  * @typedef {import('./client.js').HistorySample} HistorySample
  * @typedef {import('./client.js').ActiveRouteSummary} ActiveRouteSummary
+ * @typedef {{ lo: number; hi: number; initialized: boolean }} ElevRangeTracker
+ * @typedef {{ lo: number; hi: number }} ElevRange
+ * @typedef {{
+ *   elevRange?: ElevRange | null;
+ *   currentDistanceM?: number;
+ *   currentElevM?: number;
+ *   currentGradePct?: number;
+ * }} SplitElevOptions
+ * @typedef {{
+ *   W: number;
+ *   H: number;
+ *   padTop: number;
+ *   padBot: number;
+ *   padLeft: number;
+ *   padRight: number;
+ *   plotH: number;
+ *   yBase: number;
+ *   nowX: number;
+ *   leftW: number;
+ *   rightW: number;
+ *   windowM: number;
+ *   pastWindowM: number;
+ *   pxPerM: number;
+ *   rawUpcomingPts: Array<{ d: number; elev: number }>;
+ *   pastRev: Array<{ db: number; dist: number; elev: number; gradePct: number }>;
+ *   dLast: number;
+ *   riderE: number;
+ *   nowGradePct: number;
+ *   stopsBeforeWindow: boolean;
+ *   hasElev: boolean;
+ *   visMinE: number;
+ *   visMaxE: number;
+ *   tagTotalM: number;
+ *   tagSpanM: number;
+ * }} SplitElevFrame
  */
+
+/** @param {number} v */
+function clamp01(v) {
+  return Math.max(0, Math.min(1, v));
+}
+
+/**
+ * @param {number} minE
+ * @param {number} maxE
+ * @param {number} headroom
+ * @returns {ElevRange}
+ */
+function snapOutwardRange(minE, maxE, headroom) {
+  const rawSpan = Math.max(0, maxE - minE);
+  const targetSpan = Math.max(ELEV_MIN_SPAN_M, rawSpan * headroom);
+  const mid = (minE + maxE) * 0.5;
+  const lo = Math.floor((mid - targetSpan * 0.5) / ELEV_SNAP_M + 1e-4) * ELEV_SNAP_M;
+  const hi = Math.ceil((mid + targetSpan * 0.5) / ELEV_SNAP_M - 1e-4) * ELEV_SNAP_M;
+  if (hi - lo < ELEV_MIN_SPAN_M) {
+    return { lo, hi: lo + ELEV_MIN_SPAN_M };
+  }
+  return { lo, hi };
+}
+
+/**
+ * Create an uninitialized hysteretic elevation Y-range tracker matching
+ * `ElevRangeTracker::new` in `crates/plugin/src/charts.rs`.
+ * @returns {ElevRangeTracker}
+ */
+export function createElevRangeTracker() {
+  return { lo: 0, hi: ELEV_MIN_SPAN_M, initialized: false };
+}
+
+/**
+ * Pure immutable step matching `ElevRangeTracker::update` in `crates/plugin/src/charts.rs`.
+ * @param {ElevRangeTracker} tracker
+ * @param {number} minE
+ * @param {number} maxE
+ * @returns {ElevRangeTracker}
+ */
+export function stepElevRangeTracker(tracker, minE, maxE) {
+  if (!Number.isFinite(minE) || !Number.isFinite(maxE)) {
+    return tracker;
+  }
+  const loIn = Math.min(minE, maxE);
+  const hiIn = Math.max(minE, maxE);
+
+  if (!tracker.initialized) {
+    const snapped = snapOutwardRange(loIn, hiIn, ELEV_INIT_HEADROOM);
+    return { lo: snapped.lo, hi: snapped.hi, initialized: true };
+  }
+
+  let lo = tracker.lo;
+  let hi = tracker.hi;
+  const curSpan = Math.max(ELEV_MIN_SPAN_M, hi - lo);
+  const margin = curSpan * ELEV_EXPAND_MARGIN_FRAC;
+
+  if (loIn < lo + margin || hiIn > hi - margin) {
+    const cand = snapOutwardRange(loIn, hiIn, ELEV_EXPAND_HEADROOM);
+    lo = Math.min(lo, cand.lo);
+    hi = Math.max(hi, cand.hi);
+  } else if (hiIn - loIn < ELEV_SHRINK_RATIO * curSpan && curSpan > ELEV_SHRINK_MIN_SPAN_M) {
+    const ideal = snapOutwardRange(loIn, hiIn, ELEV_INIT_HEADROOM);
+    lo += (ideal.lo - lo) * ELEV_SHRINK_SLEW;
+    hi += (ideal.hi - hi) * ELEV_SHRINK_SLEW;
+    if (hi - lo < ELEV_MIN_SPAN_M) {
+      const mid = (lo + hi) * 0.5;
+      lo = mid - ELEV_MIN_SPAN_M * 0.5;
+      hi = mid + ELEV_MIN_SPAN_M * 0.5;
+    }
+  }
+
+  return { lo, hi, initialized: true };
+}
+
+/**
+ * Compute world-anchored split elevation geometry, monotonic past history,
+ * clipped visible elevation bounds, and `NEXT · Δ` terrain tag stats.
+ * Returns `null` when fewer than 2 finite upcoming samples or `upcoming_step_m <= 0`.
+ * @param {HistorySample[]} samples
+ * @param {ActiveRouteSummary | null | undefined} activeRoute
+ * @param {SplitElevOptions} [opts]
+ * @returns {SplitElevFrame | null}
+ */
+export function computeSplitElevFrame(samples, activeRoute, opts = {}) {
+  const rawUpcoming = activeRoute?.upcoming_elev_m;
+  const stepM = activeRoute?.upcoming_step_m ?? 0;
+  if (
+    !activeRoute ||
+    !Array.isArray(rawUpcoming) ||
+    rawUpcoming.length < 2 ||
+    !Number.isFinite(stepM) ||
+    stepM <= 0
+  ) {
+    return null;
+  }
+
+  const rawOrigin = activeRoute.upcoming_origin_m;
+  const originM =
+    typeof rawOrigin === 'number' && Number.isFinite(rawOrigin)
+      ? Math.max(-stepM, Math.min(0, rawOrigin))
+      : 0;
+  const remRaw = activeRoute.distance_remaining_m;
+  const remClamp =
+    !activeRoute.loop_route && typeof remRaw === 'number' && Number.isFinite(remRaw) && remRaw >= 0
+      ? remRaw
+      : null;
+
+  const upLen = rawUpcoming.length;
+  /** @type {Array<{ d: number; elev: number }>} */
+  const rawUpcomingPts = [];
+  for (let i = 0; i < upLen; i += 1) {
+    const e = rawUpcoming[i];
+    if (!Number.isFinite(e)) continue;
+    let d = originM + i * stepM;
+    if (i + 1 === upLen && remClamp !== null) {
+      d = Math.min(d, remClamp);
+    }
+    rawUpcomingPts.push({ d, elev: e });
+  }
+  if (rawUpcomingPts.length < 2) {
+    return null;
+  }
+
+  const windowM = UPCOMING_WINDOW_M;
+  const W = ELEV_W;
+  const H = ELEV_H;
+  const padTop = ELEV_PAD_TOP;
+  const padBot = ELEV_PAD_BOT;
+  const padLeft = ELEV_PAD_LEFT;
+  const padRight = ELEV_PAD_RIGHT;
+  const plotH = H - padTop - padBot;
+  const yBase = H - padBot;
+  const nowX = Math.round(padLeft + 0.4 * (W - padLeft - padRight));
+  const leftW = nowX - padLeft;
+  const rightW = W - padRight - nowX;
+  const pxPerM = rightW / windowM;
+  const pastWindowM = windowM * (leftW / rightW);
+
+  const dLast = rawUpcomingPts[rawUpcomingPts.length - 1].d;
+  let riderE = rawUpcomingPts[0].elev;
+  let nowGradePct = 0;
+  let matchedNow = false;
+  let matchedNowGrade = false;
+  for (let i = 0; i < rawUpcomingPts.length - 1; i += 1) {
+    const p0 = rawUpcomingPts[i];
+    const p1 = rawUpcomingPts[i + 1];
+    if (p1.d > p0.d) {
+      if (!matchedNow && p0.d <= 0 && p1.d >= 0) {
+        const span = p1.d - p0.d;
+        const t = clamp01(-p0.d / span);
+        riderE = p0.elev + (p1.elev - p0.elev) * t;
+        nowGradePct = ((p1.elev - p0.elev) / span) * 100;
+        matchedNow = true;
+      }
+      if (!matchedNowGrade && p0.d <= 0 && p1.d > 0) {
+        nowGradePct = ((p1.elev - p0.elev) / (p1.d - p0.d)) * 100;
+        matchedNowGrade = true;
+      }
+    }
+    if (matchedNow && matchedNowGrade) break;
+  }
+  if (!matchedNow && dLast < 0) {
+    riderE = rawUpcomingPts[rawUpcomingPts.length - 1].elev;
+  } else if (!matchedNow && rawUpcomingPts[1].d > rawUpcomingPts[0].d) {
+    nowGradePct =
+      ((rawUpcomingPts[1].elev - rawUpcomingPts[0].elev) /
+        (rawUpcomingPts[1].d - rawUpcomingPts[0].d)) *
+      100;
+  }
+
+  let curDist = 0;
+  if (
+    typeof opts.currentDistanceM === 'number' &&
+    Number.isFinite(opts.currentDistanceM) &&
+    opts.currentDistanceM >= 0
+  ) {
+    curDist = opts.currentDistanceM;
+  } else {
+    for (let i = samples.length - 1; i >= 0; i -= 1) {
+      const d = samples[i].distance_m;
+      if (typeof d === 'number' && Number.isFinite(d) && d >= 0) {
+        curDist = d;
+        break;
+      }
+    }
+  }
+
+  // Gather monotonic recent history backward from NOW up to one sample past `pastWindowM`.
+  /** @type {Array<{ db: number; dist: number; elev: number; gradePct: number }>} */
+  const pastRev = [];
+  /** @type {number | null} */
+  let olderDist = null;
+  for (let i = samples.length - 1; i >= 0; i -= 1) {
+    const s = samples[i];
+    if (
+      typeof s.distance_m !== 'number' ||
+      !Number.isFinite(s.distance_m) ||
+      !Number.isFinite(s.elev_m)
+    ) {
+      continue;
+    }
+    const d = Math.max(0, s.distance_m);
+    if (d > curDist + 1.0) {
+      break;
+    }
+    if (olderDist !== null && d > olderDist + 1e-3) {
+      break;
+    }
+    const db = Math.max(0, curDist - d);
+    pastRev.push({
+      db,
+      dist: d,
+      elev: s.elev_m,
+      gradePct: Number.isFinite(s.grade_pct) ? s.grade_pct : 0,
+    });
+    olderDist = d;
+    if (db > pastWindowM) {
+      break;
+    }
+  }
+  pastRev.reverse();
+
+  // Append live (currentDistanceM, currentElevM) at NOW_X so there is zero 2 s lag.
+  // Preserves truthful absolute pos_z (never shifts to hide elevation mismatch vs route).
+  if (typeof opts.currentElevM === 'number' && Number.isFinite(opts.currentElevM)) {
+    const lastPast = pastRev.at(-1);
+    const liveGrade =
+      typeof opts.currentGradePct === 'number' && Number.isFinite(opts.currentGradePct)
+        ? opts.currentGradePct
+        : (lastPast?.gradePct ?? nowGradePct);
+    if (!lastPast || curDist > lastPast.dist + 1e-3) {
+      pastRev.push({ db: 0, dist: curDist, elev: opts.currentElevM, gradePct: liveGrade });
+    } else if (Math.abs(curDist - lastPast.dist) <= 1e-3) {
+      lastPast.elev = opts.currentElevM;
+      lastPast.gradePct = liveGrade;
+    }
+  }
+
+  // Strictly visible elevations across [-pastWindowM, min(windowM, dLast)].
+  let visMinE = Number.POSITIVE_INFINITY;
+  let visMaxE = Number.NEGATIVE_INFINITY;
+  /** @param {number} e */
+  const includeVis = (e) => {
+    if (!Number.isFinite(e)) return;
+    if (e < visMinE) visMinE = e;
+    if (e > visMaxE) visMaxE = e;
+  };
+  for (let i = 0; i < pastRev.length; i += 1) {
+    if (pastRev[i].db <= pastWindowM) {
+      includeVis(pastRev[i].elev);
+    }
+    if (i + 1 < pastRev.length && pastRev[i].db > pastWindowM && pastRev[i + 1].db < pastWindowM) {
+      const span = pastRev[i].db - pastRev[i + 1].db;
+      if (span > 1e-6) {
+        const t = clamp01((pastRev[i].db - pastWindowM) / span);
+        includeVis(pastRev[i].elev + (pastRev[i + 1].elev - pastRev[i].elev) * t);
+      }
+    }
+  }
+  includeVis(riderE);
+  for (let i = 0; i < rawUpcomingPts.length - 1; i += 1) {
+    const p0 = rawUpcomingPts[i];
+    const p1 = rawUpcomingPts[i + 1];
+    if (p1.d <= 0 || p0.d >= windowM || p1.d <= p0.d) continue;
+    const span = p1.d - p0.d;
+    const ce0 = p0.d < 0 ? p0.elev + (p1.elev - p0.elev) * clamp01(-p0.d / span) : p0.elev;
+    const ce1 =
+      p1.d > windowM ? p0.elev + (p1.elev - p0.elev) * clamp01((windowM - p0.d) / span) : p1.elev;
+    includeVis(ce0);
+    includeVis(ce1);
+  }
+
+  // Upcoming terrain tag Δ matching `format_upcoming_terrain_tag` in `crates/plugin/src/hud.rs`.
+  const tagTotalM = Math.max(0, Math.min(dLast, windowM));
+  let tagMinE = Number.POSITIVE_INFINITY;
+  let tagMaxE = Number.NEGATIVE_INFINITY;
+  if (Number.isFinite(tagTotalM) && tagTotalM > 0) {
+    for (let i = 0; i < rawUpcomingPts.length - 1; i += 1) {
+      const p0 = rawUpcomingPts[i];
+      const p1 = rawUpcomingPts[i + 1];
+      if (p1.d <= 0 || p0.d >= tagTotalM || p1.d <= p0.d) continue;
+      const span = p1.d - p0.d;
+      const ce0 = p0.d < 0 ? p0.elev + (p1.elev - p0.elev) * clamp01(-p0.d / span) : p0.elev;
+      const ce1 =
+        p1.d > tagTotalM
+          ? p0.elev + (p1.elev - p0.elev) * clamp01((tagTotalM - p0.d) / span)
+          : p1.elev;
+      if (ce0 < tagMinE) tagMinE = ce0;
+      if (ce1 < tagMinE) tagMinE = ce1;
+      if (ce0 > tagMaxE) tagMaxE = ce0;
+      if (ce1 > tagMaxE) tagMaxE = ce1;
+    }
+  }
+  const tagSpanM =
+    Number.isFinite(tagMinE) && Number.isFinite(tagMaxE) ? Math.max(0, tagMaxE - tagMinE) : 0;
+  const stopsBeforeWindow = !activeRoute.loop_route && dLast >= 0 && dLast < windowM - 1;
+  const hasElev = Number.isFinite(visMinE) && Number.isFinite(visMaxE);
+
+  return {
+    W,
+    H,
+    padTop,
+    padBot,
+    padLeft,
+    padRight,
+    plotH,
+    yBase,
+    nowX,
+    leftW,
+    rightW,
+    windowM,
+    pastWindowM,
+    pxPerM,
+    rawUpcomingPts,
+    pastRev,
+    dLast,
+    riderE,
+    nowGradePct,
+    stopsBeforeWindow,
+    hasElev,
+    visMinE,
+    visMaxE,
+    tagTotalM,
+    tagSpanM,
+  };
+}
 
 /**
  * Inline SVG 5-minute Power + HR chart mirroring `crates/plugin/src/charts.rs`.
@@ -213,171 +589,172 @@ export function renderPowerHrChart(samples, ftpW) {
 /**
  * Inline SVG Elevation + Grade profile.
  * When an active route supplies `upcoming_elev_m` + `upcoming_step_m`, splits at `NOW_X`
- * (40% recent ridden history on the left, 60% upcoming 2 km terrain on the right) using one
- * shared Y elevation range so there is zero jump at `NOW_X`.
+ * (40% recent ridden history plotted by distance behind `NOW`, 60% world-anchored upcoming
+ * 2 km terrain at identical `px/m` scale) using a shared hysteretic Y elevation range.
  * Otherwise renders the classic 5-minute past profile mirroring `crates/plugin/src/charts.rs`.
  * @param {HistorySample[]} samples
  * @param {boolean} isImperial
  * @param {ActiveRouteSummary | null} [activeRoute]
+ * @param {SplitElevOptions} [opts]
  */
-export function renderElevGradeChart(samples, isImperial, activeRoute = null) {
-  const W = 420;
-  const H = 96;
-  const padTop = 28;
-  const padBot = 6;
-  const padLeft = 4;
-  const padRight = 7;
+export function renderElevGradeChart(samples, isImperial, activeRoute = null, opts = {}) {
+  const W = ELEV_W;
+  const H = ELEV_H;
+  const padTop = ELEV_PAD_TOP;
+  const padBot = ELEV_PAD_BOT;
+  const padLeft = ELEV_PAD_LEFT;
+  const padRight = ELEV_PAD_RIGHT;
   const plotH = H - padTop - padBot;
   const yBase = H - padBot;
   const n = samples.length;
   const elevUnit = isImperial ? 'ft' : 'm';
 
-  const rawUpcoming = activeRoute?.upcoming_elev_m;
-  const upcomingStepM = activeRoute?.upcoming_step_m ?? 0;
-  const hasUpcoming =
-    Boolean(activeRoute) &&
-    Array.isArray(rawUpcoming) &&
-    rawUpcoming.length >= 2 &&
-    Number.isFinite(upcomingStepM) &&
-    upcomingStepM > 0;
+  const frame = computeSplitElevFrame(samples, activeRoute, opts);
+  if (frame) {
+    const {
+      nowX,
+      leftW,
+      rightW,
+      windowM,
+      pastWindowM,
+      pxPerM,
+      rawUpcomingPts,
+      pastRev,
+      dLast,
+      riderE,
+      nowGradePct,
+      stopsBeforeWindow,
+      hasElev,
+      visMinE,
+      visMaxE,
+      tagTotalM,
+      tagSpanM,
+    } = frame;
 
-  if (hasUpcoming && rawUpcoming) {
-    const windowM = 2000;
-    const nowX = Math.round(padLeft + 0.4 * (W - padLeft - padRight));
-    const leftW = nowX - padLeft;
-    const rightW = W - padRight - nowX;
+    const passedRange =
+      opts.elevRange &&
+      Number.isFinite(opts.elevRange.lo) &&
+      Number.isFinite(opts.elevRange.hi) &&
+      opts.elevRange.hi > opts.elevRange.lo
+        ? opts.elevRange
+        : null;
+    const resolvedRange = passedRange
+      ? passedRange
+      : hasElev
+        ? stepElevRangeTracker(createElevRangeTracker(), visMinE, visMaxE)
+        : { lo: 0, hi: ELEV_MIN_SPAN_M };
+    const eLo = resolvedRange.lo;
+    const eSpan = Math.max(ELEV_MIN_SPAN_M, resolvedRange.hi - resolvedRange.lo);
+    /** @param {number} e */
+    const yForElev = (e) => padTop + plotH * (1 - clamp01((e - eLo) / eSpan));
 
-    /** @type {Array<{ d: number; elev: number }>} */
-    const upcomingSamples = [];
-    for (let i = 0; i < rawUpcoming.length; i += 1) {
-      const e = rawUpcoming[i];
-      if (!Number.isFinite(e)) continue;
-      const d = i * upcomingStepM;
-      if (d > windowM) {
-        const prev = upcomingSamples.at(-1);
-        if (prev && prev.d < windowM && d > prev.d) {
-          const t = (windowM - prev.d) / (d - prev.d);
-          upcomingSamples.push({ d: windowM, elev: prev.elev + (e - prev.elev) * t });
-        }
-        break;
-      }
-      upcomingSamples.push({ d, elev: e });
-    }
+    const pN = pastRev.length;
+    const isPastStub = pN === 1 || (pN >= 2 && pastRev[0].db - pastRev[pN - 1].db <= 1e-3);
+    const pastLast = pN > 0 ? pastRev[pN - 1] : null;
+    const showPastStub = Boolean(isPastStub && pastLast && pastLast.db <= pastWindowM);
+    const pastStubEndX = pastLast
+      ? Math.max(padLeft, Math.min(nowX, nowX - pastLast.db * pxPerM))
+      : nowX;
+    const pastStubStartX = Math.max(padLeft, pastStubEndX - 8);
+    const pastStubY = pastLast ? yForElev(pastLast.elev) : yBase;
+    const pastStubCol = pastLast ? gradeColor(pastLast.gradePct) : '#cbd5e1';
 
-    if (upcomingSamples.length >= 2) {
-      const pastSamples = n > PAST_SPLIT_SLOTS ? samples.slice(n - PAST_SPLIT_SLOTS) : samples;
-      const pN = pastSamples.length;
+    const pastPts = isPastStub
+      ? []
+      : pastRev.map((p) => ({
+          x: nowX - p.db * pxPerM,
+          y: yForElev(p.elev),
+        }));
+    const pastRuns = buildColoredRuns(
+      pastPts,
+      (i) => gradeColor((pastRev[i].gradePct + pastRev[i + 1].gradePct) * 0.5),
+      yBase,
+    );
 
-      let minE = Number.POSITIVE_INFINITY;
-      let maxE = Number.NEGATIVE_INFINITY;
-      for (const s of pastSamples) {
-        if (Number.isFinite(s.elev_m)) {
-          if (s.elev_m < minE) minE = s.elev_m;
-          if (s.elev_m > maxE) maxE = s.elev_m;
-        }
-      }
-      for (const u of upcomingSamples) {
-        if (u.elev < minE) minE = u.elev;
-        if (u.elev > maxE) maxE = u.elev;
-      }
+    const upcomingPts = rawUpcomingPts.map((u) => ({
+      x: nowX + (u.d / windowM) * rightW,
+      y: yForElev(u.elev),
+    }));
+    const upcomingRuns = buildColoredRuns(
+      upcomingPts,
+      (i) => {
+        const dd = rawUpcomingPts[i + 1].d - rawUpcomingPts[i].d;
+        const dz = rawUpcomingPts[i + 1].elev - rawUpcomingPts[i].elev;
+        return gradeColor(dd > 0 ? (dz / dd) * 100 : 0);
+      },
+      yBase,
+    );
 
-      const hasElev = Number.isFinite(minE) && Number.isFinite(maxE);
-      const rawSpan = hasElev ? maxE - minE : 0;
-      let eLo = -5;
-      let eHi = 5;
-      if (hasElev) {
-        if (rawSpan < 10) {
-          const mid = (minE + maxE) * 0.5;
-          eLo = mid - 5;
-          eHi = mid + 5;
-        } else {
-          const pad = rawSpan * 0.14;
-          eLo = minE - pad;
-          eHi = maxE + pad;
-        }
-      }
-      const eSpan = Math.max(10, eHi - eLo);
-      /** @param {number} e */
-      const yForElev = (e) => padTop + plotH * (1 - Math.max(0, Math.min(1, (e - eLo) / eSpan)));
+    const finishX = nowX + (dLast / windowM) * rightW;
+    const nowY = yForElev(riderE);
+    const nowCol = gradeColor(nowGradePct);
 
-      const pastStep = leftW / Math.max(1, PAST_SPLIT_SLOTS - 1);
-      /** @param {number} i */
-      const xForPastIdx = (i) => nowX - (pN - 1 - i) * pastStep;
-      /** @type {Array<{ x: number; y: number }>} */
-      const pastPts = [];
-      for (let i = 0; i < pN; i += 1) {
-        pastPts.push({ x: xForPastIdx(i), y: yForElev(pastSamples[i].elev_m) });
-      }
-      const pastRuns = buildColoredRuns(
-        pastPts,
-        (i) => gradeColor((pastSamples[i].grade_pct + pastSamples[i + 1].grade_pct) * 0.5),
-        yBase,
-      );
+    const distLabel = isImperial
+      ? `${(tagTotalM * M_TO_MI).toFixed(1)} mi`
+      : `${(tagTotalM / 1000).toFixed(1)} km`;
+    const spanVal = tagSpanM * (isImperial ? M_TO_FT : 1);
 
-      const upcomingPts = upcomingSamples.map((u) => ({
-        x: nowX + (u.d / windowM) * rightW,
-        y: yForElev(u.elev),
-      }));
-      const upcomingRuns = buildColoredRuns(
-        upcomingPts,
-        (i) => {
-          const dd = Math.max(1, upcomingSamples[i + 1].d - upcomingSamples[i].d);
-          const dz = upcomingSamples[i + 1].elev - upcomingSamples[i].elev;
-          return gradeColor((dz / dd) * 100);
-        },
-        yBase,
-      );
-
-      const upcomingEndD = upcomingSamples[upcomingSamples.length - 1].d;
-      const stopsBeforeWindow = upcomingEndD < windowM - 1;
-      const finishX = nowX + (upcomingEndD / windowM) * rightW;
-
-      const nowY = yForElev(upcomingSamples[0].elev);
-      const nowDd = Math.max(1, upcomingSamples[1].d - upcomingSamples[0].d);
-      const nowDz = upcomingSamples[1].elev - upcomingSamples[0].elev;
-      const nowCol = gradeColor((nowDz / nowDd) * 100);
-
-      const shownWindowM = Math.min(windowM, upcomingEndD);
-      const distLabel = isImperial
-        ? `${(shownWindowM * M_TO_MI).toFixed(1)} mi`
-        : `${(shownWindowM / 1000).toFixed(1)} km`;
-      const spanVal = rawSpan * (isImperial ? M_TO_FT : 1);
-
-      return html`
-        <div class="chart-well" data-testid="chart-elev-grade" data-has-upcoming="true">
-          <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Recent and upcoming 2 km elevation and slope grade profile">
-            <defs>
-              <clipPath id="elev-past-clip">
-                <rect x=${padLeft} y="0" width=${Math.max(0, nowX - padLeft)} height=${H} />
-              </clipPath>
-            </defs>
-            ${[0.25, 0.5, 0.75].map(
-              (frac) => svg`
-                <line
-                  class="chart-gridline"
-                  x1="0"
-                  y1=${(padTop + plotH * frac).toFixed(1)}
-                  x2=${W}
-                  y2=${(padTop + plotH * frac).toFixed(1)}
-                />
-              `,
-            )}
-            <g clip-path="url(#elev-past-clip)">
-              ${pastRuns.map(
-                (run) => svg`
-                  <path d=${run.areaD} fill=${run.color} fill-opacity="0.14" />
-                  <path
-                    class="chart-stroke"
-                    d=${run.lineD}
-                    fill="none"
-                    stroke=${run.color}
-                    stroke-opacity="0.55"
-                    stroke-linejoin="round"
-                    stroke-linecap="round"
-                  />
-                `,
-              )}
-            </g>
+    return html`
+      <div class="chart-well" data-testid="chart-elev-grade" data-has-upcoming="true">
+        <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Recent and upcoming 2 km elevation and slope grade profile">
+          <defs>
+            <clipPath id="elev-past-clip">
+              <rect x=${padLeft} y="0" width=${Math.max(0, leftW)} height=${H} />
+            </clipPath>
+            <clipPath id="elev-upcoming-clip">
+              <rect x=${nowX} y="0" width=${Math.max(0, rightW)} height=${H} />
+            </clipPath>
+          </defs>
+          ${[0.25, 0.5, 0.75].map(
+            (frac) => svg`
+              <line
+                class="chart-gridline"
+                x1="0"
+                y1=${(padTop + plotH * frac).toFixed(1)}
+                x2=${W}
+                y2=${(padTop + plotH * frac).toFixed(1)}
+              />
+            `,
+          )}
+          <g clip-path="url(#elev-past-clip)">
+            ${
+              showPastStub
+                ? svg`
+                    <rect
+                      x=${pastStubStartX.toFixed(1)}
+                      y=${pastStubY.toFixed(1)}
+                      width=${Math.max(0, pastStubEndX - pastStubStartX).toFixed(1)}
+                      height=${Math.max(1, yBase - pastStubY).toFixed(1)}
+                      fill=${pastStubCol}
+                      fill-opacity="0.14"
+                    />
+                    <line
+                      class="chart-stroke"
+                      x1=${pastStubStartX.toFixed(1)}
+                      y1=${pastStubY.toFixed(1)}
+                      x2=${pastStubEndX.toFixed(1)}
+                      y2=${pastStubY.toFixed(1)}
+                      stroke=${pastStubCol}
+                      stroke-opacity="0.55"
+                    />
+                  `
+                : pastRuns.map(
+                    (run) => svg`
+                      <path d=${run.areaD} fill=${run.color} fill-opacity="0.14" />
+                      <path
+                        class="chart-stroke"
+                        d=${run.lineD}
+                        fill="none"
+                        stroke=${run.color}
+                        stroke-opacity="0.55"
+                        stroke-linejoin="round"
+                        stroke-linecap="round"
+                      />
+                    `,
+                  )
+            }
+          </g>
+          <g clip-path="url(#elev-upcoming-clip)">
             ${upcomingRuns.map(
               (run) => svg`
                 <path d=${run.areaD} fill=${run.color} fill-opacity="0.28" />
@@ -391,46 +768,46 @@ export function renderElevGradeChart(samples, isImperial, activeRoute = null) {
                 />
               `,
             )}
-            ${
-              stopsBeforeWindow
-                ? svg`
-                    <line
-                      x1=${finishX.toFixed(1)}
-                      y1=${padTop}
-                      x2=${finishX.toFixed(1)}
-                      y2=${yBase}
-                      stroke="rgba(245, 158, 11, 0.58)"
-                      stroke-width="1"
-                      stroke-dasharray="3 2"
-                      vector-effect="non-scaling-stroke"
-                    />
-                  `
-                : null
-            }
-            <line
-              x1=${nowX}
-              y1=${padTop}
-              x2=${nowX}
-              y2=${yBase}
-              stroke="rgba(226, 232, 240, 0.52)"
-              stroke-width="1"
-              vector-effect="non-scaling-stroke"
-            />
-          </svg>
-          <span
-            class="chart-dot"
-            style="left: ${((nowX / W) * 100).toFixed(2)}%; top: ${((nowY / H) * 100).toFixed(2)}%; --dot-color: ${nowCol}"
-            aria-hidden="true"
-          ></span>
-          <span
-            class="chart-now-tag"
-            style="left: ${((nowX / W) * 100).toFixed(2)}%"
-            aria-hidden="true"
-          >NOW</span>
-          <span class="chart-tag chart-tag-tr" data-testid="elev-chart-upcoming">NEXT ${distLabel} · Δ ${spanVal.toFixed(0)} ${elevUnit}</span>
-        </div>
-      `;
-    }
+          </g>
+          ${
+            stopsBeforeWindow
+              ? svg`
+                  <line
+                    x1=${finishX.toFixed(1)}
+                    y1=${padTop}
+                    x2=${finishX.toFixed(1)}
+                    y2=${yBase}
+                    stroke="rgba(245, 158, 11, 0.58)"
+                    stroke-width="1"
+                    stroke-dasharray="3 2"
+                    vector-effect="non-scaling-stroke"
+                  />
+                `
+              : null
+          }
+          <line
+            x1=${nowX}
+            y1=${padTop}
+            x2=${nowX}
+            y2=${yBase}
+            stroke="rgba(226, 232, 240, 0.52)"
+            stroke-width="1"
+            vector-effect="non-scaling-stroke"
+          />
+        </svg>
+        <span
+          class="chart-dot"
+          style="left: ${((nowX / W) * 100).toFixed(2)}%; top: ${((nowY / H) * 100).toFixed(2)}%; --dot-color: ${nowCol}"
+          aria-hidden="true"
+        ></span>
+        <span
+          class="chart-now-tag"
+          style="left: ${((nowX / W) * 100).toFixed(2)}%"
+          aria-hidden="true"
+        >NOW</span>
+        <span class="chart-tag chart-tag-tr" data-testid="elev-chart-upcoming">NEXT ${distLabel} · Δ ${spanVal.toFixed(0)} ${elevUnit}</span>
+      </div>
+    `;
   }
 
   let minE = Number.POSITIVE_INFINITY;

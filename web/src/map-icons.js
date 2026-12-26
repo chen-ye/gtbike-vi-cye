@@ -339,8 +339,250 @@ export function registerRouteArrowIcons(map) {
 }
 
 /**
+ * @typedef {'interstate' | 'us' | 'state' | 'county' | 'toll'} HighwayShieldKind
+ */
+
+const SHIELD_LOGICAL_W = 22;
+const SHIELD_LOGICAL_H = 19;
+const SHIELD_CANVAS_W = SHIELD_LOGICAL_W * ICON_PIXEL_RATIO;
+const SHIELD_CANVAS_H = SHIELD_LOGICAL_H * ICON_PIXEL_RATIO;
+
+/** @type {readonly HighwayShieldKind[]} */
+export const HIGHWAY_SHIELD_KINDS = Object.freeze(['interstate', 'us', 'state', 'county', 'toll']);
+
+/**
+ * Build the MapLibre sprite ID for a highway shield family and map theme.
+ * @param {string | undefined | null} kind
+ * @param {'night' | 'day'} theme
+ * @returns {string}
+ */
+export function highwayShieldIconId(kind, theme) {
+  const k =
+    kind === 'interstate' ||
+    kind === 'us' ||
+    kind === 'state' ||
+    kind === 'county' ||
+    kind === 'toll'
+      ? kind
+      : 'state';
+  return `shield-${k}-${theme}`;
+}
+
+/**
+ * Trace the classic US Interstate shield silhouette inside `22x19` logical coordinates.
+ * @param {CanvasRenderingContext2D} ctx
+ */
+function traceInterstateShield(ctx) {
+  ctx.beginPath();
+  ctx.moveTo(3.0, 2.2);
+  ctx.quadraticCurveTo(7.0, 3.2, 11.0, 1.8);
+  ctx.quadraticCurveTo(15.0, 3.2, 19.0, 2.2);
+  ctx.bezierCurveTo(20.8, 7.0, 20.2, 13.8, 11.0, 17.6);
+  ctx.bezierCurveTo(1.8, 13.8, 1.2, 7.0, 3.0, 2.2);
+  ctx.closePath();
+}
+
+/**
+ * Trace the contoured US Route shield silhouette inside `22x19` logical coordinates.
+ * @param {CanvasRenderingContext2D} ctx
+ */
+function traceUsShield(ctx) {
+  ctx.beginPath();
+  ctx.moveTo(3.4, 2.4);
+  ctx.quadraticCurveTo(6.8, 3.3, 11.0, 2.0);
+  ctx.quadraticCurveTo(15.2, 3.3, 18.6, 2.4);
+  ctx.lineTo(20.1, 5.4);
+  ctx.bezierCurveTo(18.6, 6.8, 20.6, 9.8, 19.8, 12.8);
+  ctx.bezierCurveTo(19.0, 15.4, 15.2, 15.9, 11.0, 17.7);
+  ctx.bezierCurveTo(6.8, 15.9, 3.0, 15.4, 2.2, 12.8);
+  ctx.bezierCurveTo(1.4, 9.8, 3.4, 6.8, 1.9, 5.4);
+  ctx.closePath();
+}
+
+/**
+ * Trace the classic flat-top pentagon county marker inside `22x19` logical coordinates.
+ * @param {CanvasRenderingContext2D} ctx
+ */
+function traceCountyShield(ctx) {
+  ctx.beginPath();
+  ctx.moveTo(3.8, 2.0);
+  ctx.lineTo(18.2, 2.0);
+  ctx.quadraticCurveTo(19.6, 2.0, 19.8, 3.4);
+  ctx.lineTo(18.1, 12.4);
+  ctx.quadraticCurveTo(17.9, 13.5, 16.8, 14.2);
+  ctx.lineTo(11.4, 17.3);
+  ctx.quadraticCurveTo(11.0, 17.6, 10.6, 17.3);
+  ctx.lineTo(5.2, 14.2);
+  ctx.quadraticCurveTo(4.1, 13.5, 3.9, 12.4);
+  ctx.lineTo(2.2, 3.4);
+  ctx.quadraticCurveTo(2.4, 2.0, 3.8, 2.0);
+  ctx.closePath();
+}
+
+/**
+ * Rasterize a compact 2x highway shield sprite (`44x38` px) with 9-slice metadata
+ * matching `icon-text-fit: 'both'` so rendered height stays ~18–20 px on `#routes`.
+ * @param {HighwayShieldKind} kind
+ * @param {'night' | 'day'} theme
+ * @returns {{ data: ImageData; stretchX: Array<[number, number]>; stretchY: Array<[number, number]>; content: [number, number, number, number] } | null}
+ */
+function rasterizeHighwayShieldIcon(kind, theme) {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = SHIELD_CANVAS_W;
+  canvas.height = SHIELD_CANVAS_H;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  const isDay = theme === 'day';
+  ctx.clearRect(0, 0, SHIELD_CANVAS_W, SHIELD_CANVAS_H);
+  ctx.scale(ICON_PIXEL_RATIO, ICON_PIXEL_RATIO);
+  ctx.lineJoin = 'round';
+  ctx.lineCap = 'round';
+
+  const drawOuterHalo = (/** @type {() => void} */ traceFn) => {
+    ctx.save();
+    traceFn();
+    ctx.strokeStyle = isDay ? 'rgba(15, 23, 42, 0.22)' : 'rgba(2, 6, 23, 0.72)';
+    ctx.lineWidth = 2.4;
+    ctx.stroke();
+    ctx.restore();
+  };
+
+  /** @type {Array<[number, number]>} */
+  let stretchX = [[16, 28]];
+  /** @type {Array<[number, number]>} */
+  let stretchY = [[14, 26]];
+  /** @type {[number, number, number, number]} */
+  let content = [8, 8, 36, 30];
+
+  switch (kind) {
+    case 'interstate': {
+      drawOuterHalo(() => traceInterstateShield(ctx));
+      traceInterstateShield(ctx);
+      ctx.fillStyle = isDay ? '#1d4ed8' : '#1e3a8a';
+      ctx.fill();
+      ctx.save();
+      traceInterstateShield(ctx);
+      ctx.clip();
+      ctx.fillStyle = isDay ? '#b91c1c' : '#991b1b';
+      ctx.fillRect(0, 0, SHIELD_LOGICAL_W, 5.0);
+      ctx.strokeStyle = isDay ? 'rgba(248, 250, 252, 0.55)' : 'rgba(226, 232, 240, 0.45)';
+      ctx.lineWidth = 0.65;
+      ctx.beginPath();
+      ctx.moveTo(0, 5.0);
+      ctx.lineTo(SHIELD_LOGICAL_W, 5.0);
+      ctx.stroke();
+      ctx.restore();
+      traceInterstateShield(ctx);
+      ctx.strokeStyle = isDay ? '#f8fafc' : '#e2e8f0';
+      ctx.lineWidth = 1.15;
+      ctx.stroke();
+      stretchX = [[16, 28]];
+      stretchY = [[16, 26]];
+      content = [8, 13, 36, 33];
+      break;
+    }
+    case 'us': {
+      drawOuterHalo(() => traceUsShield(ctx));
+      traceUsShield(ctx);
+      ctx.fillStyle = isDay ? '#f4f1ea' : '#cbd5e1';
+      ctx.fill();
+      ctx.strokeStyle = isDay ? '#1e293b' : '#0f172a';
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+      stretchX = [[16, 28]];
+      stretchY = [[12, 26]];
+      content = [8, 8, 36, 30];
+      break;
+    }
+    case 'state': {
+      drawOuterHalo(() => traceRoundedRect(ctx, 1.8, 2.0, 18.4, 15.0, 3.2));
+      traceRoundedRect(ctx, 1.8, 2.0, 18.4, 15.0, 3.2);
+      ctx.fillStyle = isDay ? '#f1f5f9' : '#1e293b';
+      ctx.fill();
+      ctx.strokeStyle = isDay ? '#2c6e73' : '#5ea6a8';
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+      stretchX = [[13, 31]];
+      stretchY = [[11, 27]];
+      content = [7, 7, 37, 31];
+      break;
+    }
+    case 'county': {
+      drawOuterHalo(() => traceCountyShield(ctx));
+      traceCountyShield(ctx);
+      ctx.fillStyle = isDay ? '#1e3a5f' : '#1b314c';
+      ctx.fill();
+      ctx.strokeStyle = isDay ? '#c9972c' : '#d4a84f';
+      ctx.lineWidth = 1.25;
+      ctx.stroke();
+      stretchX = [[15, 29]];
+      stretchY = [[11, 24]];
+      content = [8, 7, 36, 29];
+      break;
+    }
+    case 'toll': {
+      drawOuterHalo(() => traceRoundedRect(ctx, 1.6, 2.0, 18.8, 15.0, 4.6));
+      traceRoundedRect(ctx, 1.6, 2.0, 18.8, 15.0, 4.6);
+      ctx.fillStyle = isDay ? '#0f172a' : '#1e293b';
+      ctx.fill();
+      ctx.save();
+      traceRoundedRect(ctx, 1.6, 2.0, 18.8, 15.0, 4.6);
+      ctx.clip();
+      ctx.fillStyle = isDay ? '#d97706' : '#b45309';
+      ctx.fillRect(0, 0, SHIELD_LOGICAL_W, 5.0);
+      ctx.strokeStyle = isDay ? 'rgba(254, 243, 199, 0.55)' : 'rgba(251, 191, 36, 0.45)';
+      ctx.lineWidth = 0.65;
+      ctx.beginPath();
+      ctx.moveTo(0, 5.0);
+      ctx.lineTo(SHIELD_LOGICAL_W, 5.0);
+      ctx.stroke();
+      ctx.restore();
+      traceRoundedRect(ctx, 1.6, 2.0, 18.8, 15.0, 4.6);
+      ctx.strokeStyle = isDay ? '#f59e0b' : '#eab308';
+      ctx.lineWidth = 1.1;
+      ctx.stroke();
+      stretchX = [[15, 29]];
+      stretchY = [[16, 27]];
+      content = [8, 13, 36, 33];
+      break;
+    }
+  }
+
+  return {
+    data: ctx.getImageData(0, 0, SHIELD_CANVAS_W, SHIELD_CANVAS_H),
+    stretchX,
+    stretchY,
+    content,
+  };
+}
+
+/**
+ * Register all 5 highway shield family sprites (`interstate`, `us`, `state`, `county`, `toll`)
+ * for `theme` at 2× pixel ratio with 9-slice `stretchX`/`stretchY`/`content` metadata.
+ * Safe to invoke on every `style.load` event; skips IDs already present on the style.
+ * @param {import('maplibre-gl').Map} map
+ * @param {'night' | 'day'} theme
+ */
+export function registerHighwayShieldIcons(map, theme) {
+  for (const kind of HIGHWAY_SHIELD_KINDS) {
+    const id = highwayShieldIconId(kind, theme);
+    if (map.hasImage(id)) continue;
+    const sprite = rasterizeHighwayShieldIcon(kind, theme);
+    if (!sprite) continue;
+    map.addImage(id, sprite.data, {
+      pixelRatio: ICON_PIXEL_RATIO,
+      stretchX: sprite.stretchX,
+      stretchY: sprite.stretchY,
+      content: sprite.content,
+    });
+  }
+}
+
+/**
  * Render the raw badge + glyph SVG primitives for a POI icon inside a `0 0 24 24` box.
- * Shared by standalone legend/popover icons and the interactive SVG fallback map.
+ * Used by standalone legend and popover icons.
  * @param {PoiIconId} iconId
  */
 export function renderPoiIconParts(iconId) {

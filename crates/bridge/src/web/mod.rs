@@ -96,6 +96,7 @@ pub struct UiHistoryPoint {
     pub hr_bpm: f32,
     pub elev_m: f32,
     pub grade_pct: f32,
+    pub distance_m: f32,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

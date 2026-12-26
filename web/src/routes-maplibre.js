@@ -3,7 +3,8 @@
  * - Style builder dynamically consuming `mapConfig.tile_versions` with `v4` fallback.
  * - In-place DOM marker diffing keyed by control-point id (no destroy/recreate churn).
  * - Cached 5-class roads overlay GeoJSON layer.
- * - Explicit `MapEngineState` (`'maplibre' | 'svg-fallback'`) and
+ * - Grade-colored edit-mode route runs, highway shield sprites, and scenic landmarks.
+ * - Explicit `MapEngineState` (`'maplibre' | 'webgl-error'`) and
  *   `RoadsOverlayState` (`'hidden' | 'loading' | 'ready' | 'error'`).
  *
  * Invariant: never call `ev.stopPropagation()` on `mousedown` or `touchstart` for
@@ -16,9 +17,9 @@ import {
   EMPTY_POINT_FC,
   INITIAL_CENTER,
   INITIAL_ZOOM,
-  MAP_FONT_REGULAR,
   MAP_GLYPHS_URL,
   MAP_MAX_BOUNDS,
+  buildLandmarkLayers,
   buildLandmarksGeoJson,
   buildRegionSymbolLayers,
   buildRegionsGeoJson,
@@ -28,11 +29,17 @@ import {
   ensurePmtilesProtocol,
   gameToLngLat,
   gtaHeadingToBearing,
+  isWebGLAvailable,
   lngLatToGame,
+  pointsToGradeLineFc,
   pointsToLineFc,
   prefersReducedMotion,
 } from './map-common.js';
-import { registerMapPoiIcons, registerRouteArrowIcons } from './map-icons.js';
+import {
+  registerHighwayShieldIcons,
+  registerMapPoiIcons,
+  registerRouteArrowIcons,
+} from './map-icons.js';
 import {
   SHAPE_DRAG_THRESHOLD_PX,
   canAppendOnClick,
@@ -47,7 +54,7 @@ import {
 import { buildRoadsGeoJson, surfaceClassByKey } from './route-model.js';
 
 /**
- * @typedef {'maplibre' | 'svg-fallback'} MapEngineState
+ * @typedef {'maplibre' | 'webgl-error'} MapEngineState
  * @typedef {'hidden' | 'loading' | 'ready' | 'error'} RoadsOverlayState
  * @typedef {import('./client.js').MapHighwayShield} MapHighwayShield
  * @typedef {import('./client.js').MapLandmark} MapLandmark
@@ -76,7 +83,6 @@ import { buildRoadsGeoJson, surfaceClassByKey } from './route-model.js';
  *   widthMin: number;
  *   widthMax: number;
  *   dash: number[] | null;
- *   svgDash: string | null;
  * }} RoadLayerSpec
  */
 
@@ -100,6 +106,7 @@ import { buildRoadsGeoJson, surfaceClassByKey } from './route-model.js';
  *   getReverseRoute: () => boolean;
  *   getFocusedAnchorIdx: () => number | null;
  *   getHoveredAnchorIdx: () => number | null;
+ *   getLandmarksVisible?: () => boolean;
  *   getInteraction: () => MapInteraction;
  *   setInteraction: (next: MapInteraction) => void;
  *   transitionInteraction: (next: MapInteraction) => void;
@@ -121,7 +128,7 @@ import { buildRoadsGeoJson, surfaceClassByKey } from './route-model.js';
  *   onCameraSettled?: (cam: { x: number; y: number; z: number }) => void;
  *   onRouteHoverPoint?: (gx: number | null, gy: number | null) => void;
  *   onStyleLoaded: () => void;
- *   onFallbackToSvg: () => void;
+ *   onWebGLUnavailable: () => void;
  * }} RoutesMapLibreCallbacks
  */
 
@@ -160,7 +167,6 @@ export const ROAD_LAYER_SPECS = Object.freeze([
     widthMin: 0.9,
     widthMax: 1.6,
     dash: [1, 2],
-    svgDash: '4 7',
   }),
   roadSpec('paved', {
     opacityNight: 0.35,
@@ -170,7 +176,6 @@ export const ROAD_LAYER_SPECS = Object.freeze([
     widthMin: 1.0,
     widthMax: 2.2,
     dash: null,
-    svgDash: null,
   }),
   roadSpec('dirt', {
     opacityNight: 0.84,
@@ -178,7 +183,6 @@ export const ROAD_LAYER_SPECS = Object.freeze([
     widthMin: 1.3,
     widthMax: 2.6,
     dash: [3, 2],
-    svgDash: '10 6',
   }),
   roadSpec('tunnel', {
     opacityNight: 0.82,
@@ -186,7 +190,6 @@ export const ROAD_LAYER_SPECS = Object.freeze([
     widthMin: 1.5,
     widthMax: 2.8,
     dash: [2, 2],
-    svgDash: '6 6',
   }),
   roadSpec('highway', {
     opacityNight: 0.85,
@@ -194,7 +197,6 @@ export const ROAD_LAYER_SPECS = Object.freeze([
     widthMin: 1.8,
     widthMax: 3.4,
     dash: null,
-    svgDash: null,
   }),
 ]);
 
@@ -243,10 +245,12 @@ export function resolveTileUrl(theme, tileVersions) {
 /**
  * @param {'night' | 'day'} theme
  * @param {MapTileVersions | undefined} [tileVersions]
+ * @param {{ landmarksVisible?: boolean }} [opts]
  * @returns {import('maplibre-gl').StyleSpecification}
  */
-export function buildMapStyle(theme, tileVersions) {
+export function buildMapStyle(theme, tileVersions, opts = {}) {
   const isDay = theme === 'day';
+  const landmarksVisible = Boolean(opts.landmarksVisible);
   return {
     version: 8,
     glyphs: MAP_GLYPHS_URL,
@@ -338,80 +342,7 @@ export function buildMapStyle(theme, tileVersions) {
       })),
       ...buildRegionSymbolLayers(theme),
       buildShieldSymbolLayer(theme),
-      {
-        id: 'landmarks-selected',
-        type: 'circle',
-        source: 'scenic-landmarks',
-        minzoom: 9.5,
-        filter: ['==', ['get', 'id'], ''],
-        layout: {
-          visibility: 'none',
-        },
-        paint: {
-          'circle-radius': ['interpolate', ['linear'], ['zoom'], 9.5, 14, 12, 17, 14.5, 19.5],
-          'circle-color': isDay ? 'rgba(248, 250, 252, 0.32)' : 'rgba(56, 189, 248, 0.2)',
-          'circle-stroke-width': 2.5,
-          'circle-stroke-color': isDay ? '#0f172a' : '#f8fafc',
-        },
-      },
-      {
-        id: 'landmarks-layer',
-        type: 'symbol',
-        source: 'scenic-landmarks',
-        minzoom: 9.5,
-        layout: {
-          visibility: 'none',
-          'icon-image': ['get', 'icon'],
-          'icon-size': ['interpolate', ['linear'], ['zoom'], 9.5, 0.72, 12, 0.92, 14.5, 1.05],
-          'icon-padding': 2,
-          'icon-allow-overlap': false,
-          'symbol-sort-key': [
-            'match',
-            ['get', 'category'],
-            'native_waink_landmarks',
-            0,
-            'challenge_skyscrapers',
-            1,
-            'native_waink_curiosities',
-            2,
-            'native_golf_courses',
-            3,
-            'native_meditations',
-            4,
-            'native_waink_sculptures',
-            5,
-            'native_1010_murals',
-            6,
-            'native_book_swaps',
-            7,
-            'native_minigolf_venues',
-            8,
-            9,
-          ],
-        },
-      },
-      {
-        id: 'landmarks-labels',
-        type: 'symbol',
-        source: 'scenic-landmarks',
-        minzoom: 13,
-        layout: {
-          visibility: 'none',
-          'text-field': ['get', 'mapLabel'],
-          'text-font': [MAP_FONT_REGULAR],
-          'text-size': 11,
-          'text-optional': true,
-          'text-anchor': 'top',
-          'text-offset': [0, 1.35],
-          'text-padding': 4,
-          'text-max-width': 10,
-        },
-        paint: {
-          'text-color': isDay ? '#1e293b' : '#e2e8f0',
-          'text-halo-color': isDay ? 'rgba(244, 241, 234, 0.92)' : 'rgba(10, 14, 20, 0.92)',
-          'text-halo-width': 1.4,
-        },
-      },
+      ...buildLandmarkLayers(theme, { visible: landmarksVisible }),
       {
         id: 'active-route-casing',
         type: 'line',
@@ -474,9 +405,9 @@ export function buildMapStyle(theme, tileVersions) {
         source: 'route-line',
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
-          'line-color': isDay ? '#f8fafc' : '#0b0f16',
+          'line-color': isDay ? '#0f172a' : '#0b0f16',
           'line-width': 7,
-          'line-opacity': 0.86,
+          'line-opacity': 0.88,
         },
       },
       {
@@ -485,7 +416,7 @@ export function buildMapStyle(theme, tileVersions) {
         source: 'route-line',
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
-          'line-color': isDay ? '#0f172a' : '#f8fafc',
+          'line-color': ['coalesce', ['get', 'color'], isDay ? '#0f172a' : '#cbd5e1'],
           'line-width': 3.5,
           'line-opacity': 0.96,
         },
@@ -530,7 +461,7 @@ export function buildMapStyle(theme, tileVersions) {
         source: 'route-rubberband',
         layout: { 'line-cap': 'round', 'line-join': 'round' },
         paint: {
-          'line-color': '#f8fafc',
+          'line-color': isDay ? '#0f172a' : '#f8fafc',
           'line-width': 2.5,
           'line-dasharray': [3, 3],
           'line-opacity': 0.92,
@@ -651,7 +582,6 @@ export class RoutesMapLibreController {
   #currentDotFeatures = [];
   #suppressNextDotClick = false;
   #styleReady = false;
-  #tileLoaded = false;
   #landmarksAllowOverlap = false;
   #programmaticMove = false;
 
@@ -668,9 +598,18 @@ export class RoutesMapLibreController {
     return this.#styleReady;
   }
 
+  /** @returns {import('maplibre-gl').Map | null} */
+  get map() {
+    return this.#map;
+  }
+
   /** @param {HTMLElement} container */
   init(container) {
     if (this.#map) return;
+    if (!isWebGLAvailable()) {
+      this.#cb.onWebGLUnavailable();
+      return;
+    }
     try {
       ensurePmtilesProtocol();
       const theme = this.#cb.getTheme();
@@ -679,7 +618,9 @@ export class RoutesMapLibreController {
       const initialCam = this.#cb.getInitialCamera?.() ?? null;
       const map = new maplibregl.Map({
         container,
-        style: buildMapStyle(theme, tileVersions),
+        style: buildMapStyle(theme, tileVersions, {
+          landmarksVisible: this.#cb.getLandmarksVisible?.() ?? false,
+        }),
         center: initialCam ? gameToLngLat(initialCam.x, initialCam.y) : INITIAL_CENTER,
         zoom: initialCam ? initialCam.z : INITIAL_ZOOM,
         minZoom: 8,
@@ -695,6 +636,7 @@ export class RoutesMapLibreController {
         this.#landmarksAllowOverlap = false;
         registerMapPoiIcons(map);
         registerRouteArrowIcons(map);
+        registerHighwayShieldIcons(map, this.#cb.getTheme());
         this.#syncLandmarksOverlap(map);
         this.#cb.onStyleLoaded();
       });
@@ -729,19 +671,16 @@ export class RoutesMapLibreController {
         map.resize();
       });
 
-      map.on('sourcedata', (ev) => {
-        if (ev.sourceId === 'leonida' && ev.isSourceLoaded) {
-          this.#tileLoaded = true;
-        }
-      });
-
       map.on('error', (ev) => {
         const errMsg = String(ev?.error?.message ?? '');
-        const isTileOrGlErr =
-          !this.#tileLoaded || /webgl|gpu|context|pmtiles|failed to fetch|network/i.test(errMsg);
-        if (isTileOrGlErr) {
-          this.#cb.onFallbackToSvg();
+        if (
+          /webgl.*(context|unavailable|not supported|create)|failed to initialize webgl/i.test(
+            errMsg,
+          )
+        ) {
+          this.#cb.onWebGLUnavailable();
         }
+        // Absorb remote PMTiles/network fetch errors so GeoJSON layers stay rendered offline.
       });
 
       this.#bindRouteInteractionHandlers(map);
@@ -755,7 +694,7 @@ export class RoutesMapLibreController {
         this.#resizeObserver.observe(container);
       }
     } catch {
-      this.#cb.onFallbackToSvg();
+      this.#cb.onWebGLUnavailable();
     }
   }
 
@@ -1212,7 +1151,11 @@ export class RoutesMapLibreController {
     this.#appliedTileUrl = nextUrl;
     this.#styleReady = false;
     this.#landmarksAllowOverlap = false;
-    this.#map.setStyle(buildMapStyle(theme, tileVersions));
+    this.#map.setStyle(
+      buildMapStyle(theme, tileVersions, {
+        landmarksVisible: this.#cb.getLandmarksVisible?.() ?? false,
+      }),
+    );
   }
 
   /** Refresh style if `mapConfig.tile_versions` resolved to a newer URL after initial mount. */
@@ -1425,7 +1368,7 @@ export class RoutesMapLibreController {
     const src = this.#map.getSource('route-line');
     if (src && 'setData' in src && typeof src.setData === 'function') {
       src.setData(
-        this.#cb.getViewMode() === 'edit' ? pointsToLineFc(view.geometry) : EMPTY_LINE_FC,
+        this.#cb.getViewMode() === 'edit' ? pointsToGradeLineFc(view.geometry) : EMPTY_LINE_FC,
       );
     }
     if (this.#map.getLayer('route-stroke')) {
@@ -1439,7 +1382,7 @@ export class RoutesMapLibreController {
       this.#map.setPaintProperty(
         'route-casing',
         'line-opacity',
-        view.retainedPriorSnap ? 0.36 : 0.86,
+        view.retainedPriorSnap ? 0.36 : 0.88,
       );
     }
   }
@@ -1779,7 +1722,6 @@ export class RoutesMapLibreController {
     this.#riderMarkerMode = null;
     this.#riderChevronEl = null;
     this.#styleReady = false;
-    this.#tileLoaded = false;
     this.#landmarksAllowOverlap = false;
     this.#appliedTileUrl = null;
     if (this.#map) {

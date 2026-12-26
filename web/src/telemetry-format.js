@@ -13,6 +13,70 @@ export const M_TO_FT = 3.2808399;
 export const KG_TO_LB = 2.20462262;
 export const DEFAULT_FTP_W = 250;
 export const HISTORY_CAPACITY = 300;
+export const SPEED_DIV_ENTER_KMH = 1.3;
+export const SPEED_DIV_EXIT_KMH = 0.5;
+export const SPEED_DIV_STOP_KMH = 0.3;
+export const SPEED_DIV_ENTER_DWELL_MS = 1000;
+export const SPEED_DIV_EXIT_DWELL_MS = 2000;
+
+/**
+ * @typedef {{ visible: boolean; pendingSinceMs: number | null; nextCheckDelayMs: number | null }} SpeedDivergenceGate
+ */
+
+/** @returns {SpeedDivergenceGate} */
+export function createSpeedDivergenceGate() {
+  return { visible: false, pendingSinceMs: null, nextCheckDelayMs: null };
+}
+
+/**
+ * Hysteresis + dwell debounce gate for the `IN-GAME` speed divergence sub-readout.
+ * Operates in canonical km/h to stay consistent with the in-game HUD across unit switches.
+ * @param {SpeedDivergenceGate} gate
+ * @param {number} virtualKmh
+ * @param {number} actualKmh
+ * @param {boolean} onBike
+ * @param {number} nowMs
+ * @returns {SpeedDivergenceGate}
+ */
+export function stepSpeedDivergenceGate(gate, virtualKmh, actualKmh, onBike, nowMs) {
+  if (!onBike) {
+    return { visible: false, pendingSinceMs: null, nextCheckDelayMs: null };
+  }
+  const v = Number.isFinite(virtualKmh) ? Math.max(0, virtualKmh) : 0;
+  const a = Number.isFinite(actualKmh) ? Math.max(0, actualKmh) : 0;
+  const diffKmh = v < SPEED_DIV_STOP_KMH && a < SPEED_DIV_STOP_KMH ? 0 : Math.abs(v - a);
+  const t = Number.isFinite(nowMs) ? nowMs : 0;
+
+  if (!gate.visible) {
+    if (diffKmh >= SPEED_DIV_ENTER_KMH) {
+      const since = gate.pendingSinceMs !== null ? gate.pendingSinceMs : t;
+      const elapsed = Math.max(0, t - since);
+      if (elapsed >= SPEED_DIV_ENTER_DWELL_MS) {
+        return { visible: true, pendingSinceMs: null, nextCheckDelayMs: null };
+      }
+      return {
+        visible: false,
+        pendingSinceMs: since,
+        nextCheckDelayMs: SPEED_DIV_ENTER_DWELL_MS - elapsed,
+      };
+    }
+    return { visible: false, pendingSinceMs: null, nextCheckDelayMs: null };
+  }
+
+  if (diffKmh <= SPEED_DIV_EXIT_KMH) {
+    const since = gate.pendingSinceMs !== null ? gate.pendingSinceMs : t;
+    const elapsed = Math.max(0, t - since);
+    if (elapsed >= SPEED_DIV_EXIT_DWELL_MS) {
+      return { visible: false, pendingSinceMs: null, nextCheckDelayMs: null };
+    }
+    return {
+      visible: true,
+      pendingSinceMs: since,
+      nextCheckDelayMs: SPEED_DIV_EXIT_DWELL_MS - elapsed,
+    };
+  }
+  return { visible: true, pendingSinceMs: null, nextCheckDelayMs: null };
+}
 
 /** @type {ReadonlyArray<BikeCatalogEntry>} */
 export const DEFAULT_BIKE_CATALOG = Object.freeze([

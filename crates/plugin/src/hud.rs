@@ -21,8 +21,8 @@ use vicehook::sys;
 
 use crate::charts::{
     classify_zone, effective_ftp, grade_color_rgba, render_elevation_grade_chart,
-    render_power_hr_chart, zone_palette, HistorySample, RideHistory, CHART_H, CHART_PIXELS,
-    CHART_W, UPCOMING_NOW_X, UPCOMING_WINDOW_M,
+    render_power_hr_chart, zone_palette, ElevRangeTracker, HistorySample, RideHistory,
+    UpcomingTerrain, CHART_H, CHART_PIXELS, CHART_W, UPCOMING_NOW_X, UPCOMING_WINDOW_M,
 };
 use crate::hud_gfx::{
     draw_rect, draw_rounded, draw_text_font, measure_text, register_layer, register_texture,
@@ -45,7 +45,7 @@ const CHART_H_NORM: f32 = 0.050;
 const CHART_W_HU: f32 = CHART_H_NORM * (CHART_W as f32 / CHART_H as f32);
 
 const LCD_H_FULL: f32 = 0.362;
-const LCD_H_COMPACT: f32 = 0.247;
+const LCD_H_COMPACT: f32 = 0.251;
 
 // 3 proportional DirectWrite text sizes matching prototype 32 : 22 : 11
 // (at 1080p: 32.4 px / 22.3 px / 11.1 px; at 2160p: 64.8 px / 44.6 px / 22.3 px).
@@ -89,18 +89,21 @@ const HDR_TOKEN_GAP_HU: f32 = 0.0045;
 
 // Thresholds for selective inline secondary readouts.
 const TRAINER_GRADE_DIFF_THRESH_PCT: f32 = 0.25;
-const SPEED_DIFF_THRESH_IMP_MPH: f32 = 0.3;
-const SPEED_DIFF_THRESH_MET_KPH: f32 = 0.5;
+const INGAME_ENTER_DIFF_KMH: f32 = 1.3;
+const INGAME_EXIT_DIFF_KMH: f32 = 0.5;
+const INGAME_ENTER_DWELL_S: f64 = 1.0;
+const INGAME_EXIT_DWELL_S: f64 = 2.0;
+const SPEED_ZERO_EPS_MPS: f32 = 0.1;
 
 // Full-mode vertical band offsets relative to `lcd_y`.
 const FULL_B1_LBL_CAP_Y: f32 = 0.0090;
-const FULL_B1_HERO_CAP_Y: f32 = 0.0223;
-const FULL_PWR_CHART_Y: f32 = 0.0506;
-const FULL_DIV_B1_B2: f32 = 0.1080;
+const FULL_B1_HERO_CAP_Y: f32 = 0.0265;
+const FULL_PWR_CHART_Y: f32 = 0.0548;
+const FULL_DIV_B1_B2: f32 = 0.1120;
 
-const FULL_B2_LBL_CAP_Y: f32 = 0.1170;
-const FULL_B2_HERO_CAP_Y: f32 = 0.1303;
-const FULL_ELEV_CHART_Y: f32 = 0.1586;
+const FULL_B2_LBL_CAP_Y: f32 = 0.1200;
+const FULL_B2_VAL_CAP_Y: f32 = 0.1375;
+const FULL_ELEV_CHART_Y: f32 = 0.1590;
 const FULL_DIV_B2_B3: f32 = 0.2160;
 
 const FULL_R1_LBL_CAP_Y: f32 = 0.2240;
@@ -117,24 +120,24 @@ const FULL_FOOT_BAND_H: f32 = 0.0240;
 
 // Compact-mode vertical band offsets relative to `lcd_y`.
 const COMPACT_HDR_CAP_Y: f32 = 0.0090;
-const COMPACT_HERO_CAP_Y: f32 = 0.0223;
-const COMPACT_SUB_CAP_Y: f32 = 0.0476;
-const COMPACT_DIV_HERO: f32 = 0.0630;
+const COMPACT_HERO_CAP_Y: f32 = 0.0265;
+const COMPACT_SUB_CAP_Y: f32 = 0.0518;
+const COMPACT_DIV_HERO: f32 = 0.0670;
 
-const COMPACT_R1_LBL_CAP_Y: f32 = 0.0710;
-const COMPACT_R1_VAL_CAP_Y: f32 = 0.0838;
-const COMPACT_DIV_MID_H: f32 = 0.1060;
+const COMPACT_R1_LBL_CAP_Y: f32 = 0.0750;
+const COMPACT_R1_VAL_CAP_Y: f32 = 0.0878;
+const COMPACT_DIV_MID_H: f32 = 0.1100;
 
-const COMPACT_R2_LBL_CAP_Y: f32 = 0.1140;
-const COMPACT_R2_VAL_CAP_Y: f32 = 0.1268;
-const COMPACT_DIV_SEC: f32 = 0.1490;
+const COMPACT_R2_LBL_CAP_Y: f32 = 0.1180;
+const COMPACT_R2_VAL_CAP_Y: f32 = 0.1308;
+const COMPACT_DIV_SEC: f32 = 0.1530;
 
-const COMPACT_SEC_LBL_CAP_Y: f32 = 0.1555;
-const COMPACT_SEC_VAL_CAP_Y: f32 = 0.1678;
-const COMPACT_DIV_STEER: f32 = 0.1970;
+const COMPACT_SEC_LBL_CAP_Y: f32 = 0.1595;
+const COMPACT_SEC_VAL_CAP_Y: f32 = 0.1718;
+const COMPACT_DIV_STEER: f32 = 0.2010;
 
 const COMPACT_STEER_BAND_H: f32 = 0.0260;
-const COMPACT_DIV_FOOT: f32 = 0.2230;
+const COMPACT_DIV_FOOT: f32 = 0.2270;
 const COMPACT_FOOT_BAND_H: f32 = 0.0240;
 
 // Steer bar row metrics (shared with unit tests to keep center tick stable across modes).
@@ -302,16 +305,87 @@ fn should_show_trainer_grade(cmd: &CommandPacket, display_grade_pct: f32) -> boo
         && (cmd.trainer_grade_pct - display_grade_pct).abs() >= TRAINER_GRADE_DIFF_THRESH_PCT
 }
 
+/// Hysteresis + dwell debounce gate for the inline `IN-GAME` speed readout.
+#[derive(Debug, Default, Clone, Copy)]
+struct SpeedDivergenceGate {
+    active: bool,
+    enter_since_s: Option<f64>,
+    exit_since_s: Option<f64>,
+}
+
+impl SpeedDivergenceGate {
+    fn update(&mut self, now_s: f64, virtual_mps: f32, actual_mps: f32, on_bike: bool) -> bool {
+        if !on_bike {
+            self.active = false;
+            self.enter_since_s = None;
+            self.exit_since_s = None;
+            return false;
+        }
+        let v = if virtual_mps.is_finite() {
+            virtual_mps.max(0.0)
+        } else {
+            0.0
+        };
+        let a = if actual_mps.is_finite() {
+            actual_mps.max(0.0)
+        } else {
+            0.0
+        };
+        let diff_kmh = if v < SPEED_ZERO_EPS_MPS && a < SPEED_ZERO_EPS_MPS {
+            0.0
+        } else {
+            (v - a).abs() * 3.6
+        };
+
+        if !self.active {
+            self.exit_since_s = None;
+            if diff_kmh >= INGAME_ENTER_DIFF_KMH {
+                let start = match self.enter_since_s {
+                    Some(prev) if now_s >= prev => prev,
+                    _ => {
+                        self.enter_since_s = Some(now_s);
+                        now_s
+                    }
+                };
+                if now_s - start >= INGAME_ENTER_DWELL_S {
+                    self.active = true;
+                    self.enter_since_s = None;
+                }
+            } else {
+                self.enter_since_s = None;
+            }
+        } else {
+            self.enter_since_s = None;
+            if diff_kmh <= INGAME_EXIT_DIFF_KMH {
+                let start = match self.exit_since_s {
+                    Some(prev) if now_s >= prev => prev,
+                    _ => {
+                        self.exit_since_s = Some(now_s);
+                        now_s
+                    }
+                };
+                if now_s - start >= INGAME_EXIT_DWELL_S {
+                    self.active = false;
+                    self.exit_since_s = None;
+                }
+            } else {
+                self.exit_since_s = None;
+            }
+        }
+        self.active
+    }
+}
+
 fn resolve_speed_readout(
     cmd: &CommandPacket,
     actual_speed_mps: f32,
-    on_bike: bool,
+    show_ingame: bool,
     imperial: bool,
 ) -> (f32, Option<f32>, &'static str) {
-    let (scale, unit, thresh) = if imperial {
-        (2.236_936_3, "mph", SPEED_DIFF_THRESH_IMP_MPH)
+    let (scale, unit) = if imperial {
+        (2.236_936_3, "mph")
     } else {
-        (3.6, "km/h", SPEED_DIFF_THRESH_MET_KPH)
+        (3.6, "km/h")
     };
     let virtual_mps = if cmd.target_speed_mps.is_finite() {
         cmd.target_speed_mps.max(0.0)
@@ -325,8 +399,115 @@ fn resolve_speed_readout(
     };
     let virt_disp = virtual_mps * scale;
     let actual_disp = actual_mps * scale;
-    let show_ingame = on_bike && (virt_disp - actual_disp).abs() >= thresh;
     (virt_disp, show_ingame.then_some(actual_disp), unit)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct TabularGlyph {
+    ch: char,
+    offset_x: f32,
+    slot_w: f32,
+}
+
+#[inline]
+fn is_tabular_slot(ch: char) -> bool {
+    ch.is_ascii_digit() || matches!(ch, '+' | '-')
+}
+
+/// Lay out glyphs with fixed `digit_w` cells for ASCII digits and signs (`+`, `-`)
+/// centered inside each cell, and proportional widths for punctuation such as `.` and `:`.
+fn tabular_glyph_positions(
+    text: &str,
+    digit_w: f32,
+    mut measure_char: impl FnMut(char) -> f32,
+) -> (Vec<TabularGlyph>, f32) {
+    let mut out = Vec::with_capacity(text.len());
+    let mut cursor = 0.0f32;
+    for ch in text.chars() {
+        let glyph_w = measure_char(ch).max(0.0);
+        if is_tabular_slot(ch) {
+            let slot_w = digit_w.max(glyph_w);
+            let offset_x = cursor + (slot_w - glyph_w) * 0.5;
+            out.push(TabularGlyph {
+                ch,
+                offset_x,
+                slot_w,
+            });
+            cursor += slot_w;
+        } else {
+            out.push(TabularGlyph {
+                ch,
+                offset_x: cursor,
+                slot_w: glyph_w,
+            });
+            cursor += glyph_w;
+        }
+    }
+    (out, cursor)
+}
+
+/// Measure the widest digit slot (`max('4', '8')`) so Bahnschrift Condensed digits
+/// and signs (`+`/`-`) never overlap or shift horizontally.
+fn tabular_digit_slot_w(size: f32, font: i32, aspect: f32) -> f32 {
+    measure_text("4", size, font, aspect).max(measure_text("8", size, font, aspect))
+}
+
+fn tabular_advance_width_with(
+    text: &str,
+    digit_w: f32,
+    mut measure_char: impl FnMut(char) -> f32,
+) -> f32 {
+    text.chars()
+        .map(|ch| {
+            if is_tabular_slot(ch) {
+                digit_w
+            } else {
+                measure_char(ch).max(0.0)
+            }
+        })
+        .sum()
+}
+
+fn tabular_advance_width(text: &str, size: f32, font: i32, aspect: f32, digit_w: f32) -> f32 {
+    let mut buf = [0u8; 4];
+    tabular_advance_width_with(text, digit_w, |ch| {
+        measure_text(ch.encode_utf8(&mut buf), size, font, aspect)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_tabular_text(
+    text: &str,
+    x: f32,
+    y: f32,
+    size: f32,
+    rgba: u32,
+    align: i32,
+    font: i32,
+    aspect: f32,
+) -> f32 {
+    let digit_w = tabular_digit_slot_w(size, font, aspect);
+    let mut buf = [0u8; 4];
+    let (glyphs, total_w) = tabular_glyph_positions(text, digit_w, |ch| {
+        measure_text(ch.encode_utf8(&mut buf), size, font, aspect)
+    });
+    let start_x = match align {
+        ALIGN_RIGHT => x - total_w,
+        ALIGN_CENTER => x - total_w * 0.5,
+        _ => x,
+    };
+    for g in &glyphs {
+        draw_text_font(
+            g.ch.encode_utf8(&mut buf),
+            start_x + g.offset_x,
+            y,
+            size,
+            rgba,
+            ALIGN_LEFT,
+            font,
+        );
+    }
+    total_w
 }
 
 fn has_upcoming_route_profile(route: Option<&RouteTarget>) -> bool {
@@ -336,31 +517,59 @@ fn has_upcoming_route_profile(route: Option<&RouteTarget>) -> bool {
 fn format_upcoming_terrain_tag(route: Option<&RouteTarget>, imperial: bool) -> Option<String> {
     let rt = route.filter(|r| r.active && r.upcoming_step_m > 0 && r.upcoming_elev_dm.len() >= 2)?;
     let step_m = f32::from(rt.upcoming_step_m);
-    let max_idx = rt.upcoming_elev_dm.len() - 1;
-    let total_m = (max_idx as f32 * step_m).min(UPCOMING_WINDOW_M);
+    let origin_m = if rt.upcoming_origin_m.is_finite() {
+        rt.upcoming_origin_m.clamp(-step_m, 0.0)
+    } else {
+        0.0
+    };
+    let len = rt.upcoming_elev_dm.len();
+    let rem_clamp = (!rt.loop_route
+        && rt.distance_remaining_m.is_finite()
+        && rt.distance_remaining_m >= 0.0)
+        .then_some(rt.distance_remaining_m);
+    let dist_at = |i: usize| -> f32 {
+        let d = origin_m + i as f32 * step_m;
+        if i + 1 == len {
+            if let Some(rem) = rem_clamp {
+                return d.min(rem);
+            }
+        }
+        d
+    };
+    let elev_at = |i: usize| -> f32 { f32::from(rt.upcoming_elev_dm[i]) * 0.1 };
+    let total_m = dist_at(len - 1).min(UPCOMING_WINDOW_M);
     if !total_m.is_finite() || total_m <= 0.0 {
         return None;
     }
-    let mut min_dm = i32::MAX;
-    let mut max_dm = i32::MIN;
-    let mut prev_d = 0.0f32;
-    for (i, &dm) in rt.upcoming_elev_dm.iter().enumerate() {
-        let cur_d = i as f32 * step_m;
-        if cur_d <= UPCOMING_WINDOW_M {
-            min_dm = min_dm.min(i32::from(dm));
-            max_dm = max_dm.max(i32::from(dm));
-            prev_d = cur_d;
-        } else if i > 0 && prev_d < UPCOMING_WINDOW_M {
-            let prev = f32::from(rt.upcoming_elev_dm[i - 1]);
-            let cur = f32::from(dm);
-            let t = ((UPCOMING_WINDOW_M - prev_d) / step_m).clamp(0.0, 1.0);
-            let interp = (prev + (cur - prev) * t).round() as i32;
-            min_dm = min_dm.min(interp);
-            max_dm = max_dm.max(interp);
-            break;
+
+    let mut min_e = f32::INFINITY;
+    let mut max_e = f32::NEG_INFINITY;
+    for i in 0..(len - 1) {
+        let d0 = dist_at(i);
+        let d1 = dist_at(i + 1);
+        if d1 <= 0.0 || d0 >= total_m || d1 <= d0 {
+            continue;
         }
+        let span = d1 - d0;
+        let e0 = elev_at(i);
+        let e1 = elev_at(i + 1);
+        let ce0 = if d0 < 0.0 {
+            e0 + (e1 - e0) * ((-d0 / span).clamp(0.0, 1.0))
+        } else {
+            e0
+        };
+        let ce1 = if d1 > total_m {
+            e0 + (e1 - e0) * (((total_m - d0) / span).clamp(0.0, 1.0))
+        } else {
+            e1
+        };
+        min_e = min_e.min(ce0).min(ce1);
+        max_e = max_e.max(ce0).max(ce1);
     }
-    let span_m = ((max_dm - min_dm).max(0) as f32) * 0.1;
+    if !min_e.is_finite() || !max_e.is_finite() {
+        return None;
+    }
+    let span_m = (max_e - min_e).max(0.0);
     if imperial {
         let dist_mi = total_m / 1609.344;
         let elev_ft = span_m * 3.280_84;
@@ -493,10 +702,26 @@ struct BezelCacheKey {
     quantized_aspect: i32,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+struct ElevRouteKey {
+    active: bool,
+    loop_route: bool,
+    total_distance_m: f32,
+    wp_total: u16,
+    upcoming_origin_m: f32,
+    distance_done_m: f32,
+}
+
 pub struct HudRenderer {
     history: RideHistory,
+    elev_range: ElevRangeTracker,
+    last_route_key: Option<ElevRouteKey>,
+    last_cmd_distance_m: Option<f32>,
     last_sample_at: Option<Instant>,
-    charts_dirty: bool,
+    epoch: Option<Instant>,
+    speed_gate: SpeedDivergenceGate,
+    pwr_dirty: bool,
+    elev_dirty: bool,
     bezel_layer: i32,
     bezel_key: Option<BezelCacheKey>,
     last_logged_aspect: Option<i32>,
@@ -519,8 +744,14 @@ impl HudRenderer {
     pub fn new() -> Self {
         Self {
             history: RideHistory::new(),
+            elev_range: ElevRangeTracker::new(),
+            last_route_key: None,
+            last_cmd_distance_m: None,
             last_sample_at: None,
-            charts_dirty: true,
+            epoch: None,
+            speed_gate: SpeedDivergenceGate::default(),
+            pwr_dirty: true,
+            elev_dirty: true,
             bezel_layer: 0,
             bezel_key: None,
             last_logged_aspect: None,
@@ -534,12 +765,98 @@ impl HudRenderer {
         }
     }
 
+    fn observe_route_for_elev(&mut self, route: Option<&RouteTarget>) {
+        let active = has_upcoming_route_profile(route);
+        let key = match (active, route) {
+            (true, Some(rt)) => ElevRouteKey {
+                active: true,
+                loop_route: rt.loop_route,
+                total_distance_m: if rt.total_distance_m.is_finite() {
+                    rt.total_distance_m
+                } else {
+                    0.0
+                },
+                wp_total: rt.wp_total,
+                upcoming_origin_m: if rt.upcoming_origin_m.is_finite() {
+                    rt.upcoming_origin_m
+                } else {
+                    0.0
+                },
+                distance_done_m: if rt.distance_done_m.is_finite() {
+                    rt.distance_done_m
+                } else {
+                    0.0
+                },
+            },
+            _ => ElevRouteKey {
+                active: false,
+                loop_route: false,
+                total_distance_m: 0.0,
+                wp_total: 0,
+                upcoming_origin_m: 0.0,
+                distance_done_m: 0.0,
+            },
+        };
+
+        match self.last_route_key {
+            None => {
+                self.last_route_key = Some(key);
+                if key.active {
+                    self.elev_range.reset();
+                    self.elev_dirty = true;
+                }
+            }
+            Some(prev) => {
+                let switched = prev.active != key.active
+                    || (key.active
+                        && (prev.loop_route != key.loop_route
+                            || prev.wp_total != key.wp_total
+                            || (prev.total_distance_m - key.total_distance_m).abs() > 1.0
+                            || key.distance_done_m < prev.distance_done_m - 1.0));
+                if switched {
+                    self.elev_range.reset();
+                    self.elev_dirty = true;
+                    self.last_route_key = Some(key);
+                } else if key.active
+                    && ((key.upcoming_origin_m - prev.upcoming_origin_m).abs() >= 0.5
+                        || (key.distance_done_m - prev.distance_done_m).abs() >= 0.5)
+                {
+                    self.elev_dirty = true;
+                    self.last_route_key = Some(key);
+                }
+            }
+        }
+    }
+
     pub fn update_and_draw(&mut self, frame: &HudFrame<'_>) {
+        let epoch = *self.epoch.get_or_insert(frame.now);
+        let now_s = frame.now.saturating_duration_since(epoch).as_secs_f64();
+        let show_ingame = match frame.cmd {
+            Some(cmd) => self.speed_gate.update(
+                now_s,
+                cmd.target_speed_mps,
+                frame.actual_speed_mps,
+                frame.on_bike,
+            ),
+            None => self.speed_gate.update(now_s, 0.0, 0.0, false),
+        };
+
         // Record 1 Hz ride history even when the HUD is hidden so toggling back shows history.
         if let Some(cmd) = frame.cmd {
-            if self.history.maybe_reset_for_elapsed(cmd.elapsed_s) {
+            let neg_dist_jump = self
+                .last_cmd_distance_m
+                .is_some_and(|prev| cmd.distance_m.is_finite() && cmd.distance_m < prev - 1.0);
+            if cmd.distance_m.is_finite() {
+                self.last_cmd_distance_m = Some(cmd.distance_m);
+            }
+            if self.history.maybe_reset_for_elapsed(cmd.elapsed_s) || neg_dist_jump {
+                if neg_dist_jump {
+                    self.history.clear();
+                }
+                self.elev_range.reset();
                 self.last_sample_at = None;
-                self.charts_dirty = true;
+                self.pwr_dirty = true;
+                self.elev_dirty = true;
             }
             let due = self
                 .last_sample_at
@@ -551,13 +868,16 @@ impl HudRenderer {
                         hr_bpm: cmd.heart_rate_bpm,
                         elev_m: frame.elev_m,
                         grade_pct: frame.smoothed_grade,
+                        distance_m: cmd.distance_m,
                     },
                     frame.on_bike,
                 );
                 self.last_sample_at = Some(frame.now);
-                self.charts_dirty = true;
+                self.pwr_dirty = true;
+                self.elev_dirty = true;
             }
         }
+        self.observe_route_for_elev(frame.route);
 
         if !frame.visible || frame.mode == hud_mode::OFF {
             return;
@@ -582,8 +902,8 @@ impl HudRenderer {
 
         match frame.mode {
             hud_mode::MINIMAL => self.draw_minimal(&layout, frame),
-            hud_mode::COMPACT => self.draw_head_unit(&layout, frame, false),
-            _ => self.draw_head_unit(&layout, frame, true),
+            hud_mode::COMPACT => self.draw_head_unit(&layout, frame, false, show_ingame),
+            _ => self.draw_head_unit(&layout, frame, true, show_ingame),
         }
     }
 
@@ -613,16 +933,26 @@ impl HudRenderer {
         unsafe { sys::layerEnd() };
     }
 
-    fn render_charts(&mut self, ftp_w: f32, route: Option<&RouteTarget>) {
+    fn render_pwr_chart(&mut self, ftp_w: f32) {
         render_power_hr_chart(&self.history, ftp_w, &mut self.pwr_buf);
+    }
+
+    fn render_elev_chart(&mut self, route: Option<&RouteTarget>, current_distance_m: f32) {
         if let Some(rt) =
             route.filter(|r| r.active && r.upcoming_step_m > 0 && r.upcoming_elev_dm.len() >= 2)
         {
             self.history.render_elevation_with_upcoming(
                 &mut self.elev_buf,
-                &rt.upcoming_elev_dm,
-                rt.upcoming_step_m,
-                UPCOMING_WINDOW_M,
+                UpcomingTerrain {
+                    elev_dm: &rt.upcoming_elev_dm,
+                    step_m: rt.upcoming_step_m,
+                    origin_m: rt.upcoming_origin_m,
+                    distance_remaining_m: rt.distance_remaining_m,
+                    loop_route: rt.loop_route,
+                    window_m: UPCOMING_WINDOW_M,
+                },
+                current_distance_m,
+                &mut self.elev_range,
             );
         } else {
             render_elevation_grade_chart(&self.history, &mut self.elev_buf);
@@ -634,6 +964,7 @@ impl HudRenderer {
         now: Instant,
         ftp_w: f32,
         route: Option<&RouteTarget>,
+        current_distance_m: f32,
     ) -> bool {
         let all_ready = self.pwr_tex[0] >= 0
             && self.pwr_tex[1] >= 0
@@ -650,7 +981,8 @@ impl HudRenderer {
         self.last_tex_attempt = Some(now);
 
         // Render real chart pixels once before initial allocation to avoid uploading zeroed buffers.
-        self.render_charts(ftp_w, route);
+        self.render_pwr_chart(ftp_w);
+        self.render_elev_chart(route, current_distance_m);
         let pwr_active_was_missing = self.pwr_tex[self.pwr_active] < 0;
         let elev_active_was_missing = self.elev_tex[self.elev_active] < 0;
 
@@ -676,47 +1008,57 @@ impl HudRenderer {
             && self.pwr_tex[1] >= 0
             && self.elev_tex[0] >= 0
             && self.elev_tex[1] >= 0;
-        self.charts_dirty = !(now_ready && pwr_active_was_missing && elev_active_was_missing);
+        self.pwr_dirty = !(now_ready && pwr_active_was_missing);
+        self.elev_dirty = !(now_ready && elev_active_was_missing);
         now_ready
     }
 
-    fn upload_charts_if_dirty(&mut self, ftp_w: f32, route: Option<&RouteTarget>) {
-        if !self.charts_dirty {
+    fn upload_charts_if_dirty(
+        &mut self,
+        ftp_w: f32,
+        route: Option<&RouteTarget>,
+        current_distance_m: f32,
+    ) {
+        if !self.pwr_dirty && !self.elev_dirty {
             return;
         }
-        self.render_charts(ftp_w, route);
-
         let w = CHART_W as i32;
         let h = CHART_H as i32;
 
-        let pwr_next = self.pwr_active ^ 1;
-        let pwr_id = self.pwr_tex[pwr_next];
-        let mut pwr_ok = false;
-        if pwr_id >= 0 {
-            let ok = unsafe { sys::setTexturePixels(pwr_id, self.pwr_buf.as_ptr(), w, h) };
-            if ok != 0 {
-                self.pwr_active = pwr_next;
-                pwr_ok = true;
+        if self.pwr_dirty {
+            self.render_pwr_chart(ftp_w);
+            let pwr_next = self.pwr_active ^ 1;
+            let pwr_id = self.pwr_tex[pwr_next];
+            if pwr_id >= 0 {
+                let ok = unsafe { sys::setTexturePixels(pwr_id, self.pwr_buf.as_ptr(), w, h) };
+                if ok != 0 {
+                    self.pwr_active = pwr_next;
+                    self.pwr_dirty = false;
+                }
             }
         }
 
-        let elev_next = self.elev_active ^ 1;
-        let elev_id = self.elev_tex[elev_next];
-        let mut elev_ok = false;
-        if elev_id >= 0 {
-            let ok = unsafe { sys::setTexturePixels(elev_id, self.elev_buf.as_ptr(), w, h) };
-            if ok != 0 {
-                self.elev_active = elev_next;
-                elev_ok = true;
+        if self.elev_dirty {
+            self.render_elev_chart(route, current_distance_m);
+            let elev_next = self.elev_active ^ 1;
+            let elev_id = self.elev_tex[elev_next];
+            if elev_id >= 0 {
+                let ok = unsafe { sys::setTexturePixels(elev_id, self.elev_buf.as_ptr(), w, h) };
+                if ok != 0 {
+                    self.elev_active = elev_next;
+                    self.elev_dirty = false;
+                }
             }
-        }
-
-        if pwr_ok && elev_ok {
-            self.charts_dirty = false;
         }
     }
 
-    fn draw_head_unit(&mut self, layout: &HudLayout, frame: &HudFrame<'_>, full: bool) {
+    fn draw_head_unit(
+        &mut self,
+        layout: &HudLayout,
+        frame: &HudFrame<'_>,
+        full: bool,
+        show_ingame: bool,
+    ) {
         // 1. Top 7 progressive FTP-zone LEDs with Z1-Z7 labels underneath.
         let active_zone_idx = frame.cmd.and_then(|c| {
             if c.power_w.is_finite() && c.power_w > 0.5 {
@@ -743,7 +1085,7 @@ impl HudRenderer {
         let imperial = (cmd.flags & cmd_flags::IMPERIAL_UNITS) != 0;
 
         let (virt_speed, ingame_speed, speed_unit) =
-            resolve_speed_readout(&cmd, frame.actual_speed_mps, frame.on_bike, imperial);
+            resolve_speed_readout(&cmd, frame.actual_speed_mps, show_ingame, imperial);
         let (dist_val, dist_unit) = if imperial {
             (cmd.distance_m.max(0.0) / 1609.344, "mi")
         } else {
@@ -767,8 +1109,14 @@ impl HudRenderer {
         let pwr_badge = power_status_badge(cmd.flags);
         let hr_badge = hr_status_badge(cmd.flags, has_hr);
 
+        let hero_digit_w = tabular_digit_slot_w(T_HERO, FONT_COND_BOLD, layout.aspect);
+        let val_digit_w = tabular_digit_slot_w(T_VAL, FONT_COND_BOLD, layout.aspect);
+        let val_dot_w = measure_text(".", T_VAL, FONT_COND_BOLD, layout.aspect);
+        let sub_digit_w = tabular_digit_slot_w(T_SUB, FONT_COND_SEMI, layout.aspect);
+        let sub_dot_w = measure_text(".", T_SUB, FONT_COND_SEMI, layout.aspect);
+
         if full {
-            // === Band 1: POWER / HEART + 5 min chart ===
+            // === Band 1: POWER / HEART (sole T_HERO focal row) + 5 min chart ===
             let b1_lbl_cap_y = layout.lcd_y + FULL_B1_LBL_CAP_Y;
             let b1_hero_cap_y = layout.lcd_y + FULL_B1_HERO_CAP_Y;
             let b1_hero_base_y = baseline_from_cap_top(b1_hero_cap_y, T_HERO);
@@ -788,20 +1136,29 @@ impl HudRenderer {
                 hr_badge,
             );
 
-            // POWER hero + baseline-locked `W` + right-stacked `W/kg` (cap-top flush) / `% FTP` (baseline flush).
+            // POWER hero right-aligned inside a 3-digit slot (grows left/outward at >= 1000)
+            // so `W` and right-stacked `W/kg` / `% FTP` stay locked in place.
             let watts_str = format!("{safe_power:.0}");
-            let mut lx = layout.content_x;
-            draw_text_font(
+            let watts_w = tabular_advance_width(
                 &watts_str,
-                lx,
+                T_HERO,
+                FONT_COND_BOLD,
+                layout.aspect,
+                hero_digit_w,
+            );
+            let watts_slot_w = (hero_digit_w * 3.0).max(watts_w);
+            let mut lx = layout.content_x;
+            draw_tabular_text(
+                &watts_str,
+                lx + watts_slot_w,
                 text_y_for_cap_top(b1_hero_cap_y, T_HERO),
                 T_HERO,
                 C_PRIMARY,
-                ALIGN_LEFT,
+                ALIGN_RIGHT,
                 FONT_COND_BOLD,
+                layout.aspect,
             );
-            lx += measure_text(&watts_str, T_HERO, FONT_COND_BOLD, layout.aspect)
-                + hu_to_x(UNIT_GAP_HU, layout.aspect);
+            lx += watts_slot_w + hu_to_x(UNIT_GAP_HU, layout.aspect);
             draw_text_font(
                 "W",
                 lx,
@@ -814,20 +1171,43 @@ impl HudRenderer {
             lx += measure_text("W", T_UNIT, FONT_COND_SEMI, layout.aspect)
                 + hu_to_x(0.0065, layout.aspect);
 
-            draw_value_with_muted_unit_cap_top(
+            let pct_str = format!("{pct_ftp}");
+            let sub_base_slot_w = sub_digit_w * 3.0 + sub_dot_w;
+            let wkg_w = tabular_advance_width(
+                &wkg_str,
+                T_SUB,
+                FONT_COND_SEMI,
+                layout.aspect,
+                sub_digit_w,
+            );
+            let pct_w = tabular_advance_width(
+                &pct_str,
+                T_SUB,
+                FONT_COND_SEMI,
+                layout.aspect,
+                sub_digit_w,
+            );
+            let sub_slot_w = sub_base_slot_w.max(wkg_w).max(pct_w);
+            draw_tabular_slot_unit_baseline(
                 &wkg_str,
                 "W/kg",
                 lx,
-                b1_hero_cap_y,
+                sub_slot_w,
+                baseline_from_cap_top(b1_hero_cap_y, T_SUB),
+                T_SUB,
+                FONT_COND_SEMI,
                 layout.aspect,
                 if has_weight { C_PRIMARY } else { C_MUTED },
                 SUB_GAP_HU,
             );
-            draw_value_with_muted_unit_baseline(
-                &format!("{pct_ftp}"),
+            draw_tabular_slot_unit_baseline(
+                &pct_str,
                 "% FTP",
                 lx,
+                sub_slot_w,
                 b1_hero_base_y,
+                T_SUB,
+                FONT_COND_SEMI,
                 layout.aspect,
                 if has_power { C_PRIMARY } else { C_MUTED },
                 PCT_GAP_HU,
@@ -851,10 +1231,10 @@ impl HudRenderer {
                 UNIT_GAP_HU,
             );
 
-            // === Band 2: GRADE / ELEV + upcoming terrain chart ===
+            // === Band 2: GRADE / ELEV (T_VAL tier) + upcoming terrain chart ===
             let b2_lbl_cap_y = layout.lcd_y + FULL_B2_LBL_CAP_Y;
-            let b2_hero_cap_y = layout.lcd_y + FULL_B2_HERO_CAP_Y;
-            let b2_hero_base_y = baseline_from_cap_top(b2_hero_cap_y, T_HERO);
+            let b2_val_cap_y = layout.lcd_y + FULL_B2_VAL_CAP_Y;
+            let b2_val_base_y = baseline_from_cap_top(b2_val_cap_y, T_VAL);
 
             draw_text_font(
                 "GRADE",
@@ -876,36 +1256,41 @@ impl HudRenderer {
             );
 
             let grade_num = format!("{:+.1}", clean_signed_tenth(display_grade));
-            let mut gx = layout.content_x;
-            draw_text_font(
+            let grade_num_w = draw_tabular_text(
                 &grade_num,
-                gx,
-                text_y_for_cap_top(b2_hero_cap_y, T_HERO),
-                T_HERO,
+                layout.content_x,
+                text_y_for_cap_top(b2_val_cap_y, T_VAL),
+                T_VAL,
                 hud_grade_color(display_grade),
                 ALIGN_LEFT,
                 FONT_COND_BOLD,
+                layout.aspect,
             );
-            gx += measure_text(&grade_num, T_HERO, FONT_COND_BOLD, layout.aspect)
-                + hu_to_x(PCT_GAP_HU, layout.aspect);
+            let pct_gap = hu_to_x(PCT_GAP_HU, layout.aspect);
             draw_text_font(
                 "%",
-                gx,
-                text_y_for_baseline(b2_hero_base_y, T_UNIT),
+                layout.content_x + grade_num_w + pct_gap,
+                text_y_for_baseline(b2_val_base_y, T_UNIT),
                 T_UNIT,
                 C_MUTED,
                 ALIGN_LEFT,
                 FONT_COND_SEMI,
             );
             if show_trainer {
-                gx += measure_text("%", T_UNIT, FONT_COND_SEMI, layout.aspect)
+                // Keep TRAINER locked after the "+8.8%" slot while `%` hugs the live grade.
+                let grade_slot_w = (val_digit_w * 3.0 + val_dot_w).max(grade_num_w);
+                let pct_w = measure_text("%", T_UNIT, FONT_COND_SEMI, layout.aspect);
+                let trainer_x = layout.content_x
+                    + grade_slot_w
+                    + pct_gap
+                    + pct_w
                     + hu_to_x(INLINE_SUB_GAP_HU, layout.aspect);
                 let tr_num = format!("{:+.1}", clean_signed_tenth(cmd.trainer_grade_pct));
                 draw_value_with_muted_unit_baseline(
                     &tr_num,
                     "% TRAINER",
-                    gx,
-                    b2_hero_base_y,
+                    trainer_x,
+                    b2_val_base_y,
                     layout.aspect,
                     C_PRIMARY,
                     PCT_GAP_HU,
@@ -926,9 +1311,9 @@ impl HudRenderer {
                 &elev_num,
                 elev_unit,
                 layout.right_x,
-                b2_hero_base_y,
+                b2_val_base_y,
                 layout.aspect,
-                T_HERO,
+                T_VAL,
                 FONT_COND_BOLD,
                 if frame.elev_m.is_finite() {
                     C_SOFT
@@ -939,8 +1324,8 @@ impl HudRenderer {
             );
 
             // Render & draw 56px premultiplied BGRA charts + v5 corner labels.
-            if self.ensure_chart_textures(frame.now, ftp, frame.route) {
-                self.upload_charts_if_dirty(ftp, frame.route);
+            if self.ensure_chart_textures(frame.now, ftp, frame.route, cmd.distance_m) {
+                self.upload_charts_if_dirty(ftp, frame.route, cmd.distance_m);
                 let pwr_id = self.pwr_tex[self.pwr_active];
                 let elev_id = self.elev_tex[self.elev_active];
                 if pwr_id >= 0 {
@@ -1042,7 +1427,7 @@ impl HudRenderer {
                 ingame_speed,
                 speed_unit,
             );
-            draw_metric_cell(
+            draw_metric_cell_right_slot(
                 layout.col2_x,
                 r1_lbl_cap_y,
                 r1_val_cap_y,
@@ -1050,6 +1435,7 @@ impl HudRenderer {
                 "CADENCE",
                 &format!("{:.0}", cmd.cadence_rpm.max(0.0)),
                 "rpm",
+                val_digit_w * 3.0,
                 C_PRIMARY,
             );
 
@@ -1064,7 +1450,7 @@ impl HudRenderer {
                     imperial,
                 );
             } else {
-                draw_metric_cell(
+                draw_metric_cell_right_slot(
                     layout.content_x,
                     r2_lbl_cap_y,
                     r2_val_cap_y,
@@ -1072,10 +1458,11 @@ impl HudRenderer {
                     "DIST",
                     &format!("{dist_val:.1}"),
                     dist_unit,
+                    val_digit_w * 3.0 + val_dot_w,
                     C_SOFT,
                 );
             }
-            draw_metric_cell(
+            draw_metric_cell_tight(
                 layout.col2_x,
                 r2_lbl_cap_y,
                 r2_val_cap_y,
@@ -1084,6 +1471,7 @@ impl HudRenderer {
                 &format_duration(cmd.elapsed_s),
                 "",
                 C_SOFT,
+                UNIT_GAP_HU,
             );
 
             // === Band 4: Full-width STEER bar + quiet Footer ===
@@ -1125,19 +1513,27 @@ impl HudRenderer {
             );
 
             let watts_str = format!("{safe_power:.0}");
-            draw_text_font(
+            let watts_w = tabular_advance_width(
                 &watts_str,
-                layout.content_x,
+                T_HERO,
+                FONT_COND_BOLD,
+                layout.aspect,
+                hero_digit_w,
+            );
+            let watts_slot_w = (hero_digit_w * 3.0).max(watts_w);
+            draw_tabular_text(
+                &watts_str,
+                layout.content_x + watts_slot_w,
                 text_y_for_cap_top(hero_cap_y, T_HERO),
                 T_HERO,
                 C_PRIMARY,
-                ALIGN_LEFT,
+                ALIGN_RIGHT,
                 FONT_COND_BOLD,
+                layout.aspect,
             );
-            let watts_w = measure_text(&watts_str, T_HERO, FONT_COND_BOLD, layout.aspect);
             draw_text_font(
                 "W",
-                layout.content_x + watts_w + hu_to_x(UNIT_GAP_HU, layout.aspect),
+                layout.content_x + watts_slot_w + hu_to_x(UNIT_GAP_HU, layout.aspect),
                 text_y_for_baseline(hero_base_y, T_UNIT),
                 T_UNIT,
                 C_MUTED,
@@ -1152,7 +1548,7 @@ impl HudRenderer {
             } else {
                 C_MUTED
             };
-            draw_text_font(
+            draw_tabular_text(
                 &wkg_str,
                 layout.right_x,
                 text_y_for_cap_top(hero_cap_y, T_HERO),
@@ -1160,6 +1556,7 @@ impl HudRenderer {
                 wkg_color,
                 ALIGN_RIGHT,
                 FONT_COND_BOLD,
+                layout.aspect,
             );
             let sub_base_y = baseline_from_cap_top(layout.lcd_y + COMPACT_SUB_CAP_Y, T_SUB);
             draw_value_unit_right_baseline(
@@ -1200,7 +1597,7 @@ impl HudRenderer {
                 hud_grade_color(display_grade),
                 PCT_GAP_HU,
             );
-            draw_metric_cell(
+            draw_metric_cell_right_slot(
                 layout.content_x,
                 r2_lbl,
                 r2_val,
@@ -1208,6 +1605,7 @@ impl HudRenderer {
                 "CADENCE",
                 &format!("{:.0}", cmd.cadence_rpm.max(0.0)),
                 "rpm",
+                val_digit_w * 3.0,
                 C_PRIMARY,
             );
             draw_label_with_leading_badge(
@@ -1223,26 +1621,24 @@ impl HudRenderer {
                 "--".to_string()
             };
             let r2_base_y = baseline_from_cap_top(r2_val, T_VAL);
-            let mut hx = layout.col2_x;
-            draw_text_font(
+            let hr_slot_w = (val_digit_w * 3.0).max(tabular_advance_width(
                 &hr_val_str,
-                hx,
-                text_y_for_cap_top(r2_val, T_VAL),
                 T_VAL,
-                if has_hr { C_HR_LIVE } else { C_MUTED },
-                ALIGN_LEFT,
                 FONT_COND_BOLD,
-            );
-            hx += measure_text(&hr_val_str, T_VAL, FONT_COND_BOLD, layout.aspect)
-                + hu_to_x(UNIT_GAP_HU, layout.aspect);
-            draw_text_font(
+                layout.aspect,
+                val_digit_w,
+            ));
+            draw_tabular_slot_unit_baseline(
+                &hr_val_str,
                 "bpm",
-                hx,
-                text_y_for_baseline(r2_base_y, T_UNIT),
-                T_UNIT,
-                C_MUTED,
-                ALIGN_LEFT,
-                FONT_COND_SEMI,
+                layout.col2_x,
+                hr_slot_w,
+                r2_base_y,
+                T_VAL,
+                FONT_COND_BOLD,
+                layout.aspect,
+                if has_hr { C_HR_LIVE } else { C_MUTED },
+                UNIT_GAP_HU,
             );
 
             // Secondary row: DIST (+ smooth clipped sparkline) | TIME
@@ -1259,7 +1655,7 @@ impl HudRenderer {
                     imperial,
                 );
             } else {
-                draw_metric_cell(
+                draw_metric_cell_right_slot(
                     layout.content_x,
                     sec_lbl,
                     sec_val,
@@ -1267,10 +1663,11 @@ impl HudRenderer {
                     "DIST",
                     &format!("{dist_val:.1}"),
                     dist_unit,
+                    val_digit_w * 3.0 + val_dot_w,
                     C_SOFT,
                 );
             }
-            draw_metric_cell(
+            draw_metric_cell_tight(
                 layout.col2_x,
                 sec_lbl,
                 sec_val,
@@ -1279,6 +1676,7 @@ impl HudRenderer {
                 &format_duration(cmd.elapsed_s),
                 "",
                 C_SOFT,
+                UNIT_GAP_HU,
             );
 
             draw_steer_bar(
@@ -1352,7 +1750,7 @@ impl HudRenderer {
 
         let imperial = (cmd.flags & cmd_flags::IMPERIAL_UNITS) != 0;
         let (virt_speed, _, speed_unit) =
-            resolve_speed_readout(&cmd, frame.actual_speed_mps, frame.on_bike, imperial);
+            resolve_speed_readout(&cmd, frame.actual_speed_mps, false, imperial);
         let display_grade = effective_display_grade_pct(&cmd, frame.smoothed_grade);
         let has_weight = cmd.rider_weight_kg.is_finite() && cmd.rider_weight_kg > 0.0;
         let wkg_num = if has_weight {
@@ -1367,74 +1765,80 @@ impl HudRenderer {
             "--".to_string()
         };
         let gap = hu_to_x(MINIMAL_ITEM_GAP_HU, layout.aspect);
+        let val_digit_w = tabular_digit_slot_w(T_VAL, FONT_COND_BOLD, layout.aspect);
+        let sub_digit_w = tabular_digit_slot_w(T_SUB, FONT_COND_SEMI, layout.aspect);
+        let sub_dot_w = measure_text(".", T_SUB, FONT_COND_SEMI, layout.aspect);
 
         let mut cx = dot_x + dot_sz_w + hu_to_x(0.009, layout.aspect);
 
-        // 1. Power (`150 W` at T_VAL + muted T_UNIT, centered vertically on pill mid)
+        // 1. Power (`150 W` at T_VAL inside fixed 3-digit slot + muted T_UNIT)
         let val_cap_top = mid_y - cap_h(T_VAL) * 0.5;
         let val_base_y = baseline_from_cap_top(val_cap_top, T_VAL);
         let p_num = format!("{safe_power:.0}");
-        draw_text_font(
+        cx = draw_tabular_slot_unit_baseline(
             &p_num,
-            cx,
-            text_y_for_cap_top(val_cap_top, T_VAL),
-            T_VAL,
-            C_PRIMARY,
-            ALIGN_LEFT,
-            FONT_COND_BOLD,
-        );
-        cx += measure_text(&p_num, T_VAL, FONT_COND_BOLD, layout.aspect)
-            + hu_to_x(UNIT_GAP_HU, layout.aspect);
-        draw_text_font(
             "W",
             cx,
-            text_y_for_baseline(val_base_y, T_UNIT),
-            T_UNIT,
-            C_MUTED,
-            ALIGN_LEFT,
-            FONT_COND_SEMI,
-        );
-        cx += measure_text("W", T_UNIT, FONT_COND_SEMI, layout.aspect) + gap;
+            val_digit_w * 3.0,
+            val_base_y,
+            T_VAL,
+            FONT_COND_BOLD,
+            layout.aspect,
+            C_PRIMARY,
+            UNIT_GAP_HU,
+        ) + gap;
 
         // 2. W/kg
-        cx = draw_value_with_muted_unit_baseline(
+        cx = draw_tabular_slot_unit_baseline(
             &wkg_num,
             "W/kg",
             cx,
+            sub_digit_w * 3.0 + sub_dot_w,
             meta_base_y,
+            T_SUB,
+            FONT_COND_SEMI,
             layout.aspect,
             if has_weight { dot_color } else { C_MUTED },
             SUB_GAP_HU,
         ) + gap;
 
         // 3. Virtual speed
-        cx = draw_value_with_muted_unit_baseline(
+        cx = draw_tabular_slot_unit_baseline(
             &format!("{virt_speed:.1}"),
             speed_unit,
             cx,
+            sub_digit_w * 3.0 + sub_dot_w,
             meta_base_y,
+            T_SUB,
+            FONT_COND_SEMI,
             layout.aspect,
             C_PRIMARY,
             SUB_GAP_HU,
         ) + gap;
 
         // 4. Grade with muted `%`
-        cx = draw_value_with_muted_unit_baseline(
+        cx = draw_tabular_slot_unit_baseline(
             &format!("{:+.1}", clean_signed_tenth(display_grade)),
             "%",
             cx,
+            sub_digit_w * 3.0 + sub_dot_w,
             meta_base_y,
+            T_SUB,
+            FONT_COND_SEMI,
             layout.aspect,
             hud_grade_color(display_grade),
             PCT_GAP_HU,
         ) + gap;
 
         // 5. Heart rate
-        cx = draw_value_with_muted_unit_baseline(
+        cx = draw_tabular_slot_unit_baseline(
             &hr_num,
             "bpm",
             cx,
+            sub_digit_w * 3.0,
             meta_base_y,
+            T_SUB,
+            FONT_COND_SEMI,
             layout.aspect,
             if has_hr { C_HR_LIVE } else { C_MUTED },
             SUB_GAP_HU,
@@ -1452,7 +1856,52 @@ impl HudRenderer {
     }
 }
 
-/// Draw `value` (`T_SUB`) + muted `unit` (`T_SUB`) aligned to `baseline_y`, returning end X.
+/// Draw tabular `value` right-aligned inside `max(min_slot_w, val_w)` + muted `unit` locked
+/// to `baseline_y`, returning the end X coordinate.
+#[allow(clippy::too_many_arguments)]
+fn draw_tabular_slot_unit_baseline(
+    value: &str,
+    unit: &str,
+    x: f32,
+    min_slot_w: f32,
+    baseline_y: f32,
+    val_size: f32,
+    val_font: i32,
+    aspect: f32,
+    val_rgba: u32,
+    gap_hu: f32,
+) -> f32 {
+    let digit_w = tabular_digit_slot_w(val_size, val_font, aspect);
+    let val_w = tabular_advance_width(value, val_size, val_font, aspect, digit_w);
+    let slot_w = min_slot_w.max(val_w);
+    draw_tabular_text(
+        value,
+        x + slot_w,
+        text_y_for_baseline(baseline_y, val_size),
+        val_size,
+        val_rgba,
+        ALIGN_RIGHT,
+        val_font,
+        aspect,
+    );
+    let mut end_x = x + slot_w;
+    if !unit.is_empty() {
+        end_x += hu_to_x(gap_hu, aspect);
+        draw_text_font(
+            unit,
+            end_x,
+            text_y_for_baseline(baseline_y, T_UNIT),
+            T_UNIT,
+            C_MUTED,
+            ALIGN_LEFT,
+            FONT_COND_SEMI,
+        );
+        end_x += measure_text(unit, T_UNIT, FONT_COND_SEMI, aspect);
+    }
+    end_x
+}
+
+/// Draw tabular `value` (`T_SUB`) + muted `unit` (`T_SUB`) aligned to `baseline_y`, returning end X.
 fn draw_value_with_muted_unit_baseline(
     value: &str,
     unit: &str,
@@ -1463,28 +1912,22 @@ fn draw_value_with_muted_unit_baseline(
     gap_hu: f32,
 ) -> f32 {
     let ty = text_y_for_baseline(baseline_y, T_SUB);
-    draw_text_font(value, x, ty, T_SUB, val_rgba, ALIGN_LEFT, FONT_COND_SEMI);
-    let mut end_x = x + measure_text(value, T_SUB, FONT_COND_SEMI, aspect);
+    let mut end_x = x + draw_tabular_text(
+        value,
+        x,
+        ty,
+        T_SUB,
+        val_rgba,
+        ALIGN_LEFT,
+        FONT_COND_SEMI,
+        aspect,
+    );
     if !unit.is_empty() {
         end_x += hu_to_x(gap_hu, aspect);
         draw_text_font(unit, end_x, ty, T_SUB, C_MUTED, ALIGN_LEFT, FONT_COND_SEMI);
         end_x += measure_text(unit, T_SUB, FONT_COND_SEMI, aspect);
     }
     end_x
-}
-
-/// Draw `value` (`T_SUB`) + muted `unit` (`T_SUB`) aligned to `cap_top_y`.
-fn draw_value_with_muted_unit_cap_top(
-    value: &str,
-    unit: &str,
-    x: f32,
-    cap_top_y: f32,
-    aspect: f32,
-    val_rgba: u32,
-    gap_hu: f32,
-) {
-    let base_y = baseline_from_cap_top(cap_top_y, T_SUB);
-    draw_value_with_muted_unit_baseline(value, unit, x, base_y, aspect, val_rgba, gap_hu);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1512,7 +1955,7 @@ fn draw_value_unit_right_baseline(
         );
         val_right -= measure_text(unit, T_UNIT, FONT_COND_SEMI, aspect) + hu_to_x(gap_hu, aspect);
     }
-    draw_text_font(
+    draw_tabular_text(
         value,
         val_right,
         text_y_for_baseline(baseline_y, val_size),
@@ -1520,6 +1963,7 @@ fn draw_value_unit_right_baseline(
         val_rgba,
         ALIGN_RIGHT,
         val_font,
+        aspect,
     );
 }
 
@@ -1929,7 +2373,7 @@ fn draw_metric_cell_tight(
         FONT_COND_SEMI,
     );
     let base_y = baseline_from_cap_top(val_cap_y, T_VAL);
-    draw_text_font(
+    let vw = draw_tabular_text(
         value,
         x,
         text_y_for_cap_top(val_cap_y, T_VAL),
@@ -1937,9 +2381,9 @@ fn draw_metric_cell_tight(
         value_rgba,
         ALIGN_LEFT,
         FONT_COND_BOLD,
+        aspect,
     );
     if !unit.is_empty() {
-        let vw = measure_text(value, T_VAL, FONT_COND_BOLD, aspect);
         draw_text_font(
             unit,
             x + vw + hu_to_x(unit_gap_hu, aspect),
@@ -1953,7 +2397,7 @@ fn draw_metric_cell_tight(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_metric_cell(
+fn draw_metric_cell_right_slot(
     x: f32,
     lbl_cap_y: f32,
     val_cap_y: f32,
@@ -1961,16 +2405,28 @@ fn draw_metric_cell(
     label: &str,
     value: &str,
     unit: &str,
+    min_slot_w: f32,
     value_rgba: u32,
 ) {
-    draw_metric_cell_tight(
-        x,
-        lbl_cap_y,
-        val_cap_y,
-        aspect,
+    draw_text_font(
         label,
+        x,
+        text_y_for_cap_top(lbl_cap_y, T_LABEL),
+        T_LABEL,
+        C_MUTED,
+        ALIGN_LEFT,
+        FONT_COND_SEMI,
+    );
+    let base_y = baseline_from_cap_top(val_cap_y, T_VAL);
+    draw_tabular_slot_unit_baseline(
         value,
         unit,
+        x,
+        min_slot_w,
+        base_y,
+        T_VAL,
+        FONT_COND_BOLD,
+        aspect,
         value_rgba,
         UNIT_GAP_HU,
     );
@@ -1996,35 +2452,33 @@ fn draw_speed_cell(
         FONT_COND_SEMI,
     );
     let base_y = baseline_from_cap_top(val_cap_y, T_VAL);
+    let val_digit_w = tabular_digit_slot_w(T_VAL, FONT_COND_BOLD, aspect);
+    let val_dot_w = measure_text(".", T_VAL, FONT_COND_BOLD, aspect);
     let val_str = format!("{virt_speed:.1}");
-    let mut cx = x;
-    draw_text_font(
+    let mut cx = draw_tabular_slot_unit_baseline(
         &val_str,
-        cx,
-        text_y_for_cap_top(val_cap_y, T_VAL),
-        T_VAL,
-        C_PRIMARY,
-        ALIGN_LEFT,
-        FONT_COND_BOLD,
-    );
-    cx += measure_text(&val_str, T_VAL, FONT_COND_BOLD, aspect) + hu_to_x(UNIT_GAP_HU, aspect);
-    draw_text_font(
         unit,
-        cx,
-        text_y_for_baseline(base_y, T_UNIT),
-        T_UNIT,
-        C_MUTED,
-        ALIGN_LEFT,
-        FONT_COND_SEMI,
+        x,
+        val_digit_w * 3.0 + val_dot_w,
+        base_y,
+        T_VAL,
+        FONT_COND_BOLD,
+        aspect,
+        C_PRIMARY,
+        UNIT_GAP_HU,
     );
     if let Some(actual) = ingame_speed {
-        cx += measure_text(unit, T_UNIT, FONT_COND_SEMI, aspect)
-            + hu_to_x(INLINE_SUB_GAP_HU, aspect);
-        draw_value_with_muted_unit_baseline(
+        cx += hu_to_x(INLINE_SUB_GAP_HU, aspect);
+        let sub_digit_w = tabular_digit_slot_w(T_SUB, FONT_COND_SEMI, aspect);
+        let sub_dot_w = measure_text(".", T_SUB, FONT_COND_SEMI, aspect);
+        draw_tabular_slot_unit_baseline(
             &format!("{actual:.1}"),
             "IN-GAME",
             cx,
+            sub_digit_w * 2.0 + sub_dot_w,
             base_y,
+            T_SUB,
+            FONT_COND_SEMI,
             aspect,
             C_PRIMARY,
             SUB_GAP_HU,
@@ -2185,36 +2639,32 @@ fn draw_route_dist_cell(
     );
 
     let base_y = baseline_from_cap_top(val_cap_y, T_VAL);
-    let mut cx = layout.content_x;
-    draw_text_font(
+    let val_digit_w = tabular_digit_slot_w(T_VAL, FONT_COND_BOLD, layout.aspect);
+    let val_dot_w = measure_text(".", T_VAL, FONT_COND_BOLD, layout.aspect);
+    let mut cx = draw_tabular_slot_unit_baseline(
         &display.done_text,
-        cx,
-        text_y_for_cap_top(val_cap_y, T_VAL),
-        T_VAL,
-        C_PRIMARY,
-        ALIGN_LEFT,
-        FONT_COND_BOLD,
-    );
-    cx += measure_text(&display.done_text, T_VAL, FONT_COND_BOLD, layout.aspect)
-        + hu_to_x(UNIT_GAP_HU, layout.aspect);
-
-    draw_text_font(
         display.unit_text,
-        cx,
-        text_y_for_baseline(base_y, T_UNIT),
-        T_UNIT,
-        C_MUTED,
-        ALIGN_LEFT,
-        FONT_COND_SEMI,
+        layout.content_x,
+        val_digit_w * 3.0 + val_dot_w,
+        base_y,
+        T_VAL,
+        FONT_COND_BOLD,
+        layout.aspect,
+        C_PRIMARY,
+        UNIT_GAP_HU,
     );
-    cx += measure_text(display.unit_text, T_UNIT, FONT_COND_SEMI, layout.aspect)
-        + hu_to_x(INLINE_SUB_GAP_HU, layout.aspect);
+    cx += hu_to_x(INLINE_SUB_GAP_HU, layout.aspect);
 
-    draw_value_with_muted_unit_baseline(
+    let sub_digit_w = tabular_digit_slot_w(T_SUB, FONT_COND_SEMI, layout.aspect);
+    let sub_dot_w = measure_text(".", T_SUB, FONT_COND_SEMI, layout.aspect);
+    draw_tabular_slot_unit_baseline(
         &display.rem_text,
         "LEFT",
         cx,
+        sub_digit_w * 3.0 + sub_dot_w,
         base_y,
+        T_SUB,
+        FONT_COND_SEMI,
         layout.aspect,
         C_PRIMARY,
         SUB_GAP_HU,
@@ -2341,7 +2791,7 @@ fn draw_steer_bar(
         );
     } else {
         let deg_str = format!("{:+.1}°", clean_signed_tenth(cmd.steer_angle_deg));
-        draw_text_font(
+        draw_tabular_text(
             &deg_str,
             angle_right,
             text_y_for_baseline(base_y, T_SUB),
@@ -2349,6 +2799,7 @@ fn draw_steer_bar(
             C_PRIMARY,
             ALIGN_RIGHT,
             FONT_COND_BOLD,
+            layout.aspect,
         );
     }
 }
@@ -2507,34 +2958,115 @@ mod tests {
     }
 
     #[test]
-    fn speed_readout_uses_virtual_primary_and_selective_ingame_sub() {
+    fn speed_readout_uses_virtual_primary_and_gate_flag() {
         let cmd = CommandPacket {
             target_speed_mps: 1.609_344, // 3.6 mph / 5.79 km/h
             ..CommandPacket::default()
         };
 
-        // Imperial diverging: |3.6 - 0.5| >= 0.3 mph -> shows IN-GAME.
         let (virt, ingame, unit) = resolve_speed_readout(&cmd, 0.223_52, true, true);
         assert!((virt - 3.6).abs() < 0.05);
         assert_eq!(unit, "mph");
         assert!(ingame.is_some_and(|v| (v - 0.5).abs() < 0.05));
 
-        // Imperial synced: diff < 0.3 mph -> hidden.
-        let (_, synced, _) = resolve_speed_readout(&cmd, 1.52, true, true);
-        assert!(synced.is_none());
+        let (_, hidden, _) = resolve_speed_readout(&cmd, 0.223_52, false, true);
+        assert!(hidden.is_none());
 
-        // Off-bike never shows IN-GAME divergence even when actual == 0.
-        let (_, off_bike, _) = resolve_speed_readout(&cmd, 0.0, false, true);
-        assert!(off_bike.is_none());
+        let (virt_m, ingame_m, unit_m) = resolve_speed_readout(&cmd, 9.8, true, false);
+        assert!((virt_m - 5.79).abs() < 0.05);
+        assert!(ingame_m.is_some_and(|v| (v - 35.28).abs() < 0.05));
+        assert_eq!(unit_m, "km/h");
+    }
 
-        // Metric threshold is 0.5 km/h.
-        let met_cmd = CommandPacket {
-            target_speed_mps: 10.0, // 36.0 km/h
-            ..CommandPacket::default()
-        };
-        assert!(resolve_speed_readout(&met_cmd, 9.9, true, false).1.is_none()); // diff 0.36 < 0.5
-        assert!(resolve_speed_readout(&met_cmd, 9.8, true, false).1.is_some()); // diff 0.72 >= 0.5
-        assert_eq!(resolve_speed_readout(&met_cmd, 9.8, true, false).2, "km/h");
+    #[test]
+    fn speed_divergence_gate_enforces_hysteresis_and_dwell() {
+        let mut gate = SpeedDivergenceGate::default();
+        let kmh = |v: f32| v / 3.6;
+
+        // Brief spike (< 1.0 s) above 1.3 km/h must NOT turn on.
+        assert!(!gate.update(0.0, kmh(20.0), kmh(18.5), true)); // diff = 1.5
+        assert!(!gate.update(0.9, kmh(20.0), kmh(18.5), true));
+        // Dipping below 1.3 km/h resets enter timer.
+        assert!(!gate.update(0.95, kmh(20.0), kmh(19.0), true)); // diff = 1.0
+        assert!(!gate.update(2.0, kmh(20.0), kmh(18.5), true)); // fresh start @ 2.0
+        assert!(!gate.update(2.99, kmh(20.0), kmh(18.5), true)); // 0.99 s elapsed
+        assert!(gate.update(3.0, kmh(20.0), kmh(18.5), true)); // 1.0 s elapsed -> ON!
+
+        // Hysteresis: dipping to 0.8 km/h (between 0.5 and 1.3) keeps it ON indefinitely.
+        assert!(gate.update(3.5, kmh(20.0), kmh(19.2), true));
+        assert!(gate.update(10.0, kmh(20.0), kmh(19.2), true));
+
+        // Dropping <= 0.5 km/h requires >= 2.0 s continuous dwell to exit.
+        assert!(gate.update(11.0, kmh(20.0), kmh(19.6), true)); // diff = 0.4
+        assert!(gate.update(12.5, kmh(20.0), kmh(19.6), true)); // 1.5 s < 2.0 s
+        // Bouncing back to 0.8 km/h resets exit timer.
+        assert!(gate.update(12.6, kmh(20.0), kmh(19.2), true));
+        assert!(gate.update(13.0, kmh(20.0), kmh(19.6), true)); // fresh start @ 13.0
+        assert!(gate.update(14.99, kmh(20.0), kmh(19.6), true)); // 1.99 s < 2.0 s
+        assert!(!gate.update(15.0, kmh(20.0), kmh(19.6), true)); // 2.0 s -> OFF!
+
+        // Re-enter and verify near-zero clamp (< 0.1 m/s) + immediate hide when off-bike.
+        assert!(!gate.update(20.0, kmh(10.0), kmh(8.0), true));
+        assert!(gate.update(21.0, kmh(10.0), kmh(8.0), true));
+        assert!(gate.update(22.0, 0.09, 0.0, true)); // clamped diff = 0.0 -> starts exit
+        assert!(!gate.update(24.0, 0.09, 0.0, true)); // 2.0 s -> OFF
+
+        assert!(!gate.update(30.0, kmh(10.0), kmh(8.0), true));
+        assert!(gate.update(31.0, kmh(10.0), kmh(8.0), true));
+        assert!(!gate.update(31.01, kmh(10.0), kmh(8.0), false)); // immediate hide off-bike
+        // Re-mounting starts clean (does not stay active).
+        assert!(!gate.update(31.02, kmh(10.0), kmh(8.0), true));
+
+        // Backward timestamp resets dwell safely without false trigger.
+        assert!(!gate.update(39.0, 0.0, 0.0, false));
+        assert!(!gate.update(40.0, kmh(10.0), kmh(8.0), true));
+        assert!(!gate.update(39.0, kmh(10.0), kmh(8.0), true));
+        assert!(!gate.update(39.9, kmh(10.0), kmh(8.0), true));
+        assert!(gate.update(40.0, kmh(10.0), kmh(8.0), true));
+    }
+
+    #[test]
+    fn tabular_glyph_positions_align_digits_signs_and_narrow_punctuation() {
+        let bahnschrift = |ch: char| -> f32 { match ch {
+            '0' => 0.5518,
+            '1' => 0.3325,
+            '2' => 0.5166,
+            '3' => 0.5288,
+            '4' => 0.5688,
+            '5' => 0.5444,
+            '6' => 0.5132,
+            '7' => 0.5034,
+            '8' => 0.5625,
+            '9' => 0.5132,
+            '+' => 0.5283,
+            '-' => 0.4795,
+            '.' | ':' => 0.2266,
+            '°' => 0.3643,
+            _ => 0.50,
+        }};
+        let digit_w = bahnschrift('4').max(bahnschrift('8'));
+
+        let (g_narrow, w_narrow) = tabular_glyph_positions("111", digit_w, bahnschrift);
+        let (g_wide, w_wide) = tabular_glyph_positions("488", digit_w, bahnschrift);
+        assert!((w_narrow - w_wide).abs() < 1e-6);
+        assert!((w_narrow - digit_w * 3.0).abs() < 1e-6);
+        // First '1' is centered inside [0, digit_w].
+        let expected_inset = (digit_w - bahnschrift('1')) * 0.5;
+        assert!((g_narrow[0].offset_x - expected_inset).abs() < 1e-6);
+        assert!((g_narrow[1].offset_x - (digit_w + expected_inset)).abs() < 1e-6);
+        assert!((g_wide[0].offset_x - 0.0).abs() < 1e-6);
+
+        let (g_t1, w_t1) = tabular_glyph_positions("12:34:56", digit_w, bahnschrift);
+        let (_, w_t2) = tabular_glyph_positions("01:11:11", digit_w, bahnschrift);
+        assert!((w_t1 - w_t2).abs() < 1e-6);
+        assert!((w_t1 - (6.0 * digit_w + 2.0 * bahnschrift(':'))).abs() < 1e-6);
+        assert!((g_t1[2].slot_w - 0.2266).abs() < 1e-6);
+
+        let (g_p, w_p) = tabular_glyph_positions("+1.1", digit_w, bahnschrift);
+        let (_, w_n) = tabular_glyph_positions("-4.8", digit_w, bahnschrift);
+        assert!((w_p - w_n).abs() < 1e-6);
+        assert!((w_p - (3.0 * digit_w + 0.2266)).abs() < 1e-6);
+        assert!((g_p[2].slot_w - 0.2266).abs() < 1e-6);
     }
 
     #[test]
@@ -2563,13 +3095,15 @@ mod tests {
                 assert!(l.lcd_y >= l.y && l.lcd_y + l.lcd_h <= l.y + l.h);
                 if mode == hud_mode::FULL {
                     assert!(l.chart_x >= l.lcd_x && l.chart_x + l.chart_w <= l.lcd_x + l.lcd_w);
-                    assert!(FULL_B1_LBL_CAP_Y + cap_h(T_LABEL) < FULL_B1_HERO_CAP_Y);
+                    let b1_lbl_gap = FULL_B1_HERO_CAP_Y - (FULL_B1_LBL_CAP_Y + cap_h(T_LABEL));
+                    assert!(b1_lbl_gap >= 0.010, "Band 1 label->value gap too tight: {b1_lbl_gap}");
                     assert!(FULL_B1_HERO_CAP_Y + cap_h(T_HERO) < FULL_PWR_CHART_Y);
                     assert!(FULL_PWR_CHART_Y + l.chart_h < FULL_DIV_B1_B2);
 
                     assert!(FULL_DIV_B1_B2 < FULL_B2_LBL_CAP_Y);
-                    assert!(FULL_B2_LBL_CAP_Y + cap_h(T_LABEL) < FULL_B2_HERO_CAP_Y);
-                    assert!(FULL_B2_HERO_CAP_Y + cap_h(T_HERO) < FULL_ELEV_CHART_Y);
+                    let b2_lbl_gap = FULL_B2_VAL_CAP_Y - (FULL_B2_LBL_CAP_Y + cap_h(T_LABEL));
+                    assert!(b2_lbl_gap >= 0.010, "Band 2 label->value gap too tight: {b2_lbl_gap}");
+                    assert!(FULL_B2_VAL_CAP_Y + cap_h(T_VAL) < FULL_ELEV_CHART_Y);
                     assert!(FULL_ELEV_CHART_Y + l.chart_h < FULL_DIV_B2_B3);
 
                     assert!(FULL_DIV_B2_B3 < FULL_R1_LBL_CAP_Y);
@@ -2596,7 +3130,8 @@ mod tests {
                     let tex_aspect = CHART_W as f32 / CHART_H as f32;
                     assert!((chart_phys_aspect - tex_aspect).abs() < 1e-3);
                 } else if mode == hud_mode::COMPACT {
-                    assert!(COMPACT_HDR_CAP_Y + cap_h(T_LABEL) < COMPACT_HERO_CAP_Y);
+                    let c_lbl_gap = COMPACT_HERO_CAP_Y - (COMPACT_HDR_CAP_Y + cap_h(T_LABEL));
+                    assert!(c_lbl_gap >= 0.010, "Compact label->value gap too tight: {c_lbl_gap}");
                     assert!(COMPACT_HERO_CAP_Y + cap_h(T_HERO) < COMPACT_SUB_CAP_Y);
                     assert!(COMPACT_SUB_CAP_Y + cap_h(T_SUB) < COMPACT_DIV_HERO);
                     assert!(COMPACT_DIV_HERO < COMPACT_R1_LBL_CAP_Y);
@@ -2630,10 +3165,14 @@ mod tests {
                     "footer overflow for mode={mode} aspect={aspect:.3}"
                 );
 
-                // Steer bar row worst-case badge (`• AUTO · ROAD`) + angle (`-35.0°`).
+                // Steer bar row worst-case badge (`• AUTO · ROAD`) + tabular angle (`-35.0°`).
                 let mode_w_hu =
                     TOKEN_DOT_H + TOKEN_DOT_GAP_HU + estimate_text_width_hu("AUTO · ROAD", T_TAG);
-                let angle_w_hu = estimate_text_width_hu("-35.0°", T_SUB);
+                let sub_digit_hu = estimate_text_width_hu("4", T_SUB);
+                let mut buf = [0u8; 4];
+                let angle_w_hu = tabular_advance_width_with("-35.0°", sub_digit_hu, |ch| {
+                    estimate_text_width_hu(ch.encode_utf8(&mut buf), T_SUB)
+                });
                 assert!(
                     mode_w_hu <= STEER_MODE_RESERVE_HU,
                     "AUTO · ROAD ({mode_w_hu:.4} HU) exceeds reserve ({STEER_MODE_RESERVE_HU:.4} HU)"
@@ -2651,28 +3190,31 @@ mod tests {
                 );
             }
 
-            // Minimal pill worst-case dynamic width with CTRL OFF.
+            // Minimal pill worst-case dynamic tabular width with CTRL OFF.
             let min_layout = HudLayout::compute(aspect, hud_mode::MINIMAL);
+            let val_d_hu = estimate_text_width_hu("4", T_VAL);
+            let sub_d_hu = estimate_text_width_hu("4", T_SUB);
+            let sub_dot_hu = estimate_text_width_hu(".", T_SUB);
             let worst_hu = MINIMAL_PAD_X_HU * 2.0
                 + MINIMAL_DOT_H
                 + 0.009
-                + estimate_text_width_hu("1000", T_VAL)
+                + val_d_hu * 4.0 // "1000"
                 + UNIT_GAP_HU
                 + estimate_text_width_hu("W", T_UNIT)
                 + MINIMAL_ITEM_GAP_HU
-                + estimate_text_width_hu("6.50", T_SUB)
+                + (sub_d_hu * 3.0 + sub_dot_hu) // "6.50"
                 + SUB_GAP_HU
                 + estimate_text_width_hu("W/kg", T_SUB)
                 + MINIMAL_ITEM_GAP_HU
-                + estimate_text_width_hu("100.0", T_SUB)
+                + (sub_d_hu * 4.0 + sub_dot_hu) // "100.0"
                 + SUB_GAP_HU
                 + estimate_text_width_hu("km/h", T_SUB)
                 + MINIMAL_ITEM_GAP_HU
-                + estimate_text_width_hu("+12.5", T_SUB)
+                + (sub_d_hu * 4.0 + sub_dot_hu) // "+12.5"
                 + PCT_GAP_HU
                 + estimate_text_width_hu("%", T_SUB)
                 + MINIMAL_ITEM_GAP_HU
-                + estimate_text_width_hu("199", T_SUB)
+                + sub_d_hu * 3.0 // "199"
                 + SUB_GAP_HU
                 + estimate_text_width_hu("bpm", T_SUB)
                 + MINIMAL_ITEM_GAP_HU
@@ -2798,14 +3340,29 @@ mod tests {
             for mode in [hud_mode::FULL, hud_mode::COMPACT] {
                 let layout = HudLayout::compute(aspect, mode);
                 let col_w = layout.col_mid_x - hu_to_x(CELL_MID_GAP_HU, layout.aspect) - layout.content_x;
+                let val_d_hu = estimate_text_width_hu("4", T_VAL);
+                let val_dot_hu = estimate_text_width_hu(".", T_VAL);
+                let sub_d_hu = estimate_text_width_hu("4", T_SUB);
+                let sub_dot_hu = estimate_text_width_hu(".", T_SUB);
+                let mut buf = [0u8; 4];
                 for rt in &routes {
                     for imperial in [false, true] {
                         let d = format_route_dist(rt, imperial);
-                        let val_w = estimate_text_width_hu(&d.done_text, T_VAL) / layout.aspect
+                        let done_w = (val_d_hu * 3.0 + val_dot_hu).max(tabular_advance_width_with(
+                            &d.done_text,
+                            val_d_hu,
+                            |ch| estimate_text_width_hu(ch.encode_utf8(&mut buf), T_VAL),
+                        ));
+                        let rem_w = (sub_d_hu * 3.0 + sub_dot_hu).max(tabular_advance_width_with(
+                            &d.rem_text,
+                            sub_d_hu,
+                            |ch| estimate_text_width_hu(ch.encode_utf8(&mut buf), T_SUB),
+                        ));
+                        let val_w = done_w / layout.aspect
                             + hu_to_x(UNIT_GAP_HU, layout.aspect)
                             + estimate_text_width_hu(d.unit_text, T_UNIT) / layout.aspect
                             + hu_to_x(INLINE_SUB_GAP_HU, layout.aspect)
-                            + estimate_text_width_hu(&d.rem_text, T_SUB) / layout.aspect
+                            + rem_w / layout.aspect
                             + hu_to_x(SUB_GAP_HU, layout.aspect)
                             + estimate_text_width_hu("LEFT", T_SUB) / layout.aspect;
                         assert!(
@@ -2826,8 +3383,10 @@ mod tests {
         assert!(format_upcoming_terrain_tag(None, true).is_none());
         let rt = RouteTarget {
             active: true,
-            upcoming_step_m: 50,
-            upcoming_elev_dm: (0i16..41).map(|i| 100 + (i.min(20)) * 5 + (i - 20).max(0) * 0).collect(),
+            loop_route: true,
+            upcoming_step_m: 25,
+            upcoming_origin_m: 0.0,
+            upcoming_elev_dm: (0i16..81).map(|i| 100 + (i.min(40)) * 5 / 2).collect(),
             ..RouteTarget::default()
         };
         let imp = format_upcoming_terrain_tag(Some(&rt), true).expect("imperial tag");
@@ -2836,6 +3395,79 @@ mod tests {
 
         let met = format_upcoming_terrain_tag(Some(&rt), false).expect("metric tag");
         assert_eq!(met, "NEXT 2.0 km · Δ 10 m");
+
+        // World-anchored origin_m=-12.5 and non-loop distance_remaining_m clamp align Δ consistently.
+        let shifted = RouteTarget {
+            active: true,
+            loop_route: false,
+            distance_remaining_m: 120.0,
+            upcoming_step_m: 25,
+            upcoming_origin_m: -12.5,
+            // d = [-12.5, 12.5, 37.5, 62.5, 87.5, 112.5, 120.0]
+            upcoming_elev_dm: vec![0, 100, 100, 100, 100, 100, 200],
+            ..RouteTarget::default()
+        };
+        // At NOW (d=0), interp between 0 and 100 dm is 50 dm (5.0 m); peak at d=120 is 20.0 m -> Δ 15 m.
+        assert_eq!(
+            format_upcoming_terrain_tag(Some(&shifted), false).as_deref(),
+            Some("NEXT 0.1 km · Δ 15 m")
+        );
+    }
+
+    #[test]
+    fn elev_dirty_triggers_at_5hz_while_pwr_stays_1hz_and_resets_on_route_change() {
+        let mut hud = HudRenderer::new();
+        hud.pwr_dirty = false;
+        hud.elev_dirty = false;
+
+        let rt0 = RouteTarget {
+            active: true,
+            loop_route: false,
+            total_distance_m: 5000.0,
+            wp_total: 20,
+            distance_done_m: 100.0,
+            distance_remaining_m: 4900.0,
+            upcoming_step_m: 25,
+            upcoming_origin_m: 0.0,
+            upcoming_elev_dm: vec![100; 81],
+            ..RouteTarget::default()
+        };
+        hud.observe_route_for_elev(Some(&rt0));
+        assert!(!hud.pwr_dirty);
+        assert!(hud.elev_dirty);
+        hud.elev_dirty = false;
+
+        // Small jitter (< 0.5 m) does not mark elev dirty.
+        let mut rt1 = rt0.clone();
+        rt1.distance_done_m = 100.3;
+        rt1.upcoming_origin_m = -0.3;
+        hud.observe_route_for_elev(Some(&rt1));
+        assert!(!hud.elev_dirty);
+        assert!(!hud.pwr_dirty);
+
+        // Moving >= 0.5 m marks ONLY elev_dirty (leaving pwr_dirty false for 1 Hz).
+        let mut rt2 = rt0.clone();
+        rt2.distance_done_m = 101.0;
+        rt2.upcoming_origin_m = -1.0;
+        hud.observe_route_for_elev(Some(&rt2));
+        assert!(hud.elev_dirty);
+        assert!(!hud.pwr_dirty);
+        hud.elev_dirty = false;
+
+        // Seed range tracker and prove negative distance jump / route toggle resets it.
+        hud.elev_range.update([10.0, 20.0].into_iter());
+        assert!(hud.elev_range.initialized);
+        let mut rt_back = rt2.clone();
+        rt_back.distance_done_m = 50.0;
+        hud.observe_route_for_elev(Some(&rt_back));
+        assert!(!hud.elev_range.initialized);
+        assert!(hud.elev_dirty);
+
+        hud.elev_range.update([10.0, 20.0].into_iter());
+        hud.elev_dirty = false;
+        hud.observe_route_for_elev(None);
+        assert!(!hud.elev_range.initialized);
+        assert!(hud.elev_dirty);
     }
 
     #[test]

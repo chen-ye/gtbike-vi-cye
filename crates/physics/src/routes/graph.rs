@@ -15,6 +15,17 @@ use super::types::{
     ROAD_CLASS_PAVED, ROAD_CLASS_RAIL, ROAD_CLASS_TUNNEL, ROAD_CLASS_WATER,
 };
 
+type RawRoadNode = (f32, f32, f32, Vec<u32>);
+
+const POLARITY_CELL_M: f32 = 60.0;
+const POLARITY_MIN_EDGE_LEN_M: f32 = 15.0;
+const POLARITY_MAX_DOT: f32 = -0.95;
+const POLARITY_MIN_LAT_M: f32 = 5.0;
+const POLARITY_MAX_LAT_M: f32 = 45.0;
+const POLARITY_MAX_ALONG_M: f32 = 30.0;
+const POLARITY_MAX_DZ_M: f32 = 5.0;
+const POLARITY_MIN_PAIRS: usize = 100;
+
 #[derive(Deserialize)]
 struct RawRoadGraph {
     regions: HashMap<String, RawRegion>,
@@ -22,7 +33,7 @@ struct RawRoadGraph {
 
 #[derive(Deserialize)]
 struct RawRegion {
-    nodes: Vec<(f32, f32, f32, Vec<u32>)>,
+    nodes: Vec<RawRoadNode>,
 }
 
 #[derive(Deserialize)]
@@ -87,16 +98,7 @@ impl RoadGraph {
         let raw_graph: RawRoadGraph = serde_json::from_reader(BufReader::new(graph_file))
             .map_err(|e| format!("failed to parse road graph {}: {e}", graph_path.display()))?;
 
-        let region = if let Some(main) = raw_graph.regions.get("main") {
-            main
-        } else {
-            let first_key = raw_graph
-                .regions
-                .keys()
-                .min()
-                .ok_or_else(|| "road graph contains no regions".to_string())?;
-            &raw_graph.regions[first_key]
-        };
+        let mut raw_nodes = extract_main_region_nodes(raw_graph)?;
 
         let raw_shapes = if let Some(sp) = shapes_path {
             let shapes_file = File::open(sp)
@@ -109,10 +111,11 @@ impl RoadGraph {
         };
 
         let (node_class, node_flags) = meta_path
-            .map(|mp| load_optional_meta(mp, region.nodes.len()))
+            .map(|mp| load_optional_meta(mp, raw_nodes.len()))
             .unwrap_or_default();
 
-        Self::from_raw_nodes_with_meta(region.nodes.clone(), raw_shapes, node_class, node_flags)
+        normalize_raw_oneway_polarity(&mut raw_nodes, &node_class, &node_flags);
+        Self::from_raw_nodes_with_meta(raw_nodes, raw_shapes, node_class, node_flags)
     }
 
     /// Construct a `RoadGraph` from raw JSON strings (handy for unit tests).
@@ -124,16 +127,7 @@ impl RoadGraph {
     ) -> Result<Self, String> {
         let raw_graph: RawRoadGraph = serde_json::from_str(graph_json)
             .map_err(|e| format!("failed to parse road graph json: {e}"))?;
-        let region = if let Some(main) = raw_graph.regions.get("main") {
-            main
-        } else {
-            let first_key = raw_graph
-                .regions
-                .keys()
-                .min()
-                .ok_or_else(|| "road graph contains no regions".to_string())?;
-            &raw_graph.regions[first_key]
-        };
+        let mut raw_nodes = extract_main_region_nodes(raw_graph)?;
         let raw_shapes = match shapes_json {
             Some(sj) => serde_json::from_str::<RawRoadShapes>(sj)
                 .map_err(|e| format!("failed to parse road shapes json: {e}"))?
@@ -141,9 +135,10 @@ impl RoadGraph {
             None => Vec::new(),
         };
         let (node_class, node_flags) = meta_json
-            .map(|mj| parse_optional_meta_str(mj, region.nodes.len()))
+            .map(|mj| parse_optional_meta_str(mj, raw_nodes.len()))
             .unwrap_or_default();
-        Self::from_raw_nodes_with_meta(region.nodes.clone(), raw_shapes, node_class, node_flags)
+        normalize_raw_oneway_polarity(&mut raw_nodes, &node_class, &node_flags);
+        Self::from_raw_nodes_with_meta(raw_nodes, raw_shapes, node_class, node_flags)
     }
 
     /// Attach per-node road class metadata (clears `node_flags`). Ignored if length does not
@@ -491,6 +486,201 @@ impl RoadGraph {
     pub fn node_pos(&self, idx: usize) -> Option<[f32; 3]> {
         self.nodes.get(idx).map(|n| [n.x, n.y, n.z])
     }
+
+    /// Return all strictly one-way directed edges `(from, to)` in their legal forward direction.
+    pub fn oneway_edges(&self) -> Vec<(u32, u32)> {
+        let mut out = Vec::with_capacity(self.raw_oneway_edges.len());
+        for (&key, &dir) in &self.raw_oneway_edges {
+            let lo = (key >> 32) as u32;
+            let hi = key as u32;
+            match dir {
+                OnewayDir::Forward => out.push((lo, hi)),
+                OnewayDir::Reverse => out.push((hi, lo)),
+                OnewayDir::TwoWay => {}
+            }
+        }
+        out
+    }
+}
+
+fn extract_main_region_nodes(mut raw_graph: RawRoadGraph) -> Result<Vec<RawRoadNode>, String> {
+    if let Some(main) = raw_graph.regions.remove("main") {
+        return Ok(main.nodes);
+    }
+    let first_key = raw_graph
+        .regions
+        .keys()
+        .min()
+        .cloned()
+        .ok_or_else(|| "road graph contains no regions".to_string())?;
+    Ok(raw_graph
+        .regions
+        .remove(&first_key)
+        .expect("selected region key exists")
+        .nodes)
+}
+
+#[inline]
+fn is_rail_raw(node_idx: usize, node_class: &[u8], node_flags: &[u16]) -> bool {
+    node_class.get(node_idx).copied() == Some(ROAD_CLASS_RAIL)
+        || node_flags
+            .get(node_idx)
+            .copied()
+            .is_some_and(|f| NodeFlags(f).is_rail())
+}
+
+/// Detect and transpose globally inverted (LHD) one-way road graphs back to US RHD polarity.
+///
+/// Upstream `GTAVIMap` emitted strictly one-way links from GTA VI's `LanesFromOtherNode`
+/// (`B -> A`) instead of `LanesToOtherNode` (`A -> B`), placing opposing divided-highway
+/// carriageways on the right (`cross < 0`) instead of the left (`cross > 0`).
+///
+/// Counts antiparallel, nearby strictly one-way edge pairs (skipping rail nodes when metadata
+/// is available). Transposes all directed links in-place only when at least 100 pairs are
+/// observed and inverted pairs exceed RHD pairs by more than 3x, leaving synthetic fixtures
+/// untouched and remaining idempotent if upstream fixes its exporter.
+fn normalize_raw_oneway_polarity(
+    raw_nodes: &mut [RawRoadNode],
+    node_class: &[u8],
+    node_flags: &[u16],
+) -> bool {
+    let node_count = raw_nodes.len();
+    if node_count == 0 || node_count > u32::MAX as usize {
+        return false;
+    }
+
+    let mut directed_set: HashSet<u64> = HashSet::new();
+    for (u_idx, &(_, _, _, ref enc_edges)) in raw_nodes.iter().enumerate() {
+        let u = u_idx as u32;
+        for &enc in enc_edges {
+            let v = enc >> 1;
+            if (v as usize) < node_count && v != u {
+                directed_set.insert(edge_key(u, v));
+            }
+        }
+    }
+
+    struct OnewaySeg {
+        mx: f32,
+        my: f32,
+        mz: f32,
+        dx: f32,
+        dy: f32,
+    }
+
+    let mut segs: Vec<OnewaySeg> = Vec::new();
+    let mut seg_seen: HashSet<u64> = HashSet::new();
+    let mut grid: HashMap<(i32, i32), Vec<usize>> = HashMap::new();
+
+    for (u_idx, &(ax, ay, az, ref enc_edges)) in raw_nodes.iter().enumerate() {
+        if is_rail_raw(u_idx, node_class, node_flags) || !ax.is_finite() || !ay.is_finite() || !az.is_finite() {
+            continue;
+        }
+        let u = u_idx as u32;
+        for &enc in enc_edges {
+            let v = enc >> 1;
+            let v_idx = v as usize;
+            if v_idx >= node_count || v == u || is_rail_raw(v_idx, node_class, node_flags) {
+                continue;
+            }
+            if directed_set.contains(&edge_key(v, u)) || !seg_seen.insert(edge_key(u, v)) {
+                continue;
+            }
+            let (bx, by, bz, _) = raw_nodes[v_idx];
+            if !bx.is_finite() || !by.is_finite() || !bz.is_finite() {
+                continue;
+            }
+            let vx = bx - ax;
+            let vy = by - ay;
+            let len = vx.hypot(vy);
+            if !len.is_finite() || len < POLARITY_MIN_EDGE_LEN_M {
+                continue;
+            }
+            let mx = (ax + bx) * 0.5;
+            let my = (ay + by) * 0.5;
+            let mz = (az + bz) * 0.5;
+            let cell = (
+                (mx / POLARITY_CELL_M).floor() as i32,
+                (my / POLARITY_CELL_M).floor() as i32,
+            );
+            let seg_idx = segs.len();
+            segs.push(OnewaySeg {
+                mx,
+                my,
+                mz,
+                dx: vx / len,
+                dy: vy / len,
+            });
+            grid.entry(cell).or_default().push(seg_idx);
+        }
+    }
+    drop(directed_set);
+    drop(seg_seen);
+
+    let mut left_count = 0usize;
+    let mut right_count = 0usize;
+    for (i, seg) in segs.iter().enumerate() {
+        let cx = (seg.mx / POLARITY_CELL_M).floor() as i32;
+        let cy = (seg.my / POLARITY_CELL_M).floor() as i32;
+        for oy in -1..=1 {
+            for ox in -1..=1 {
+                let Some(bucket) = grid.get(&(cx + ox, cy + oy)) else {
+                    continue;
+                };
+                for &j in bucket {
+                    if j <= i {
+                        continue;
+                    }
+                    let other = &segs[j];
+                    if (other.mz - seg.mz).abs() > POLARITY_MAX_DZ_M {
+                        continue;
+                    }
+                    if seg.dx * other.dx + seg.dy * other.dy >= POLARITY_MAX_DOT {
+                        continue;
+                    }
+                    let rx = other.mx - seg.mx;
+                    let ry = other.my - seg.my;
+                    let along = rx * seg.dx + ry * seg.dy;
+                    if along.abs() >= POLARITY_MAX_ALONG_M {
+                        continue;
+                    }
+                    let cross = seg.dx * ry - seg.dy * rx;
+                    let lat = cross.abs();
+                    if !(POLARITY_MIN_LAT_M..=POLARITY_MAX_LAT_M).contains(&lat) {
+                        continue;
+                    }
+                    if cross > 0.0 {
+                        left_count += 1;
+                    } else {
+                        right_count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if (left_count + right_count) < POLARITY_MIN_PAIRS
+        || right_count <= left_count.saturating_mul(3)
+    {
+        return false;
+    }
+
+    let mut transposed: Vec<Vec<u32>> = vec![Vec::new(); node_count];
+    for (u_idx, &(_, _, _, ref enc_edges)) in raw_nodes.iter().enumerate() {
+        let u = u_idx as u32;
+        for &enc in enc_edges {
+            let v = enc >> 1;
+            if (v as usize) >= node_count || v == u {
+                continue;
+            }
+            let flag = enc & 1;
+            transposed[v as usize].push((u << 1) | flag);
+        }
+    }
+    for (node, links) in raw_nodes.iter_mut().zip(transposed) {
+        node.3 = links;
+    }
+    true
 }
 
 fn compute_components(
@@ -670,5 +860,85 @@ mod tests {
         .unwrap();
         assert!(mismatched_flags.has_meta());
         assert!(!mismatched_flags.has_node_flags());
+    }
+
+    fn make_divided_corridor(pairs: usize, rhd: bool, no_gps_flag: u32) -> Vec<RawRoadNode> {
+        let mut nodes = Vec::with_capacity(pairs * 4);
+        for i in 0..pairs {
+            let base = (i * 4) as u32;
+            let y = i as f32 * 200.0;
+            let flag = no_gps_flag & 1;
+            if rhd {
+                // Lower carriageway goes East (+X); opposing upper carriageway sits on LEFT (+Y).
+                nodes.push((0.0, y, 0.0, vec![((base + 1) << 1) | flag]));
+                nodes.push((30.0, y, 0.0, vec![]));
+                nodes.push((0.0, y + 20.0, 0.0, vec![]));
+                nodes.push((30.0, y + 20.0, 0.0, vec![((base + 2) << 1) | flag]));
+            } else {
+                // Inverted LHD: lower carriageway goes West (-X); opposing upper sits on RIGHT (+Y).
+                nodes.push((0.0, y, 0.0, vec![]));
+                nodes.push((30.0, y, 0.0, vec![(base << 1) | flag]));
+                nodes.push((0.0, y + 20.0, 0.0, vec![((base + 3) << 1) | flag]));
+                nodes.push((30.0, y + 20.0, 0.0, vec![]));
+            }
+        }
+        nodes
+    }
+
+    #[test]
+    fn normalize_oneway_polarity_transposes_lhd_is_idempotent_and_skips_rhd_small_and_rail() {
+        // Inverted LHD fixture (>= 100 pairs) transposes to RHD, preserves no_gps bit, and is idempotent.
+        let mut lhd = make_divided_corridor(120, false, 1);
+        assert!(normalize_raw_oneway_polarity(&mut lhd, &[], &[]));
+        assert_eq!(lhd[0].3, vec![(1 << 1) | 1]);
+        assert!(lhd[1].3.is_empty());
+        assert!(lhd[2].3.is_empty());
+        assert_eq!(lhd[3].3, vec![(2 << 1) | 1]);
+        // Second call sees RHD and leaves links untouched.
+        let after_first = lhd.clone();
+        assert!(!normalize_raw_oneway_polarity(&mut lhd, &[], &[]));
+        assert_eq!(lhd, after_first);
+
+        // Already-correct RHD fixture stays untouched.
+        let mut rhd = make_divided_corridor(120, true, 0);
+        let rhd_before = rhd.clone();
+        assert!(!normalize_raw_oneway_polarity(&mut rhd, &[], &[]));
+        assert_eq!(rhd, rhd_before);
+
+        // Small synthetic inverted fixture (< 100 pairs) stays untouched.
+        let mut small = make_divided_corridor(50, false, 0);
+        let small_before = small.clone();
+        assert!(!normalize_raw_oneway_polarity(&mut small, &[], &[]));
+        assert_eq!(small, small_before);
+
+        // Rail-classified nodes are ignored when metadata is provided (both ROAD_CLASS_RAIL and FLAG_RAIL).
+        let mut rail_cls = make_divided_corridor(120, false, 0);
+        let all_rail = vec![ROAD_CLASS_RAIL; rail_cls.len()];
+        let rail_cls_before = rail_cls.clone();
+        assert!(!normalize_raw_oneway_polarity(&mut rail_cls, &all_rail, &[]));
+        assert_eq!(rail_cls, rail_cls_before);
+
+        let mut rail_flag = make_divided_corridor(120, false, 0);
+        let all_paved = vec![ROAD_CLASS_PAVED; rail_flag.len()];
+        let all_flag_rail = vec![FLAG_RAIL; rail_flag.len()];
+        let rail_flag_before = rail_flag.clone();
+        assert!(!normalize_raw_oneway_polarity(&mut rail_flag, &all_paved, &all_flag_rail));
+        assert_eq!(rail_flag, rail_flag_before);
+
+        // Loader normalizes inverted LHD JSON while `from_raw_nodes` stays canonical.
+        let raw_lhd = make_divided_corridor(110, false, 0);
+        let canonical = RoadGraph::from_raw_nodes(raw_lhd.clone(), vec![]).unwrap();
+        let canonical_ow: HashSet<(u32, u32)> = canonical.oneway_edges().into_iter().collect();
+        assert!(canonical_ow.contains(&(1, 0)));
+        assert!(canonical_ow.contains(&(2, 3)));
+
+        let json_nodes = serde_json::to_string(&raw_lhd).unwrap();
+        let graph_json = format!(r#"{{"regions":{{"main":{{"nodes":{json_nodes}}}}}}}"#);
+        let loaded = RoadGraph::load_from_json_with_meta(&graph_json, None, None).unwrap();
+        let loaded_ow: HashSet<(u32, u32)> = loaded.oneway_edges().into_iter().collect();
+        assert!(loaded_ow.contains(&(0, 1)));
+        assert!(loaded_ow.contains(&(3, 2)));
+        assert!(!loaded_ow.contains(&(1, 0)));
+        assert!(!loaded_ow.contains(&(2, 3)));
     }
 }

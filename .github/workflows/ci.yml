@@ -76,7 +76,7 @@ jobs:
         run: bun run typecheck
 
       - name: Run web unit tests
-        run: bun test tests/ble-parsers.test.js tests/route-model.test.js tests/route-interaction.test.js
+        run: bun test tests/ble-parsers.test.js tests/route-model.test.js tests/route-interaction.test.js tests/map-url-state.test.js
 
       - name: Download built release bridge binary
         uses: actions/download-artifact@v4
@@ -87,6 +87,7 @@ jobs:
       - name: Install Playwright Chromium
         run: bun x playwright install chromium
 
+      # GitHub Actions sets CI=true, so playwright.config.js uses SwiftShader WebGL here (hardware D3D11 locally).
       - name: Run Playwright E2E tests
         run: bun run test:e2e
 

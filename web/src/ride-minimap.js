@@ -1,4 +1,4 @@
-import { LitElement, html, svg } from 'lit';
+import { LitElement, html } from 'lit';
 import * as maplibregl from 'maplibre-gl';
 import {
   EMPTY_LINE_FC,
@@ -7,21 +7,25 @@ import {
   MAP_ATTRIBUTION_COMPACT,
   MAP_GLYPHS_URL,
   MAP_MAX_BOUNDS,
+  buildLandmarkLayers,
+  buildLandmarksGeoJson,
   buildRegionSymbolLayers,
   buildRegionsGeoJson,
   buildRouteArrowLayer,
   buildShieldSymbolLayer,
   buildShieldsGeoJson,
-  canUseWebGL,
   ensurePmtilesProtocol,
   gameToLngLat,
   gtaHeadingToBearing,
+  isWebGLAvailable,
   pointsToLineFc,
   prefersReducedMotion,
-  ringsToSvgPath,
-  sampleRouteArrows,
 } from './map-common.js';
-import { registerRouteArrowIcons } from './map-icons.js';
+import {
+  registerHighwayShieldIcons,
+  registerMapPoiIcons,
+  registerRouteArrowIcons,
+} from './map-icons.js';
 import { hasLiveRiderPos } from './ride-store.js';
 
 /**
@@ -29,12 +33,13 @@ import { hasLiveRiderPos } from './ride-store.js';
  * @typedef {import('./client.js').UiSnapshot} UiSnapshot
  * @typedef {import('./client.js').RoutePoint} RoutePoint
  * @typedef {import('./client.js').RouteDefinition} RouteDefinition
- * @typedef {import('./client.js').BasemapData} BasemapData
  * @typedef {import('./ride-store.js').RideSessionStore} RideSessionStore
  */
 
 const MINIMAP_ZOOM = 14.5;
-const SVG_SPAN_M = 760;
+const MINIMAP_MIN_ZOOM = 8;
+const MINIMAP_MAX_ZOOM = 16;
+const MINIMAP_ZOOM_STEP = 0.75;
 
 /** @returns {import('maplibre-gl').StyleSpecification} */
 function buildMinimapStyle() {
@@ -54,6 +59,10 @@ function buildMinimapStyle() {
         data: EMPTY_POINT_FC,
       },
       'highway-shields': {
+        type: 'geojson',
+        data: EMPTY_POINT_FC,
+      },
+      'scenic-landmarks': {
         type: 'geojson',
         data: EMPTY_POINT_FC,
       },
@@ -84,6 +93,7 @@ function buildMinimapStyle() {
       },
       ...buildRegionSymbolLayers('night', { subtle: true }),
       buildShieldSymbolLayer('night', { subtle: true }),
+      ...buildLandmarkLayers('night', { subtle: true, visible: true, includeSelection: false }),
       {
         id: 'active-route-casing',
         type: 'line',
@@ -159,8 +169,7 @@ export class GtbRideMinimap extends LitElement {
     store: { attribute: false },
     snapshot: { attribute: false },
     embedded: { type: Boolean },
-    mapMode: { state: true },
-    basemap: { state: true },
+    webglUnavailable: { state: true },
     activeRouteDef: { state: true },
     trail: { state: true },
     hasMapAttribution: { state: true },
@@ -177,8 +186,10 @@ export class GtbRideMinimap extends LitElement {
   /** @type {() => void} */
   #onStoreChange;
   #styleReady = false;
-  #tileLoaded = false;
   #lastCameraAt = 0;
+  /** @type {number | null} */
+  #cameraFlushTimer = null;
+  #userZoom = MINIMAP_ZOOM;
   /** @type {string} */
   #lastActiveRouteKey = '';
   #overlaysRequested = false;
@@ -186,6 +197,8 @@ export class GtbRideMinimap extends LitElement {
   #regionsFc = EMPTY_POINT_FC;
   /** @type {GeoJSON.FeatureCollection<GeoJSON.Point>} */
   #shieldsFc = EMPTY_POINT_FC;
+  /** @type {GeoJSON.FeatureCollection<GeoJSON.Point>} */
+  #landmarksFc = EMPTY_POINT_FC;
 
   constructor() {
     super();
@@ -196,10 +209,7 @@ export class GtbRideMinimap extends LitElement {
     /** @type {UiSnapshot | null} */
     this.snapshot = null;
     this.embedded = false;
-    /** @type {'maplibre' | 'svg'} */
-    this.mapMode = canUseWebGL() ? 'maplibre' : 'svg';
-    /** @type {BasemapData | null} */
-    this.basemap = null;
+    this.webglUnavailable = !isWebGLAvailable();
     /** @type {RouteDefinition | null} */
     this.activeRouteDef = null;
     /** @type {RoutePoint[]} */
@@ -211,6 +221,11 @@ export class GtbRideMinimap extends LitElement {
     };
   }
 
+  /** @returns {import('maplibre-gl').Map | null} */
+  get mapInstance() {
+    return this.#map;
+  }
+
   createRenderRoot() {
     return this;
   }
@@ -218,9 +233,7 @@ export class GtbRideMinimap extends LitElement {
   connectedCallback() {
     super.connectedCallback();
     this.#bindStore(this.store);
-    if (this.mapMode === 'svg') {
-      void this.#loadBasemap();
-    } else {
+    if (!this.webglUnavailable) {
       void this.#loadMapOverlays();
     }
   }
@@ -260,10 +273,10 @@ export class GtbRideMinimap extends LitElement {
     if (changed.has('store')) {
       this.#bindStore(this.store);
     }
-    if (changed.has('client') && this.client && this.mapMode === 'maplibre') {
+    if (changed.has('client') && this.client && !this.webglUnavailable) {
       void this.#loadMapOverlays();
     }
-    if (this.mapMode === 'maplibre' && !this.#map) {
+    if (!this.webglUnavailable && !this.#map) {
       this.#initMap();
     }
     if (changed.has('snapshot')) {
@@ -290,9 +303,10 @@ export class GtbRideMinimap extends LitElement {
   async #loadMapOverlays() {
     if (!this.client || this.#overlaysRequested) return;
     this.#overlaysRequested = true;
-    const [regionsRes, shieldsRes] = await Promise.allSettled([
+    const [regionsRes, shieldsRes, landmarksRes] = await Promise.allSettled([
       this.client.getMapRegions(),
       this.client.getMapShields(),
+      this.client.getMapLandmarks(),
     ]);
     if (regionsRes.status === 'fulfilled') {
       this.#regionsFc = buildRegionsGeoJson(regionsRes.value);
@@ -302,8 +316,14 @@ export class GtbRideMinimap extends LitElement {
       this.#shieldsFc = buildShieldsGeoJson(shieldsRes.value);
       this.#syncShieldsLayer();
     }
+    if (landmarksRes.status === 'fulfilled') {
+      this.#landmarksFc = buildLandmarksGeoJson(landmarksRes.value);
+      this.#syncLandmarksLayer();
+    }
     this.hasMapAttribution =
-      this.#regionsFc.features.length > 0 || this.#shieldsFc.features.length > 0;
+      this.#regionsFc.features.length > 0 ||
+      this.#shieldsFc.features.length > 0 ||
+      this.#landmarksFc.features.length > 0;
   }
 
   #syncRegionsLayer() {
@@ -322,25 +342,17 @@ export class GtbRideMinimap extends LitElement {
     }
   }
 
-  async #loadBasemap() {
-    if (!this.client || this.basemap) return;
-    try {
-      const cfg = await this.client.getMapConfig();
-      if (!cfg?.has_basemap) return;
-      const data = await this.client.getBasemap();
-      if (data?.bounds) {
-        this.basemap = data;
-      }
-    } catch {
-      // Grid fallback remains active without basemap file.
+  #syncLandmarksLayer() {
+    if (!this.#map || !this.#styleReady) return;
+    const src = this.#map.getSource('scenic-landmarks');
+    if (src && 'setData' in src && typeof src.setData === 'function') {
+      src.setData(this.#landmarksFc);
     }
   }
 
-  #activateSvgFallback() {
-    if (this.mapMode === 'svg') return;
+  #markWebGLUnavailable() {
     this.#destroyMap();
-    this.mapMode = 'svg';
-    void this.#loadBasemap();
+    this.webglUnavailable = true;
   }
 
   #initMap() {
@@ -361,10 +373,10 @@ export class GtbRideMinimap extends LitElement {
         container,
         style: buildMinimapStyle(),
         center,
-        zoom: hasRider ? MINIMAP_ZOOM : 11,
+        zoom: hasRider ? this.#userZoom : 11,
         bearing,
-        minZoom: 8,
-        maxZoom: 16,
+        minZoom: MINIMAP_MIN_ZOOM,
+        maxZoom: MINIMAP_MAX_ZOOM,
         maxBounds: MAP_MAX_BOUNDS,
         interactive: false,
         attributionControl: false,
@@ -372,29 +384,28 @@ export class GtbRideMinimap extends LitElement {
 
       map.on('style.load', () => {
         this.#styleReady = true;
+        registerMapPoiIcons(map);
         registerRouteArrowIcons(map);
+        registerHighwayShieldIcons(map, 'night');
         this.#syncRegionsLayer();
         this.#syncShieldsLayer();
+        this.#syncLandmarksLayer();
         this.#syncTrailLayer();
         this.#syncActiveRouteLayer();
         this.#syncNextWpLayer();
         this.#syncMapCamera(true);
       });
 
-      map.on('sourcedata', (ev) => {
-        if (ev.sourceId === 'leonida' && ev.isSourceLoaded) {
-          this.#tileLoaded = true;
-        }
-      });
-
       map.on('error', (ev) => {
         const errMsg = String(ev?.error?.message ?? '');
         if (
-          !this.#tileLoaded ||
-          /webgl|gpu|context|pmtiles|failed to fetch|network/i.test(errMsg)
+          /webgl.*(context|unavailable|not supported|create)|failed to initialize webgl/i.test(
+            errMsg,
+          )
         ) {
-          this.#activateSvgFallback();
+          this.#markWebGLUnavailable();
         }
+        // Absorb remote PMTiles/network fetch errors so GeoJSON layers stay rendered offline.
       });
 
       map.on('load', () => {
@@ -411,15 +422,18 @@ export class GtbRideMinimap extends LitElement {
         this.#resizeObserver.observe(container);
       }
     } catch {
-      this.#activateSvgFallback();
+      this.#markWebGLUnavailable();
     }
   }
 
   #destroyMap() {
+    if (this.#cameraFlushTimer !== null) {
+      window.clearTimeout(this.#cameraFlushTimer);
+      this.#cameraFlushTimer = null;
+    }
     this.#resizeObserver?.disconnect();
     this.#resizeObserver = null;
     this.#styleReady = false;
-    this.#tileLoaded = false;
     if (this.#map) {
       try {
         this.#map.remove();
@@ -430,11 +444,48 @@ export class GtbRideMinimap extends LitElement {
     }
   }
 
+  /** @param {number} delta */
+  #adjustZoom(delta) {
+    const base =
+      !hasLiveRiderPos(this.snapshot) && this.#map ? this.#map.getZoom() : this.#userZoom;
+    const next = Math.max(
+      MINIMAP_MIN_ZOOM,
+      Math.min(MINIMAP_MAX_ZOOM, Number((base + delta).toFixed(2))),
+    );
+    if (next === this.#userZoom && (!this.#map || Math.abs(this.#map.getZoom() - next) < 0.01)) {
+      return;
+    }
+    this.#userZoom = next;
+    if (this.#map && this.#styleReady) {
+      this.#map.easeTo({
+        zoom: next,
+        duration: prefersReducedMotion() ? 0 : 120,
+      });
+    }
+    this.requestUpdate();
+  }
+
   /** @param {boolean} [immediate] */
   #syncMapCamera(immediate = false) {
     if (!this.#map || !this.#styleReady) return;
     const now = performance.now();
-    if (!immediate && now - this.#lastCameraAt < 90) return;
+    const elapsed = now - this.#lastCameraAt;
+    if (!immediate && elapsed < 90) {
+      if (this.#cameraFlushTimer === null) {
+        this.#cameraFlushTimer = window.setTimeout(
+          () => {
+            this.#cameraFlushTimer = null;
+            this.#syncMapCamera(false);
+          },
+          Math.max(1, Math.ceil(90 - elapsed)),
+        );
+      }
+      return;
+    }
+    if (this.#cameraFlushTimer !== null) {
+      window.clearTimeout(this.#cameraFlushTimer);
+      this.#cameraFlushTimer = null;
+    }
     this.#lastCameraAt = now;
 
     if (hasLiveRiderPos(this.snapshot)) {
@@ -446,7 +497,7 @@ export class GtbRideMinimap extends LitElement {
       this.#map.easeTo({
         center,
         bearing,
-        zoom: MINIMAP_ZOOM,
+        zoom: this.#userZoom,
         duration: immediate || prefersReducedMotion() ? 0 : 120,
         easing: (t) => t,
       });
@@ -553,214 +604,34 @@ export class GtbRideMinimap extends LitElement {
     src.setData(fc);
   }
 
-  #renderSvgFallback() {
-    const hasRider = hasLiveRiderPos(this.snapshot);
-    const geom = this.#activeGeometry();
-    const nextWp = this.#nextTargetWaypoint();
-    const offlineFitRoute = !hasRider && geom.length >= 2;
-    let rx = -3000;
-    let ry = 0;
-    let viewW = SVG_SPAN_M * 2.4;
-    let viewH = SVG_SPAN_M;
-    let vx = rx - viewW * 0.5;
-    let vy = -ry - viewH * 0.5;
-
-    if (hasRider) {
-      rx = /** @type {number} */ (this.snapshot?.pos_x);
-      ry = /** @type {number} */ (this.snapshot?.pos_y);
-      vx = rx - viewW * 0.5;
-      vy = -ry - viewH * 0.5;
-    } else if (offlineFitRoute) {
-      let minX = Number.POSITIVE_INFINITY;
-      let maxX = Number.NEGATIVE_INFINITY;
-      let minY = Number.POSITIVE_INFINITY;
-      let maxY = Number.NEGATIVE_INFINITY;
-      for (const p of geom) {
-        if (p.x < minX) minX = p.x;
-        if (p.x > maxX) maxX = p.x;
-        if (p.y < minY) minY = p.y;
-        if (p.y > maxY) maxY = p.y;
-      }
-      const pad = Math.max(180, Math.max(maxX - minX, maxY - minY) * 0.2);
-      viewW = Math.max(600, maxX - minX + pad * 2);
-      viewH = Math.max(360, maxY - minY + pad * 2);
-      rx = (minX + maxX) * 0.5;
-      ry = (minY + maxY) * 0.5;
-      vx = rx - viewW * 0.5;
-      vy = -ry - viewH * 0.5;
-    } else if (geom[0]) {
-      rx = geom[0].x;
-      ry = geom[0].y;
-      vx = rx - viewW * 0.5;
-      vy = -ry - viewH * 0.5;
-    }
-
-    const bearing = hasRider ? gtaHeadingToBearing(this.snapshot?.heading_rad ?? 0) : 0;
-    const svgRot = -bearing;
-    const arrowSpacing = Math.max(80, Math.max(viewW, viewH) / 7);
-    const arrowArm = Math.max(7, Math.max(viewW, viewH) * 0.0085);
-    const routeArrows = sampleRouteArrows(geom, arrowSpacing, 32);
-    const routeStrokeW = Math.max(9, Math.max(viewW, viewH) * 0.006);
-    const routeCasingW = routeStrokeW * 1.9;
-
-    const gridStep = Math.max(200, Math.round(Math.max(viewW, viewH) / 8 / 100) * 100);
-    const gxStart = Math.floor((vx - viewW) / gridStep) * gridStep;
-    const gxEnd = vx + viewW * 2;
-    const gyStart = Math.floor((vy - viewH) / gridStep) * gridStep;
-    const gyEnd = vy + viewH * 2;
-    /** @type {number[]} */
-    const gridXs = [];
-    for (let x = gxStart; x <= gxEnd; x += gridStep) gridXs.push(x);
-    /** @type {number[]} */
-    const gridYs = [];
-    for (let y = gyStart; y <= gyEnd; y += gridStep) gridYs.push(y);
-
-    const trailPts = this.trail.map((p) => `${p.x.toFixed(1)},${(-p.y).toFixed(1)}`).join(' ');
-    const routePts = geom.map((p) => `${p.x.toFixed(1)},${(-p.y).toFixed(1)}`).join(' ');
-    const landRegions = (this.basemap?.land_regions ?? []).filter((r) => r.level === 'state');
-    const waterBodies = this.basemap?.water ?? [];
-
-    return html`
-      <svg
-        class="minimap-svg-fallback"
-        data-testid="ride-minimap-svg"
-        data-svg-rotation=${svgRot.toFixed(1)}
-        viewBox="${vx.toFixed(0)} ${vy.toFixed(0)} ${viewW.toFixed(0)} ${viewH.toFixed(0)}"
-        preserveAspectRatio=${offlineFitRoute ? 'xMidYMid meet' : 'xMidYMid slice'}
-        role="img"
-        aria-label="Egocentric heading-up ride minimap"
-      >
-        <g transform="rotate(${svgRot.toFixed(1)}, ${rx.toFixed(1)}, ${(-ry).toFixed(1)})">
-          ${gridXs.map(
-            (x) =>
-              svg`<line x1=${x} y1=${gyStart} x2=${x} y2=${gyEnd} stroke="rgba(148,163,184,0.08)" stroke-width=${(routeStrokeW * 0.22).toFixed(1)} />`,
-          )}
-          ${gridYs.map(
-            (y) =>
-              svg`<line x1=${gxStart} y1=${y} x2=${gxEnd} y2=${y} stroke="rgba(148,163,184,0.08)" stroke-width=${(routeStrokeW * 0.22).toFixed(1)} />`,
-          )}
-          ${landRegions.map(
-            (reg) =>
-              svg`<path d=${ringsToSvgPath(reg.rings)} fill="#141b25" stroke="#283446" stroke-width="4" />`,
-          )}
-          ${waterBodies.map(
-            (w) =>
-              svg`<path d=${ringsToSvgPath(w.rings)} fill="#0b1724" stroke="#182b40" stroke-width="3" />`,
-          )}
-          ${
-            geom.length >= 2
-              ? svg`
-                  <polyline
-                    class="svg-minimap-active-route"
-                    data-testid="svg-minimap-active-route"
-                    points=${routePts}
-                    fill="none"
-                    stroke="#0a0e14"
-                    stroke-width=${routeCasingW.toFixed(1)}
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                  <polyline
-                    data-testid="svg-minimap-active-route-stroke"
-                    points=${routePts}
-                    fill="none"
-                    stroke="#38bdf8"
-                    stroke-width=${routeStrokeW.toFixed(1)}
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                `
-              : null
-          }
-          ${
-            this.trail.length >= 2
-              ? svg`
-                  <polyline
-                    points=${trailPts}
-                    fill="none"
-                    stroke="#0a0e14"
-                    stroke-width=${(routeStrokeW * 1.3).toFixed(1)}
-                    stroke-opacity="0.65"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                  <polyline
-                    class="svg-minimap-ride-trail"
-                    data-testid="svg-minimap-ride-trail"
-                    points=${trailPts}
-                    fill="none"
-                    stroke="#e879f9"
-                    stroke-width=${(routeStrokeW * 0.85).toFixed(1)}
-                    stroke-opacity="0.92"
-                    stroke-linecap="round"
-                    stroke-linejoin="round"
-                  />
-                `
-              : null
-          }
-          ${
-            geom.length >= 2
-              ? svg`
-                  <g class="svg-route-arrows" data-testid="svg-minimap-route-arrows" style="pointer-events: none;" opacity="0.78">
-                    ${routeArrows.map(
-                      (a) => svg`
-                        <path
-                          transform="translate(${a.x.toFixed(1)}, ${(-a.y).toFixed(1)}) rotate(${a.angleDeg.toFixed(1)})"
-                          d="M ${(-arrowArm).toFixed(1)} ${(-arrowArm * 0.9).toFixed(1)} L ${(arrowArm * 0.55).toFixed(1)} 0 L ${(-arrowArm).toFixed(1)} ${(arrowArm * 0.9).toFixed(1)}"
-                          fill="none"
-                          stroke="#f8fafc"
-                          stroke-width=${(arrowArm * 0.34).toFixed(1)}
-                          stroke-linecap="round"
-                          stroke-linejoin="round"
-                        />
-                      `,
-                    )}
-                  </g>
-                `
-              : null
-          }
-          ${
-            nextWp
-              ? svg`
-                  <circle
-                    cx=${nextWp.x.toFixed(1)}
-                    cy=${(-nextWp.y).toFixed(1)}
-                    r=${(routeStrokeW * 1.75).toFixed(1)}
-                    fill="#0a0e14"
-                    stroke="#38bdf8"
-                    stroke-width=${(routeStrokeW * 0.55).toFixed(1)}
-                  />
-                  <circle
-                    cx=${nextWp.x.toFixed(1)}
-                    cy=${(-nextWp.y).toFixed(1)}
-                    r=${(routeStrokeW * 0.65).toFixed(1)}
-                    fill="#f8fafc"
-                  />
-                `
-              : null
-          }
-        </g>
-      </svg>
-    `;
-  }
-
   render() {
     const activeRoute = this.snapshot?.active_route ?? null;
     const hasRider = hasLiveRiderPos(this.snapshot);
     const bearing = gtaHeadingToBearing(this.snapshot?.heading_rad ?? 0);
+    const atMaxZoom = this.#userZoom >= MINIMAP_MAX_ZOOM;
+    const atMinZoom = this.#userZoom <= MINIMAP_MIN_ZOOM;
 
     return html`
       <section
         class="${this.embedded ? 'ride-minimap-embedded' : 'ride-minimap-strip'}"
         data-testid="ride-minimap"
         data-bearing=${bearing.toFixed(1)}
+        data-zoom=${this.#userZoom.toFixed(2)}
         aria-label="Egocentric follow-cam minimap"
       >
         <div class="${this.embedded ? 'ride-minimap-canvas' : 'ride-minimap-lcd'}">
           ${
-            this.mapMode === 'maplibre'
-              ? html`<div class="minimap-maplibre-host" data-testid="ride-minimap-maplibre"></div>`
-              : this.#renderSvgFallback()
+            this.webglUnavailable
+              ? html`
+                  <div
+                    class="map-webgl-notice"
+                    data-testid="minimap-webgl-notice"
+                    role="status"
+                  >
+                    WebGL is required to display the map.
+                  </div>
+                `
+              : html`<div class="minimap-maplibre-host" data-testid="ride-minimap-maplibre"></div>`
           }
           ${
             hasRider
@@ -788,10 +659,42 @@ export class GtbRideMinimap extends LitElement {
               : null
           }
           ${
-            this.mapMode === 'maplibre' && this.hasMapAttribution
+            !this.webglUnavailable && this.hasMapAttribution
               ? html`<span class="minimap-attribution" data-testid="minimap-attribution">${MAP_ATTRIBUTION_COMPACT}</span>`
               : null
           }
+          <div class="minimap-zoom-controls" role="group" aria-label="Minimap zoom controls">
+            <button
+              type="button"
+              class="minimap-zoom-btn"
+              data-testid="btn-minimap-zoom-in"
+              aria-label="Zoom in minimap"
+              ?disabled=${atMaxZoom}
+              @click=${(/** @type {Event} */ e) => {
+                e.stopPropagation();
+                this.#adjustZoom(MINIMAP_ZOOM_STEP);
+              }}
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path d="M8 3.5v9M3.5 8h9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              class="minimap-zoom-btn"
+              data-testid="btn-minimap-zoom-out"
+              aria-label="Zoom out minimap"
+              ?disabled=${atMinZoom}
+              @click=${(/** @type {Event} */ e) => {
+                e.stopPropagation();
+                this.#adjustZoom(-MINIMAP_ZOOM_STEP);
+              }}
+            >
+              <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true">
+                <path d="M3.5 8h9" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" />
+              </svg>
+            </button>
+          </div>
         </div>
       </section>
     `;

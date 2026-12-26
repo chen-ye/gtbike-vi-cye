@@ -26,6 +26,55 @@ import {
   gradeClass,
   signed,
 } from './telemetry-format.js';
+import './ui/gtb-segmented.js';
+import './ui/gtb-slider-field.js';
+
+/**
+ * @typedef {import('./ui/gtb-segmented.js').SegmentOption} SegmentOption
+ */
+
+/** @type {ReadonlyArray<SegmentOption>} */
+const HARDWARE_MOCK_OPTIONS = Object.freeze([
+  { value: 'hardware', label: 'Hardware' },
+  { value: 'mock', label: 'Mock', tone: 'sky' },
+]);
+
+/** @type {ReadonlyArray<SegmentOption>} */
+const STEER_MODE_OPTIONS = Object.freeze([
+  { value: 'native', label: 'Direct' },
+  { value: 'pipe', label: 'Pipe' },
+  { value: 'both', label: 'Both' },
+]);
+
+/** @type {ReadonlyArray<SegmentOption>} */
+const STEER_INVERT_OPTIONS = Object.freeze([
+  { value: 'normal', label: 'Normal' },
+  { value: 'invert', label: 'Invert' },
+]);
+
+/** @type {ReadonlyArray<SegmentOption>} */
+const GRADE_MODE_OPTIONS = Object.freeze([
+  { value: 'live', label: 'Live' },
+  { value: 'override', label: 'Override', tone: 'amber' },
+]);
+
+/** @type {ReadonlyArray<SegmentOption>} */
+const TOGGLE_OPTIONS = Object.freeze([
+  { value: 'off', label: 'Off' },
+  { value: 'on', label: 'On', tone: 'sky' },
+]);
+
+/** @type {ReadonlyArray<SegmentOption>} */
+const UNIT_OPTIONS = Object.freeze([
+  { value: 'metric', label: 'Metric' },
+  { value: 'imperial', label: 'Imperial' },
+]);
+
+/** @type {ReadonlyArray<SegmentOption>} */
+const AUTOSTEER_MODE_OPTIONS = Object.freeze([
+  { value: 'native_ai', label: 'Native AI' },
+  { value: 'road_follower', label: 'Road Follower' },
+]);
 
 /**
  * @typedef {import('./client.js').BridgeClient} BridgeClient
@@ -181,10 +230,10 @@ export class GtbSettingsView extends LitElement {
 
   /**
    * @param {string} field
-   * @param {Event} event
+   * @param {number} val
    */
-  #patchSlider(field, event) {
-    const val = this.#numValue(event);
+  #patchSlider(field, val) {
+    if (!Number.isFinite(val)) return;
     this.#localSliderOverrides.set(field, { value: val, until: performance.now() + 250 });
     this.client?.sendPatch({ [field]: val });
   }
@@ -822,89 +871,58 @@ export class GtbSettingsView extends LitElement {
               <span class="sensor-live-val ${ftmsLive ? '' : 'is-empty'}">
                 ${ftmsLive ? `${powerW.toFixed(0)} W · ${cadenceRpm.toFixed(0)} RPM` : '—'}
               </span>
-              <div
-                class="seg-control"
-                role="group"
-                aria-label="FTMS Smart Trainer input mode"
+              <gtb-segmented
+                label="FTMS Smart Trainer input mode"
                 data-testid="seg-mode-ftms"
-              >
-                <button
-                  type="button"
-                  class="seg-btn"
-                  aria-pressed=${String(!mockFtms)}
-                  @click=${() => {
-                    if (mockFtms) this.#patchControl({ mock_ftms: false });
-                  }}
-                >
-                  Hardware
-                </button>
-                <button
-                  type="button"
-                  class="seg-btn tone-sky"
-                  aria-pressed=${String(mockFtms)}
-                  @click=${() => {
-                    if (!mockFtms) this.#patchControl({ mock_ftms: true });
-                  }}
-                >
-                  Mock
-                </button>
-              </div>
+                .value=${mockFtms ? 'mock' : 'hardware'}
+                .options=${HARDWARE_MOCK_OPTIONS}
+                @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ e) => {
+                  this.#patchControl({ mock_ftms: e.detail.value === 'mock' });
+                }}
+              ></gtb-segmented>
             </div>
           </div>
           ${
             mockFtms
               ? html`
                   <div class="mock-drawer" data-testid="drawer-mock-ftms">
-                    <div class="control-row">
-                      <div class="control-head">
-                        <label for="mock-watts">Power</label>
-                        <span class="control-readout">${mockWatts.toFixed(0)} W</span>
-                      </div>
-                      <input
-                        id="mock-watts"
-                        type="range"
-                        min="0"
-                        max="800"
-                        step="5"
-                        .value=${String(mockWatts)}
-                        @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_watts', e)}
-                      />
-                      <div class="preset-row">
-                        ${POWER_PRESETS.map((p) => {
-                          const active = Math.abs(mockWatts - p.watts) < 1;
-                          return html`
-                            <button
-                              type="button"
-                              class="keycap compact ${active ? 'is-selected' : ''}"
-                              aria-pressed=${String(active)}
-                              @click=${() =>
-                                this.#patchControl({
-                                  mock_watts: p.watts,
-                                  mock_cadence: p.cadence,
-                                })}
-                            >
-                              ${p.label}
-                            </button>
-                          `;
-                        })}
-                      </div>
-                    </div>
+                    <gtb-slider-field
+                      input-id="mock-watts"
+                      label="Power"
+                      .min=${0}
+                      .max=${800}
+                      .step=${5}
+                      .value=${mockWatts}
+                      display-value="${mockWatts.toFixed(0)} W"
+                      .presets=${POWER_PRESETS.map((p) => ({
+                        label: p.label,
+                        value: p.watts,
+                        active: Math.abs(mockWatts - p.watts) < 1,
+                      }))}
+                      @gtb-input=${(/** @type {CustomEvent<{ value: number }>} */ e) =>
+                        this.#patchSlider('mock_watts', e.detail.value)}
+                      @gtb-preset=${(/** @type {CustomEvent<{ value: number }>} */ e) => {
+                        const preset = POWER_PRESETS.find((p) => p.watts === e.detail.value);
+                        if (preset) {
+                          this.#patchControl({
+                            mock_watts: preset.watts,
+                            mock_cadence: preset.cadence,
+                          });
+                        }
+                      }}
+                    ></gtb-slider-field>
 
-                    <div class="control-row">
-                      <div class="control-head">
-                        <label for="mock-cadence">Cadence</label>
-                        <span class="control-readout">${mockCadence.toFixed(0)} RPM</span>
-                      </div>
-                      <input
-                        id="mock-cadence"
-                        type="range"
-                        min="0"
-                        max="130"
-                        step="1"
-                        .value=${String(mockCadence)}
-                        @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_cadence', e)}
-                      />
-                    </div>
+                    <gtb-slider-field
+                      input-id="mock-cadence"
+                      label="Cadence"
+                      .min=${0}
+                      .max=${130}
+                      .step=${1}
+                      .value=${mockCadence}
+                      display-value="${mockCadence.toFixed(0)} RPM"
+                      @gtb-input=${(/** @type {CustomEvent<{ value: number }>} */ e) =>
+                        this.#patchSlider('mock_cadence', e.detail.value)}
+                    ></gtb-slider-field>
                   </div>
                 `
               : this.#renderHardwareActions('ftms', snap?.ftms_status)
@@ -931,69 +949,39 @@ export class GtbSettingsView extends LitElement {
               <span class="sensor-live-val ${hrmLive ? 'is-hr' : 'is-empty'}">
                 ${hrmLive ? `${hrBpm.toFixed(0)} BPM` : '—'}
               </span>
-              <div
-                class="seg-control"
-                role="group"
-                aria-label="Heart Rate Monitor input mode"
+              <gtb-segmented
+                label="Heart Rate Monitor input mode"
                 data-testid="seg-mode-hrm"
-              >
-                <button
-                  type="button"
-                  class="seg-btn"
-                  aria-pressed=${String(!mockHrm)}
-                  @click=${() => {
-                    if (mockHrm) this.#patchControl({ mock_hrm: false });
-                  }}
-                >
-                  Hardware
-                </button>
-                <button
-                  type="button"
-                  class="seg-btn tone-sky"
-                  aria-pressed=${String(mockHrm)}
-                  @click=${() => {
-                    if (!mockHrm) this.#patchControl({ mock_hrm: true });
-                  }}
-                >
-                  Mock
-                </button>
-              </div>
+                .value=${mockHrm ? 'mock' : 'hardware'}
+                .options=${HARDWARE_MOCK_OPTIONS}
+                @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ e) => {
+                  this.#patchControl({ mock_hrm: e.detail.value === 'mock' });
+                }}
+              ></gtb-segmented>
             </div>
           </div>
           ${
             mockHrm
               ? html`
                   <div class="mock-drawer" data-testid="drawer-mock-hrm">
-                    <div class="control-row">
-                      <div class="control-head">
-                        <label for="mock-hr">Heart Rate</label>
-                        <span class="control-readout">${mockHr.toFixed(0)} BPM</span>
-                      </div>
-                      <input
-                        id="mock-hr"
-                        type="range"
-                        min="0"
-                        max="210"
-                        step="1"
-                        .value=${String(mockHr)}
-                        @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_hr', e)}
-                      />
-                      <div class="preset-row">
-                        ${HR_PRESETS.map((p) => {
-                          const active = Math.abs(mockHr - p.bpm) < 1;
-                          return html`
-                            <button
-                              type="button"
-                              class="keycap compact ${active ? 'is-selected' : ''}"
-                              aria-pressed=${String(active)}
-                              @click=${() => this.#patchControl({ mock_hr: p.bpm })}
-                            >
-                              ${p.label}
-                            </button>
-                          `;
-                        })}
-                      </div>
-                    </div>
+                    <gtb-slider-field
+                      input-id="mock-hr"
+                      label="Heart Rate"
+                      .min=${0}
+                      .max=${210}
+                      .step=${1}
+                      .value=${mockHr}
+                      display-value="${mockHr.toFixed(0)} BPM"
+                      .presets=${HR_PRESETS.map((p) => ({
+                        label: p.label,
+                        value: p.bpm,
+                        active: Math.abs(mockHr - p.bpm) < 1,
+                      }))}
+                      @gtb-input=${(/** @type {CustomEvent<{ value: number }>} */ e) =>
+                        this.#patchSlider('mock_hr', e.detail.value)}
+                      @gtb-preset=${(/** @type {CustomEvent<{ value: number }>} */ e) =>
+                        this.#patchControl({ mock_hr: e.detail.value })}
+                    ></gtb-slider-field>
                   </div>
                 `
               : this.#renderHardwareActions('hrm', snap?.hrm_status)
@@ -1020,69 +1008,39 @@ export class GtbSettingsView extends LitElement {
               <span class="sensor-live-val ${mockSterzo || snap?.sterzo_connected ? '' : 'is-empty'}">
                 ${mockSterzo || snap?.sterzo_connected ? `${signed(steerDeg)}°` : '—'}
               </span>
-              <div
-                class="seg-control"
-                role="group"
-                aria-label="Elite Sterzo Smart input mode"
+              <gtb-segmented
+                label="Elite Sterzo Smart input mode"
                 data-testid="seg-mode-sterzo"
-              >
-                <button
-                  type="button"
-                  class="seg-btn"
-                  aria-pressed=${String(!mockSterzo)}
-                  @click=${() => {
-                    if (mockSterzo) this.#patchControl({ mock_sterzo: false });
-                  }}
-                >
-                  Hardware
-                </button>
-                <button
-                  type="button"
-                  class="seg-btn tone-sky"
-                  aria-pressed=${String(mockSterzo)}
-                  @click=${() => {
-                    if (!mockSterzo) this.#patchControl({ mock_sterzo: true });
-                  }}
-                >
-                  Mock
-                </button>
-              </div>
+                .value=${mockSterzo ? 'mock' : 'hardware'}
+                .options=${HARDWARE_MOCK_OPTIONS}
+                @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ e) => {
+                  this.#patchControl({ mock_sterzo: e.detail.value === 'mock' });
+                }}
+              ></gtb-segmented>
             </div>
           </div>
           ${
             mockSterzo
               ? html`
                   <div class="mock-drawer" data-testid="drawer-mock-sterzo">
-                    <div class="control-row">
-                      <div class="control-head">
-                        <label for="mock-steer">Steering Angle</label>
-                        <span class="control-readout">${signed(mockSteer)}°</span>
-                      </div>
-                      <input
-                        id="mock-steer"
-                        type="range"
-                        min="-34"
-                        max="34"
-                        step="0.5"
-                        .value=${String(mockSteer)}
-                        @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_steer_deg', e)}
-                      />
-                      <div class="preset-row">
-                        ${STEER_PRESETS.map((p) => {
-                          const active = Math.abs(mockSteer - p.deg) < 0.25;
-                          return html`
-                            <button
-                              type="button"
-                              class="keycap compact ${active ? 'is-selected' : ''}"
-                              aria-pressed=${String(active)}
-                              @click=${() => this.#patchControl({ mock_steer_deg: p.deg })}
-                            >
-                              ${p.label}
-                            </button>
-                          `;
-                        })}
-                      </div>
-                    </div>
+                    <gtb-slider-field
+                      input-id="mock-steer"
+                      label="Steering Angle"
+                      .min=${-34}
+                      .max=${34}
+                      .step=${0.5}
+                      .value=${mockSteer}
+                      display-value="${signed(mockSteer)}°"
+                      .presets=${STEER_PRESETS.map((p) => ({
+                        label: p.label,
+                        value: p.deg,
+                        active: Math.abs(mockSteer - p.deg) < 0.25,
+                      }))}
+                      @gtb-input=${(/** @type {CustomEvent<{ value: number }>} */ e) =>
+                        this.#patchSlider('mock_steer_deg', e.detail.value)}
+                      @gtb-preset=${(/** @type {CustomEvent<{ value: number }>} */ e) =>
+                        this.#patchControl({ mock_steer_deg: e.detail.value })}
+                    ></gtb-slider-field>
                   </div>
                 `
               : this.#renderHardwareActions('sterzo', snap?.sterzo_status)
@@ -1103,64 +1061,35 @@ export class GtbSettingsView extends LitElement {
                               : null
                           }
                         </div>
-                        <div
-                          class="seg-control"
-                          role="group"
-                          aria-labelledby="lbl-steer-mode"
+                        <gtb-segmented
+                          labelled-by="lbl-steer-mode"
                           data-testid="seg-steer-mode"
-                        >
-                          <button
-                            type="button"
-                            class="seg-btn"
-                            aria-pressed=${String(steerMode === 'native')}
-                            @click=${() => this.#patchControl({ steer_mode: 'native' })}
-                          >
-                            Direct
-                          </button>
-                          <button
-                            type="button"
-                            class="seg-btn"
-                            aria-pressed=${String(steerMode === 'pipe')}
-                            @click=${() => this.#patchControl({ steer_mode: 'pipe' })}
-                          >
-                            Pipe
-                          </button>
-                          <button
-                            type="button"
-                            class="seg-btn"
-                            aria-pressed=${String(steerMode === 'both')}
-                            @click=${() => this.#patchControl({ steer_mode: 'both' })}
-                          >
-                            Both
-                          </button>
-                        </div>
+                          .value=${steerMode}
+                          .options=${STEER_MODE_OPTIONS}
+                          @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ e) => {
+                            const nextMode = e.detail.value;
+                            if (
+                              nextMode === 'native' ||
+                              nextMode === 'pipe' ||
+                              nextMode === 'both'
+                            ) {
+                              this.#patchControl({ steer_mode: nextMode });
+                            }
+                          }}
+                        ></gtb-segmented>
                       </div>
 
                       <div class="sterzo-cal-group">
                         <span class="control-label" id="lbl-steer-invert">Steering Direction</span>
-                        <div
-                          class="seg-control"
-                          role="group"
-                          aria-labelledby="lbl-steer-invert"
+                        <gtb-segmented
+                          labelled-by="lbl-steer-invert"
                           data-testid="seg-steer-invert"
-                        >
-                          <button
-                            type="button"
-                            class="seg-btn"
-                            aria-pressed=${String(!invertSteer)}
-                            @click=${() => this.#patchControl({ invert_steer: false })}
-                          >
-                            Normal
-                          </button>
-                          <button
-                            type="button"
-                            class="seg-btn"
-                            aria-pressed=${String(invertSteer)}
-                            @click=${() => this.#patchControl({ invert_steer: true })}
-                          >
-                            Invert
-                          </button>
-                        </div>
+                          .value=${invertSteer ? 'invert' : 'normal'}
+                          .options=${STEER_INVERT_OPTIONS}
+                          @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ e) => {
+                            this.#patchControl({ invert_steer: e.detail.value === 'invert' });
+                          }}
+                        ></gtb-segmented>
                       </div>
 
                       <button
@@ -1173,38 +1102,29 @@ export class GtbSettingsView extends LitElement {
                     </div>
 
                     <div class="fields-2col">
-                      <div class="control-row">
-                        <div class="control-head">
-                          <label for="steer-deadband">Deadband</label>
-                          <span class="control-readout">${steerDeadband.toFixed(1)}°</span>
-                        </div>
-                        <input
-                          id="steer-deadband"
-                          type="range"
-                          min="0"
-                          max="15"
-                          step="0.5"
-                          .value=${String(steerDeadband)}
-                          @input=${(/** @type {Event} */ e) =>
-                            this.#patchSlider('steer_deadband_deg', e)}
-                        />
-                      </div>
+                      <gtb-slider-field
+                        input-id="steer-deadband"
+                        label="Deadband"
+                        .min=${0}
+                        .max=${15}
+                        .step=${0.5}
+                        .value=${steerDeadband}
+                        display-value="${steerDeadband.toFixed(1)}°"
+                        @gtb-input=${(/** @type {CustomEvent<{ value: number }>} */ e) =>
+                          this.#patchSlider('steer_deadband_deg', e.detail.value)}
+                      ></gtb-slider-field>
 
-                      <div class="control-row">
-                        <div class="control-head">
-                          <label for="steer-scale">Scale</label>
-                          <span class="control-readout">${steerScale.toFixed(2)}×</span>
-                        </div>
-                        <input
-                          id="steer-scale"
-                          type="range"
-                          min="0.1"
-                          max="3"
-                          step="0.05"
-                          .value=${String(steerScale)}
-                          @input=${(/** @type {Event} */ e) => this.#patchSlider('steer_scale', e)}
-                        />
-                      </div>
+                      <gtb-slider-field
+                        input-id="steer-scale"
+                        label="Scale"
+                        .min=${0.1}
+                        .max=${3}
+                        .step=${0.05}
+                        .value=${steerScale}
+                        display-value="${steerScale.toFixed(2)}×"
+                        @gtb-input=${(/** @type {CustomEvent<{ value: number }>} */ e) =>
+                          this.#patchSlider('steer_scale', e.detail.value)}
+                      ></gtb-slider-field>
                     </div>
                   </div>
                 `
@@ -1236,33 +1156,15 @@ export class GtbSettingsView extends LitElement {
               <span class="sensor-live-val ${gradeClass(displayedGrade)}">
                 ${signed(displayedGrade)}%
               </span>
-              <div
-                class="seg-control"
-                role="group"
-                aria-label="Road Grade input mode"
+              <gtb-segmented
+                label="Road Grade input mode"
                 data-testid="seg-grade-mode"
-              >
-                <button
-                  type="button"
-                  class="seg-btn"
-                  aria-pressed=${String(!mockGradeOverride)}
-                  @click=${() => {
-                    if (mockGradeOverride) this.#patchControl({ mock_grade_override: false });
-                  }}
-                >
-                  Live
-                </button>
-                <button
-                  type="button"
-                  class="seg-btn tone-amber"
-                  aria-pressed=${String(mockGradeOverride)}
-                  @click=${() => {
-                    if (!mockGradeOverride) this.#patchControl({ mock_grade_override: true });
-                  }}
-                >
-                  Override
-                </button>
-              </div>
+                .value=${mockGradeOverride ? 'override' : 'live'}
+                .options=${GRADE_MODE_OPTIONS}
+                @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ e) => {
+                  this.#patchControl({ mock_grade_override: e.detail.value === 'override' });
+                }}
+              ></gtb-segmented>
             </div>
           </div>
 
@@ -1270,38 +1172,25 @@ export class GtbSettingsView extends LitElement {
             mockGradeOverride
               ? html`
                   <div class="mock-drawer" data-testid="drawer-mock-grade">
-                    <div class="control-row">
-                      <div class="control-head">
-                        <label for="mock-grade">Forced Road Grade</label>
-                        <span class="control-readout ${gradeClass(mockGrade)}">
-                          ${signed(mockGrade)}%
-                        </span>
-                      </div>
-                      <input
-                        id="mock-grade"
-                        type="range"
-                        min="-12"
-                        max="18"
-                        step="0.5"
-                        .value=${String(mockGrade)}
-                        @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_grade_pct', e)}
-                      />
-                      <div class="preset-row">
-                        ${GRADE_PRESETS.map((p) => {
-                          const active = Math.abs(mockGrade - p.grade) < 0.25;
-                          return html`
-                            <button
-                              type="button"
-                              class="keycap compact ${active ? 'is-selected' : ''}"
-                              aria-pressed=${String(active)}
-                              @click=${() => this.#patchControl({ mock_grade_pct: p.grade })}
-                            >
-                              ${p.label}
-                            </button>
-                          `;
-                        })}
-                      </div>
-                    </div>
+                    <gtb-slider-field
+                      input-id="mock-grade"
+                      label="Forced Road Grade"
+                      .min=${-12}
+                      .max=${18}
+                      .step=${0.5}
+                      .value=${mockGrade}
+                      display-value="${signed(mockGrade)}%"
+                      readout-class=${gradeClass(mockGrade)}
+                      .presets=${GRADE_PRESETS.map((p) => ({
+                        label: p.label,
+                        value: p.grade,
+                        active: Math.abs(mockGrade - p.grade) < 0.25,
+                      }))}
+                      @gtb-input=${(/** @type {CustomEvent<{ value: number }>} */ e) =>
+                        this.#patchSlider('mock_grade_pct', e.detail.value)}
+                      @gtb-preset=${(/** @type {CustomEvent<{ value: number }>} */ e) =>
+                        this.#patchControl({ mock_grade_pct: e.detail.value })}
+                    ></gtb-slider-field>
                   </div>
                 `
               : null
@@ -1364,7 +1253,7 @@ export class GtbSettingsView extends LitElement {
       <div class="plugin-folder-picker">
         <select
           id="${opts.idPrefix}-mods-select"
-          class="plugin-mods-select"
+          class="field-select plugin-mods-select"
           data-testid="${opts.testIdPrefix}select-plugin-mods-dir"
           aria-label="GTA VI mods folder"
           .value=${selectVal}
@@ -1395,7 +1284,7 @@ export class GtbSettingsView extends LitElement {
                 <input
                   id="${opts.idPrefix}-mods-dir"
                   type="text"
-                  class="plugin-mods-input"
+                  class="field-input"
                   data-testid="${opts.testIdPrefix}input-plugin-mods-dir"
                   placeholder="Path to GTA VI mods folder"
                   aria-describedby=${showNote ? warningId : nothing}
@@ -1578,7 +1467,7 @@ export class GtbSettingsView extends LitElement {
                     <input
                       id="plugin-mods-dir"
                       type="text"
-                      class="plugin-mods-input"
+                      class="field-input"
                       data-testid="input-plugin-mods-dir"
                       placeholder="Path to GTA VI mods folder"
                       aria-describedby=${showPluginPathNote ? 'plugin-vicehook-warning' : nothing}
@@ -1879,11 +1768,11 @@ export class GtbSettingsView extends LitElement {
         ${toasts.map(
           (t) => html`
             <div
-              class="settings-toast is-${t.tone}"
+              class="gtb-toast settings-toast is-${t.tone}"
               role=${t.tone === 'err' ? 'alert' : 'status'}
               data-testid=${t.testId ?? nothing}
             >
-              <span class="settings-toast-text">${t.text}</span>
+              <span class="gtb-toast-text">${t.text}</span>
               ${
                 t.onDismiss
                   ? html`
@@ -1982,31 +1871,17 @@ export class GtbSettingsView extends LitElement {
                       </div>
                       <div class="control-row">
                         <span class="control-label" id="lbl-autostart">Start at Windows Login</span>
-                        <div
-                          class="seg-control is-full"
-                          role="group"
-                          aria-labelledby="lbl-autostart"
+                        <gtb-segmented
+                          full
+                          labelled-by="lbl-autostart"
                           data-testid="toggle-autostart"
-                        >
-                          <button
-                            type="button"
-                            class="seg-btn"
-                            ?disabled=${this.autostartBusy}
-                            aria-pressed=${String(!autostartEnabled)}
-                            @click=${() => void this.#setAutostart(false)}
-                          >
-                            Off
-                          </button>
-                          <button
-                            type="button"
-                            class="seg-btn tone-sky"
-                            ?disabled=${this.autostartBusy}
-                            aria-pressed=${String(autostartEnabled)}
-                            @click=${() => void this.#setAutostart(true)}
-                          >
-                            On
-                          </button>
-                        </div>
+                          ?disabled=${this.autostartBusy}
+                          .value=${autostartEnabled ? 'on' : 'off'}
+                          .options=${TOGGLE_OPTIONS}
+                          @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ e) => {
+                            void this.#setAutostart(e.detail.value === 'on');
+                          }}
+                        ></gtb-segmented>
                         <p class="control-caption">
                           Launch GTBikeVI minimized in the system tray at login.
                         </p>
@@ -2033,6 +1908,7 @@ export class GtbSettingsView extends LitElement {
                   <input
                     id="rider-weight"
                     type="number"
+                    class="field-input"
                     min=${isImperial ? '66' : '30'}
                     max=${isImperial ? '440' : '200'}
                     step=${isImperial ? '0.1' : '0.5'}
@@ -2061,6 +1937,7 @@ export class GtbSettingsView extends LitElement {
                   <input
                     id="ftp-w"
                     type="number"
+                    class="field-input"
                     min="50"
                     max="1000"
                     step="5"
@@ -2085,39 +1962,31 @@ export class GtbSettingsView extends LitElement {
                 </p>
               </div>
 
-              <div class="control-row">
-                <div class="control-head">
-                  <label for="trainer-diff">Trainer Difficulty</label>
-                  <span class="control-readout">${trainerDiff.toFixed(0)}%</span>
-                </div>
-                <input
-                  id="trainer-diff"
-                  type="range"
-                  min="0"
-                  max="100"
-                  step="5"
-                  .value=${String(trainerDiff)}
-                  @input=${(/** @type {Event} */ e) => this.#patchSlider('trainer_difficulty_pct', e)}
-                />
-                <p class="control-caption">Scales uphill resistance sent to your smart trainer.</p>
-              </div>
+              <gtb-slider-field
+                input-id="trainer-diff"
+                label="Trainer Difficulty"
+                .min=${0}
+                .max=${100}
+                .step=${5}
+                .value=${trainerDiff}
+                display-value="${trainerDiff.toFixed(0)}%"
+                caption="Scales uphill resistance sent to your smart trainer."
+                @gtb-input=${(/** @type {CustomEvent<{ value: number }>} */ e) =>
+                  this.#patchSlider('trainer_difficulty_pct', e.detail.value)}
+              ></gtb-slider-field>
 
-              <div class="control-row">
-                <div class="control-head">
-                  <label for="slope-scale">Slope Scale</label>
-                  <span class="control-readout">${slopeScale.toFixed(2)}×</span>
-                </div>
-                <input
-                  id="slope-scale"
-                  type="range"
-                  min="0.1"
-                  max="1.5"
-                  step="0.05"
-                  .value=${String(slopeScale)}
-                  @input=${(/** @type {Event} */ e) => this.#patchSlider('slope_scale', e)}
-                />
-                <p class="control-caption">Scales GTA VI road gradient before physics and resistance.</p>
-              </div>
+              <gtb-slider-field
+                input-id="slope-scale"
+                label="Slope Scale"
+                .min=${0.1}
+                .max=${1.5}
+                .step=${0.05}
+                .value=${slopeScale}
+                display-value="${slopeScale.toFixed(2)}×"
+                caption="Scales GTA VI road gradient before physics and resistance."
+                @gtb-input=${(/** @type {CustomEvent<{ value: number }>} */ e) =>
+                  this.#patchSlider('slope_scale', e.detail.value)}
+              ></gtb-slider-field>
             </section>
 
             <section class="panel" aria-label="Preferences and autosteer settings">
@@ -2130,57 +1999,36 @@ export class GtbSettingsView extends LitElement {
 
               <div class="control-row">
                 <span class="control-label" id="lbl-units">Display Units</span>
-                <div
-                  class="seg-control is-full"
-                  role="group"
-                  aria-labelledby="lbl-units"
+                <gtb-segmented
+                  full
+                  labelled-by="lbl-units"
                   data-testid="seg-units"
-                >
-                  <button
-                    type="button"
-                    class="seg-btn"
-                    aria-pressed=${String(!isImperial)}
-                    @click=${() => this.#patchControl({ units: 'metric' })}
-                  >
-                    Metric
-                  </button>
-                  <button
-                    type="button"
-                    class="seg-btn"
-                    aria-pressed=${String(isImperial)}
-                    @click=${() => this.#patchControl({ units: 'imperial' })}
-                  >
-                    Imperial
-                  </button>
-                </div>
+                  .value=${isImperial ? 'imperial' : 'metric'}
+                  .options=${UNIT_OPTIONS}
+                  @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ e) => {
+                    this.#patchControl({
+                      units: e.detail.value === 'imperial' ? 'imperial' : 'metric',
+                    });
+                  }}
+                ></gtb-segmented>
                 <p class="control-caption">Speed, distance, elevation, and rider/bike weights.</p>
               </div>
 
               <div class="control-row">
                 <span class="control-label" id="lbl-autosteer-mode">Autosteer Mode</span>
-                <div
-                  class="seg-control is-full"
-                  role="group"
-                  aria-labelledby="lbl-autosteer-mode"
+                <gtb-segmented
+                  full
+                  labelled-by="lbl-autosteer-mode"
                   data-testid="seg-autosteer-mode"
-                >
-                  <button
-                    type="button"
-                    class="seg-btn"
-                    aria-pressed=${String(autosteerMode === 'native_ai')}
-                    @click=${() => this.#patchControl({ autopilot_mode: 'native_ai' })}
-                  >
-                    Native AI
-                  </button>
-                  <button
-                    type="button"
-                    class="seg-btn"
-                    aria-pressed=${String(autosteerMode === 'road_follower')}
-                    @click=${() => this.#patchControl({ autopilot_mode: 'road_follower' })}
-                  >
-                    Road Follower
-                  </button>
-                </div>
+                  .value=${autosteerMode}
+                  .options=${AUTOSTEER_MODE_OPTIONS}
+                  @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ e) => {
+                    this.#patchControl({
+                      autopilot_mode:
+                        e.detail.value === 'road_follower' ? 'road_follower' : 'native_ai',
+                    });
+                  }}
+                ></gtb-segmented>
                 <p class="control-caption">
                   Native AI follows GTA road paths &amp; waypoints; Road Follower applies steer bias directly.
                 </p>
@@ -2188,29 +2036,16 @@ export class GtbSettingsView extends LitElement {
 
               <div class="control-row">
                 <span class="control-label" id="lbl-cycling-kit">Equip Cycling Kit</span>
-                <div
-                  class="seg-control is-full"
-                  role="group"
-                  aria-labelledby="lbl-cycling-kit"
+                <gtb-segmented
+                  full
+                  labelled-by="lbl-cycling-kit"
                   data-testid="toggle-cycling-kit"
-                >
-                  <button
-                    type="button"
-                    class="seg-btn"
-                    aria-pressed=${String(!equipCyclingKit)}
-                    @click=${() => this.#patchControl({ equip_cycling_kit: false })}
-                  >
-                    Off
-                  </button>
-                  <button
-                    type="button"
-                    class="seg-btn tone-sky"
-                    aria-pressed=${String(equipCyclingKit)}
-                    @click=${() => this.#patchControl({ equip_cycling_kit: true })}
-                  >
-                    On
-                  </button>
-                </div>
+                  .value=${equipCyclingKit ? 'on' : 'off'}
+                  .options=${TOGGLE_OPTIONS}
+                  @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ e) => {
+                    this.#patchControl({ equip_cycling_kit: e.detail.value === 'on' });
+                  }}
+                ></gtb-segmented>
                 <p class="control-caption">
                   Equip cycling helmet and kit when mounting a bike; restores your outfit on dismount.
                 </p>
@@ -2235,6 +2070,7 @@ export class GtbSettingsView extends LitElement {
                 <input
                   id="adv-bike-weight-override"
                   type="number"
+                  class="field-input"
                   data-testid="input-bike-weight-override"
                   placeholder="Auto by bike"
                   min=${isImperial ? '7' : '3'}
@@ -2277,21 +2113,17 @@ export class GtbSettingsView extends LitElement {
                   Manual braking override for testing deceleration (independent of FTMS mode).
                 </p>
               </div>
-              <div class="control-row">
-                <div class="control-head">
-                  <label for="mock-brake">Brake</label>
-                  <span class="control-readout">${(mockBrake * 100).toFixed(0)}%</span>
-                </div>
-                <input
-                  id="mock-brake"
-                  type="range"
-                  min="0"
-                  max="1"
-                  step="0.05"
-                  .value=${String(mockBrake)}
-                  @input=${(/** @type {Event} */ e) => this.#patchSlider('mock_brake', e)}
-                />
-              </div>
+              <gtb-slider-field
+                input-id="mock-brake"
+                label="Brake"
+                .min=${0}
+                .max=${1}
+                .step=${0.05}
+                .value=${mockBrake}
+                display-value="${(mockBrake * 100).toFixed(0)}%"
+                @gtb-input=${(/** @type {CustomEvent<{ value: number }>} */ e) =>
+                  this.#patchSlider('mock_brake', e.detail.value)}
+              ></gtb-slider-field>
             </div>
 
             <div class="settings-advanced-group">
@@ -2307,6 +2139,7 @@ export class GtbSettingsView extends LitElement {
                   <input
                     id="adv-trainer-filter"
                     type="text"
+                    class="field-input"
                     data-testid="input-trainer-filter"
                     placeholder="Any trainer"
                     .value=${this.#draftVal('trainer_filter', trainerFilter)}
@@ -2323,6 +2156,7 @@ export class GtbSettingsView extends LitElement {
                   <input
                     id="adv-hrm-filter"
                     type="text"
+                    class="field-input"
                     data-testid="input-hrm-filter"
                     placeholder="Any HRM"
                     .value=${this.#draftVal('hrm_filter', hrmFilter)}
@@ -2339,6 +2173,7 @@ export class GtbSettingsView extends LitElement {
                   <input
                     id="adv-sterzo-filter"
                     type="text"
+                    class="field-input"
                     data-testid="input-sterzo-filter"
                     placeholder="Any Sterzo"
                     .value=${this.#draftVal('sterzo_filter', sterzoFilter)}
@@ -2361,6 +2196,7 @@ export class GtbSettingsView extends LitElement {
                   <input
                     id="adv-out-dir"
                     type="text"
+                    class="field-input"
                     data-testid="input-out-dir"
                     .value=${this.#draftVal('out_dir', outDir)}
                     @input=${(/** @type {Event} */ e) => this.#trackDraft('out_dir', e)}
@@ -2376,6 +2212,7 @@ export class GtbSettingsView extends LitElement {
                   <input
                     id="adv-min-distance"
                     type="number"
+                    class="field-input"
                     data-testid="input-min-distance"
                     min="0"
                     step="10"
@@ -2457,6 +2294,7 @@ export class GtbSettingsView extends LitElement {
                 <input
                   id="adv-web-addr"
                   type="text"
+                  class="field-input"
                   data-testid="input-web-addr"
                   .value=${this.#draftVal('web_addr', webAddr)}
                   @input=${(/** @type {Event} */ e) => this.#trackDraft('web_addr', e)}

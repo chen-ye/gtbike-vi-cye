@@ -29,12 +29,6 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
     });
   });
 
-  await page.addInitScript(() => {
-    // Use deterministic SVG minimap fallback in headless E2E so toggling Map has zero external tile flakiness.
-    // @ts-ignore
-    window.__forceSvgMap = true;
-  });
-
   await page.goto('/');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
 
@@ -133,9 +127,9 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
     return bad;
   });
   expect(badFontSizes, 'LCD font sizes strictly 32px / 22px / 11px').toEqual([]);
-  // Selective TRAINER hidden when synced with road grade; IN-GAME shown honestly while game is offline at non-zero virtual speed.
+  // Selective TRAINER hidden when synced with road grade; IN-GAME stays hidden while off-bike (GAME OFFLINE).
   await expect(page.getByTestId('val-trainer-grade')).toHaveCount(0);
-  await expect(page.getByTestId('val-speed-actual')).toContainText('0.0 IN-GAME');
+  await expect(page.getByTestId('val-speed-actual')).toHaveCount(0);
 
   // Clicking COMP on In-Game HUD sends direct set_hud_mode action with arg=1.
   await segHud.getByRole('button', { name: 'COMP' }).click();
@@ -188,7 +182,7 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await expect(page.getByTestId('val-trainer-grade')).toContainText('+4.0% TRAINER');
   await expect(page.getByTestId('hud-sensor-grade')).toHaveText('OVERRIDE');
   await expect(page.getByTestId('val-steer')).toContainText('+18.0');
-  await expect(page.getByTestId('val-speed-actual')).toContainText('IN-GAME');
+  await expect(page.getByTestId('val-speed-actual')).toHaveCount(0);
   await expect
     .poll(async () => {
       const text = await page.getByTestId('val-speed').innerText();
@@ -232,10 +226,31 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await page.locator('#steer-deadband').dispatchEvent('input');
   await page.locator('#mock-steer').fill('18');
   await page.locator('#mock-steer').dispatchEvent('input');
+  await page.getByTestId('nav-ride').click();
+  await expect
+    .poll(async () =>
+      Number.parseFloat(
+        (await page.getByTestId('val-steer').getAttribute('data-steer-norm')) ?? '0',
+      ),
+    )
+    .toBeGreaterThan(0.25);
+  const steerNormAtScale1 = Number.parseFloat(
+    (await page.getByTestId('val-steer').getAttribute('data-steer-norm')) ?? '0',
+  );
+
+  await page.getByTestId('nav-settings').click();
   await page.locator('#steer-scale').fill('2');
   await page.locator('#steer-scale').dispatchEvent('input');
   await page.getByTestId('nav-ride').click();
-  await expect(page.getByTestId('val-steer')).toHaveAttribute('data-steer-norm', '1.00');
+  // SterzoCalibration::normalize damps steering above 5 m/s, so at higher mock speeds scale=2
+  // can sit slightly below 1.00 (e.g. 0.94 at ~28 km/h); compare directly against scale=1.
+  await expect
+    .poll(async () =>
+      Number.parseFloat(
+        (await page.getByTestId('val-steer').getAttribute('data-steer-norm')) ?? '0',
+      ),
+    )
+    .toBeGreaterThan(Math.max(0.65, steerNormAtScale1 * 1.5));
 
   await page.getByTestId('nav-settings').click();
   await page.locator('#steer-scale').fill('1');
@@ -806,12 +821,6 @@ test('insecure context shows Web Bluetooth notice and disables Pair buttons', as
 test('responsive viewports have no horizontal overflow and capture screenshots', async ({
   page,
 }) => {
-  await page.addInitScript(() => {
-    // Use deterministic offline SVG basemap during automated screenshot runs.
-    // @ts-ignore
-    window.__forceSvgMap = true;
-  });
-
   await page.goto('/#settings');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
   await page.getByTestId('btn-mock-all').click();
@@ -842,6 +851,7 @@ test('responsive viewports have no horizontal overflow and capture screenshots',
     const metrics = await page.evaluate(() => {
       const allowed = new Set(['32px', '22px', '11px']);
       const badSizes = [];
+      const fontSizes = new Set();
       for (const el of document.querySelectorAll(
         '[data-testid="head-unit-lcd"] .lcd-page-data *',
       )) {
@@ -850,10 +860,20 @@ test('responsive viewports have no horizontal overflow and capture screenshots',
         const hasText = Array.from(el.childNodes).some(
           (n) => n.nodeType === Node.TEXT_NODE && (n.textContent ?? '').trim().length > 0,
         );
-        if (hasText && !allowed.has(s.fontSize)) {
-          badSizes.push(`${el.tagName}.${el.className}:${s.fontSize}`);
+        if (hasText) {
+          fontSizes.add(s.fontSize);
+          if (!allowed.has(s.fontSize)) {
+            badSizes.push(`${el.tagName}.${el.className}:${s.fontSize}`);
+          }
         }
       }
+      const primaryGaps = Array.from(
+        document.querySelectorAll('.band-primary, .band-secondary'),
+      ).map((el) => getComputedStyle(el).rowGap);
+      const sizeOf = (/** @type {string} */ sel) => {
+        const el = document.querySelector(sel);
+        return el ? getComputedStyle(el).fontSize : '';
+      };
       return {
         overflow: document.documentElement.scrollWidth - window.innerWidth,
         scrollHeight: document.documentElement.scrollHeight,
@@ -861,10 +881,31 @@ test('responsive viewports have no horizontal overflow and capture screenshots',
         powerRowHeight:
           document.querySelector('.lcd-band .band-label-row')?.getBoundingClientRect().height ?? 0,
         badSizes,
+        uniqueSizes: Array.from(fontSizes).sort(),
+        primaryGaps,
+        powerSize: sizeOf('[data-testid="val-power"] .hw-num'),
+        heartSize: sizeOf('[data-testid="val-hr"] .hw-num'),
+        gradeSize: sizeOf('[data-testid="val-grade"] .hw-num'),
+        elevSize: sizeOf('[data-testid="val-elev"] .hw-num'),
       };
     });
     expect(metrics.overflow, `${vp.name} horizontal overflow`).toBeLessThanOrEqual(0);
     expect(metrics.badSizes, `${vp.name} strict 32/22/11 LCD font sizes`).toEqual([]);
+    expect(metrics.uniqueSizes, `${vp.name} exactly 3 font sizes`).toEqual([
+      '11px',
+      '22px',
+      '32px',
+    ]);
+    expect(metrics.powerSize, `${vp.name} POWER hero size`).toBe('32px');
+    expect(metrics.heartSize, `${vp.name} HEART hero size`).toBe('32px');
+    expect(metrics.gradeSize, `${vp.name} GRADE val size`).toBe('22px');
+    expect(metrics.elevSize, `${vp.name} ELEV val size`).toBe('22px');
+    expect(metrics.primaryGaps, `${vp.name} label->value gap`).toEqual([
+      '11px',
+      '11px',
+      '11px',
+      '11px',
+    ]);
     expect(
       metrics.powerRowHeight,
       `${vp.name} POWER label row stays single line`,
@@ -1197,21 +1238,16 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
     }
   });
 
-  await page.addInitScript(() => {
-    // Force deterministic interactive SVG basemap fallback so headless E2E has zero external tile flakiness.
-    // @ts-ignore
-    window.__forceSvgMap = true;
-  });
-
   await page.goto('/#routes');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
-  await expect(page.getByTestId('routes-svg-map')).toBeVisible();
+  await expect(page.getByTestId('routes-maplibre')).toBeVisible();
+  await expect(page.locator('.routes-maplibre-host canvas.maplibregl-canvas')).toBeVisible();
   await expect(page.locator('body')).not.toContainText('NODES');
   await expect(page.getByTestId('route-profile-chart')).toBeHidden();
 
   // Starts in calm view mode: clicking the map must NOT drop pins.
   await expect(page.getByTestId('routes-view-bar')).toBeVisible();
-  const mapEl = page.locator('.routes-svg-canvas');
+  const mapEl = page.locator('.routes-maplibre-host');
   const box = await mapEl.boundingBox();
   expect(box).not.toBeNull();
   if (box) {
@@ -1219,7 +1255,7 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
     expect(box.height).toBeGreaterThanOrEqual(650);
     await page.mouse.click(box.x + box.width * 0.38, box.y + box.height * 0.42);
   }
-  await expect(page.locator('.svg-anchor-handle')).toHaveCount(0);
+  await expect(page.locator('.map-anchor-pin')).toHaveCount(0);
 
   // Enter edit mode via New Route and plot three points on the full-bleed interactive map.
   await page.getByTestId('btn-new-route').click();
@@ -1383,21 +1419,34 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
     const timeLabelRow = timeCell.querySelector('.cell-label-row');
     const routeVal = routeCell.querySelector('.hw-val-row');
     const timeVal = timeCell.querySelector('.hw-val-row');
+    const routePrefix = routeCell.querySelector('.hw-route-prefix');
     const routeLink = routeCell.querySelector('.route-name-link');
+    const timeLabel = timeCell.querySelector('.r-label');
     const stopBtn = routeCell.querySelector('.hud-route-stop');
+    const stopTxt = routeCell.querySelector('.hw-stop-txt');
     const spark = routeCell.querySelector('[data-testid="route-sparkline"]');
     if (
       !routeLabelRow ||
       !timeLabelRow ||
       !routeVal ||
       !timeVal ||
+      !routePrefix ||
       !routeLink ||
+      !timeLabel ||
       !stopBtn ||
+      !stopTxt ||
       !spark
     ) {
       return null;
     }
     const linkStyle = getComputedStyle(routeLink);
+    const stopRect = stopBtn.getBoundingClientRect();
+    const stopTxtRect = stopTxt.getBoundingClientRect();
+    const prefixRect = routePrefix.getBoundingClientRect();
+    const linkRect = routeLink.getBoundingClientRect();
+    const timeLblRect = timeLabel.getBoundingClientRect();
+    const stopPadTop = stopTxtRect.top - stopRect.top;
+    const stopPadBot = stopRect.bottom - stopTxtRect.bottom;
     return {
       labelRowTopDiff: Math.abs(
         routeLabelRow.getBoundingClientRect().top - timeLabelRow.getBoundingClientRect().top,
@@ -1408,11 +1457,19 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
       valBottomDiff: Math.abs(
         routeVal.getBoundingClientRect().bottom - timeVal.getBoundingClientRect().bottom,
       ),
-      stopHeight: stopBtn.getBoundingClientRect().height,
+      stopHeight: stopRect.height,
+      stopPadTop,
+      stopPadBot,
+      stopPadDiff: Math.abs(stopPadTop - stopPadBot),
+      stopToPrefixBottomDiff: Math.abs(stopTxtRect.bottom - prefixRect.bottom),
+      stopToLinkBottomDiff: Math.abs(stopTxtRect.bottom - linkRect.bottom),
+      stopToTimeBottomDiff: Math.abs(stopTxtRect.bottom - timeLblRect.bottom),
+      prefixToTimeBottomDiff: Math.abs(prefixRect.bottom - timeLblRect.bottom),
+      stopClippedTop: stopRect.top < routeCell.getBoundingClientRect().top,
       sparkHeight: spark.getBoundingClientRect().height,
       sparkTop: spark.getBoundingClientRect().top,
       valBottom: routeVal.getBoundingClientRect().bottom,
-      linkBottom: routeLink.getBoundingClientRect().bottom,
+      linkBottom: linkRect.bottom,
       valTop: routeVal.getBoundingClientRect().top,
       linkOverflow: linkStyle.overflow,
       linkTextOverflow: linkStyle.textOverflow,
@@ -1425,6 +1482,38 @@ test('Routes builder, snap/save/activate/delete, Route-Mode distance cell, and e
   expect(rideAlign?.valBottomDiff).toBeLessThanOrEqual(2);
   expect(rideAlign?.stopHeight).toBeGreaterThanOrEqual(10);
   expect(rideAlign?.stopHeight).toBeLessThanOrEqual(20);
+  expect(rideAlign?.stopClippedTop, 'STOP pill is not clipped by cell top edge').toBe(false);
+  expect(
+    rideAlign?.stopPadDiff,
+    `STOP top/bottom padding balanced (${rideAlign?.stopPadTop.toFixed(2)} vs ${rideAlign?.stopPadBot.toFixed(2)})`,
+  ).toBeLessThanOrEqual(0.5);
+  expect(rideAlign?.stopToPrefixBottomDiff, 'STOP baseline aligns with DIST ·').toBeLessThanOrEqual(
+    1,
+  );
+  expect(
+    rideAlign?.stopToLinkBottomDiff,
+    'STOP baseline aligns with route name',
+  ).toBeLessThanOrEqual(1);
+  expect(
+    rideAlign?.stopToTimeBottomDiff,
+    'STOP baseline aligns with TIME label',
+  ).toBeLessThanOrEqual(1);
+  expect(
+    rideAlign?.prefixToTimeBottomDiff,
+    'DIST · baseline aligns with TIME label',
+  ).toBeLessThanOrEqual(1);
+  const routeCellBox = await page.locator('.lcd-cell.is-route').boundingBox();
+  if (routeCellBox) {
+    await page.screenshot({
+      path: `${SCREENSHOT_DIR}/gtbikevi-route-stop-pill.png`,
+      clip: {
+        x: Math.max(0, routeCellBox.x - 4),
+        y: Math.max(0, routeCellBox.y - 4),
+        width: Math.min(390, routeCellBox.width + 8),
+        height: Math.min(200, routeCellBox.height + 8),
+      },
+    });
+  }
   expect(rideAlign?.sparkHeight).toBeLessThanOrEqual(16);
   expect(rideAlign?.valBottom ?? 999).toBeLessThanOrEqual((rideAlign?.sparkTop ?? 0) + 1);
   expect(rideAlign?.linkBottom ?? 999).toBeLessThanOrEqual((rideAlign?.valTop ?? 0) + 0.5);
@@ -1482,19 +1571,14 @@ test('Routes drag anchor then click appends third point cleanly', async ({ page 
     }
   });
 
-  await page.addInitScript(() => {
-    // @ts-ignore
-    window.__forceSvgMap = true;
-  });
-
   await page.goto('/#routes');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
-  await expect(page.getByTestId('routes-svg-map')).toBeVisible();
+  await expect(page.getByTestId('routes-maplibre')).toBeVisible();
 
   // Enter edit mode before plotting.
   await page.getByTestId('btn-new-route').click();
 
-  const mapEl = page.locator('.routes-svg-canvas');
+  const mapEl = page.locator('.routes-maplibre-host');
   const box = await mapEl.boundingBox();
   expect(box).not.toBeNull();
   if (!box) return;
@@ -1507,8 +1591,8 @@ test('Routes drag anchor then click appends third point cleanly', async ({ page 
   await expect(page.getByTestId('route-point-2')).toHaveCount(0);
 
   // Drag point 1 (index 0) to a new position and verify it actually moved.
-  const handle0 = page.locator('.svg-anchor-handle').first();
-  const beforeTransform = await handle0.getAttribute('transform');
+  const handle0 = page.locator('.map-anchor-pin').first();
+  const beforeTransform = await handle0.evaluate((el) => el.style.transform);
   const hBox = await handle0.boundingBox();
   expect(hBox).not.toBeNull();
   if (!hBox) return;
@@ -1520,7 +1604,7 @@ test('Routes drag anchor then click appends third point cleanly', async ({ page 
   await page.mouse.move(startX - 48, startY - 36, { steps: 5 });
   await page.mouse.up();
 
-  await expect.poll(() => handle0.getAttribute('transform')).not.toBe(beforeTransform);
+  await expect.poll(() => handle0.evaluate((el) => el.style.transform)).not.toBe(beforeTransform);
 
   // Wait past the 250 ms just-committed cooldown, then click the map to append point 3.
   await page.waitForTimeout(300);
@@ -1543,11 +1627,6 @@ test('Routes road-graph overlay toggle caches payload, shows legend, and renders
     if (msg.type() === 'error') {
       errors.push(msg.text());
     }
-  });
-
-  await page.addInitScript(() => {
-    // @ts-ignore
-    window.__forceSvgMap = true;
   });
 
   await page.route('**/api/map/roads', async (route) => {
@@ -1650,7 +1729,7 @@ test('Routes road-graph overlay toggle caches payload, shows legend, and renders
 
   await page.goto('/#routes');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
-  await expect(page.getByTestId('routes-svg-map')).toBeVisible();
+  await expect(page.getByTestId('routes-maplibre')).toBeVisible();
 
   // Saved route card renders compact surface bar with full breakdown tooltip & accessible label.
   await expect(page.getByTestId('route-card-surface-surf-demo')).toHaveAttribute(
@@ -1662,11 +1741,23 @@ test('Routes road-graph overlay toggle caches payload, shows legend, and renders
     '72% Paved · 28% Dirt',
   );
 
-  // Toggle Roads overlay on -> legend and SVG road paths appear; fetched once.
+  // Toggle Roads overlay on -> legend and MapLibre road layers appear; fetched once.
   const toggleBtn = page.getByTestId('toggle-roads-layer');
   await expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
   await expect(page.getByTestId('roads-legend')).toBeHidden();
-  await expect(page.getByTestId('svg-roads-layer')).toHaveCount(0);
+  const readRoadLayerState = () =>
+    page.evaluate(() => {
+      const rv = /** @type {any} */ (document.querySelector('gtb-routes-view'));
+      const map = rv?.mapInstance;
+      if (!map) return null;
+      return {
+        highwayVis: map.getLayoutProperty('road-graph-highway', 'visibility'),
+        dirtVis: map.getLayoutProperty('road-graph-dirt', 'visibility'),
+        dirtColor: map.getPaintProperty('road-graph-dirt', 'line-color'),
+        pavedColor: map.getPaintProperty('road-graph-paved', 'line-color'),
+      };
+    });
+  await expect.poll(readRoadLayerState).toMatchObject({ dirtVis: 'none' });
 
   await toggleBtn.click();
   await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
@@ -1676,9 +1767,11 @@ test('Routes road-graph overlay toggle caches payload, shows legend, and renders
   await expect(page.getByTestId('roads-legend')).toContainText('Dirt');
   await expect(page.getByTestId('roads-legend')).toContainText('Tunnel');
   await expect(page.getByTestId('roads-legend')).toContainText('Rail');
-  await expect(page.getByTestId('svg-roads-layer')).toBeVisible();
-  await expect(page.locator('[data-road-class="highway"]')).toHaveCount(1);
-  await expect(page.locator('[data-road-class="dirt"]')).toHaveAttribute('stroke', '#c48b6c');
+  await expect.poll(readRoadLayerState).toMatchObject({
+    highwayVis: 'visible',
+    dirtVis: 'visible',
+    dirtColor: '#c48b6c',
+  });
   await expect(page.locator('[data-road-legend="dirt"] line')).toHaveAttribute('stroke', '#c48b6c');
   expect(roadsFetches).toBe(1);
 
@@ -1689,31 +1782,33 @@ test('Routes road-graph overlay toggle caches payload, shows legend, and renders
     .getByTestId('roads-legend')
     .evaluate((el) => getComputedStyle(el).backgroundColor);
   expect(dayLegendBg).toContain('244, 241, 234');
-  await expect(page.locator('[data-road-class="dirt"]')).toHaveAttribute('stroke', '#8f4a2a');
+  await expect.poll(readRoadLayerState).toMatchObject({
+    dirtColor: '#8f4a2a',
+    pavedColor: '#4b6584',
+  });
   await expect(page.locator('[data-road-legend="dirt"] line')).toHaveAttribute('stroke', '#8f4a2a');
-  await expect(page.locator('[data-road-class="paved"]')).toHaveAttribute('stroke', '#4b6584');
   await expect(page.locator('[data-road-legend="highway"] line')).toHaveAttribute(
     'stroke',
     '#c93b32',
   );
   await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Night' }).click();
-  await expect(page.locator('[data-road-class="dirt"]')).toHaveAttribute('stroke', '#c48b6c');
+  await expect.poll(readRoadLayerState).toMatchObject({ dirtColor: '#c48b6c' });
   await expect(page.locator('[data-road-legend="dirt"] line')).toHaveAttribute('stroke', '#c48b6c');
 
   // Toggle off and back on -> memoized cache prevents duplicate /api/map/roads fetch.
   await toggleBtn.click();
   await expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
   await expect(page.getByTestId('roads-legend')).toBeHidden();
-  await expect(page.getByTestId('svg-roads-layer')).toHaveCount(0);
+  await expect.poll(readRoadLayerState).toMatchObject({ dirtVis: 'none' });
 
   await toggleBtn.click();
   await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.getByTestId('svg-roads-layer')).toBeVisible();
+  await expect.poll(readRoadLayerState).toMatchObject({ dirtVis: 'visible' });
   expect(roadsFetches).toBe(1);
 
   // Plot two points -> Elevation profile card displays surface strip and summary breakdown.
   await page.getByTestId('btn-new-route').click();
-  const mapEl = page.locator('.routes-svg-canvas');
+  const mapEl = page.locator('.routes-maplibre-host');
   const box = await mapEl.boundingBox();
   expect(box).not.toBeNull();
   if (box) {
@@ -1893,19 +1988,29 @@ test('Advanced settings accordion patches fields over WS and At Last Ride Pos re
   await expect(lastPosBtn).toBeVisible();
   await expect(lastPosBtn).toHaveText('At Last Ride Pos');
 
-  // Verify zero horizontal overflow and zero internal vertical scroll on 390px mobile with respawn panel open.
-  const mobileRespawnMetrics = await page.evaluate(() => {
-    const menu = document.querySelector('[data-testid="lcd-menu"]');
-    return {
-      overflow: document.documentElement.scrollWidth - window.innerWidth,
-      menuScrollOverflow: menu ? menu.scrollHeight - menu.clientHeight : 0,
-    };
-  });
-  expect(mobileRespawnMetrics.overflow, 'mobile respawn panel overflow').toBeLessThanOrEqual(0);
-  expect(
-    mobileRespawnMetrics.menuScrollOverflow,
-    'mobile respawn panel fits without internal vertical scroll',
-  ).toBeLessThanOrEqual(1);
+  // Verify zero horizontal overflow and zero internal vertical scroll on 390px and 360px mobile with respawn panel open.
+  for (const vp of [
+    { width: 390, height: 844 },
+    { width: 360, height: 800 },
+  ]) {
+    await page.setViewportSize(vp);
+    await page.waitForTimeout(100);
+    const mobileRespawnMetrics = await page.evaluate(() => {
+      const menu = document.querySelector('[data-testid="lcd-menu"]');
+      return {
+        overflow: document.documentElement.scrollWidth - window.innerWidth,
+        menuScrollOverflow: menu ? menu.scrollHeight - menu.clientHeight : 0,
+      };
+    });
+    expect(
+      mobileRespawnMetrics.overflow,
+      `${vp.width}px respawn panel overflow`,
+    ).toBeLessThanOrEqual(0);
+    expect(
+      mobileRespawnMetrics.menuScrollOverflow,
+      `${vp.width}px respawn panel fits without internal vertical scroll`,
+    ).toBeLessThanOrEqual(1);
+  }
 
   // Select Scorcher (MTB) and respawn at last ride position -> sends WS action & closes picker.
   await respawnPanel.locator('[data-bike-model="1"]').click();
@@ -1974,7 +2079,7 @@ test('Upcoming 2 km terrain profile renders in #ride Band 3 when active route in
   await expect(page.getByTestId('chart-elev-grade')).toHaveAttribute('data-has-upcoming', 'true');
   await expect(page.getByTestId('chart-elev-grade')).not.toContainText('ELEV / GRADE');
   await expect(page.getByTestId('elev-chart-upcoming')).toContainText('NEXT 2.0 km');
-  await expect(page.getByTestId('elev-chart-upcoming')).toContainText('Δ 50 m');
+  await expect(page.getByTestId('elev-chart-upcoming')).toContainText('Δ 42 m');
 
   expect(errors).toEqual([]);
 });
@@ -2106,11 +2211,6 @@ test('routes shows inline download banner when road graph is missing and road-me
 }) => {
   let synced = false;
   let syncPosts = 0;
-
-  await page.addInitScript(() => {
-    // @ts-ignore
-    window.__forceSvgMap = true;
-  });
 
   await page.route('**/api/map/config', async (route) => {
     await route.fulfill({
@@ -2466,7 +2566,7 @@ test('settings Game Plugin multiple candidates selector, disabled note, and Adva
   expect(installBodies[2]).toEqual({ mods_dir: customDir });
 });
 
-test('Routes regions, shields attribution, Landmarks toggle lazy-fetch, popover, and Add to Route', async ({
+test('Routes regions, shields attribution, Landmarks default ON, ?landmarks=0 opt-out, and cache reuse', async ({
   page,
 }) => {
   /** @type {string[]} */
@@ -2478,11 +2578,6 @@ test('Routes regions, shields attribution, Landmarks toggle lazy-fetch, popover,
     if (msg.type() === 'error') {
       errors.push(msg.text());
     }
-  });
-
-  await page.addInitScript(() => {
-    // @ts-ignore
-    window.__forceSvgMap = true;
   });
 
   await page.route('**/api/map/regions', async (route) => {
@@ -2562,50 +2657,53 @@ test('Routes regions, shields attribution, Landmarks toggle lazy-fetch, popover,
 
   await page.goto('/#routes');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
-  await expect(page.getByTestId('routes-svg-map')).toBeVisible();
+  await expect(page.getByTestId('routes-maplibre')).toBeVisible();
 
-  // Region labels (tier <= 2) render in SVG fallback; neighborhood tier 3 stays omitted.
-  await expect(page.locator('.svg-region-label')).toHaveCount(3);
-  await expect(page.getByTestId('routes-svg-map')).toContainText('Vice City');
-  await expect(page.getByTestId('routes-svg-map')).toContainText('Ocean Beach');
-  await expect(page.getByTestId('routes-svg-map')).not.toContainText('Tiny Block');
-
-  // Attribution chip shows because shields loaded.
+  // Attribution chip shows because shields & landmarks loaded.
   await expect(page.getByTestId('map-attribution')).toContainText(
     'Map data: GTAVIMap · Open GTA 6 Map (CC BY 4.0)',
   );
 
-  // Landmarks are NOT fetched until toggled ON.
-  expect(landmarksFetches).toBe(0);
+  // Landmarks are ON by default and eagerly fetched alongside regions/shields.
   const toggleBtn = page.getByTestId('toggle-landmarks-layer');
-  await expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
-  await toggleBtn.click();
   await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
   await expect.poll(() => landmarksFetches).toBe(1);
-  await expect(page.getByTestId('svg-landmarks-layer')).toBeVisible();
 
-  // Clicking a landmark POI badge opens the popover with matching icon, normalized CDN image & selected ring.
-  const pierBadge = page.getByTestId('svg-landmark-lm-pier');
-  await expect(pierBadge).toHaveAttribute('data-poi-icon', 'poi-landmark');
-  await expect(page.getByTestId('svg-landmark-lm-mural')).toHaveAttribute(
-    'data-poi-icon',
-    'poi-mural',
-  );
-  await pierBadge.click();
-  const popover = page.getByTestId('landmark-popover');
-  await expect(popover).toBeVisible();
-  await expect(popover.locator('.landmark-poi-icon')).toHaveAttribute(
-    'data-poi-icon',
-    'poi-landmark',
-  );
-  await expect(page.getByTestId('svg-landmark-selected-ring')).toBeVisible();
-  await expect(page.getByTestId('landmark-popover-img')).toHaveAttribute(
-    'src',
-    'https://map-tiles.b-cdn.net/media/gtavi/test-pier.webp',
-  );
-  await expect(page.getByTestId('landmark-popover-title')).toHaveText('Vice Pier Overlook');
-  await expect(popover).toContainText('Landmark');
-  await expect(page.locator('.svg-anchor-handle')).toHaveCount(0);
+  const readMetaSources = () =>
+    page.evaluate(() => {
+      const rv = /** @type {any} */ (document.querySelector('gtb-routes-view'));
+      const map = rv?.mapInstance;
+      if (!map) return null;
+      const getFeatures = (/** @type {string} */ id) => {
+        const src = map.getSource(id);
+        return src?.serialize?.()?.data?.features ?? [];
+      };
+      return {
+        regionTitles: getFeatures('region-labels').map(
+          (/** @type {any} */ f) => f.properties?.title,
+        ),
+        shields: getFeatures('highway-shields').map((/** @type {any} */ f) => ({
+          ref: f.properties?.ref,
+          shieldNum: f.properties?.shieldNum,
+          kind: f.properties?.kind,
+        })),
+        landmarks: getFeatures('scenic-landmarks').map((/** @type {any} */ f) => ({
+          id: f.properties?.id,
+          icon: f.properties?.icon,
+        })),
+        landmarksVis: map.getLayoutProperty('landmarks-layer', 'visibility'),
+      };
+    });
+
+  await expect.poll(readMetaSources).toMatchObject({
+    regionTitles: ['Leonida', 'Vice City', 'Ocean Beach', 'Tiny Block'],
+    shields: [{ ref: 'I-97', shieldNum: '97', kind: 'interstate' }],
+    landmarks: [
+      { id: 'lm-pier', icon: 'poi-landmark' },
+      { id: 'lm-mural', icon: 'poi-mural' },
+    ],
+    landmarksVis: 'visible',
+  });
 
   // Consolidated 4-bucket landmarks icon legend shows when Landmarks is ON.
   const lmLegend = page.getByTestId('landmarks-legend');
@@ -2616,31 +2714,29 @@ test('Routes regions, shields attribution, Landmarks toggle lazy-fetch, popover,
   await expect(lmLegend).toContainText('Arts & Culture');
   await expect(lmLegend).toContainText('Recreation');
 
-  // Clicking empty map dismisses the landmark popover cleanly.
-  const svgBox = await page.locator('.routes-svg-canvas').boundingBox();
-  if (svgBox) {
-    await page.mouse.click(svgBox.x + svgBox.width * 0.2, svgBox.y + svgBox.height * 0.25);
-  }
-  await expect(popover).toBeHidden();
-  await expect(page.getByTestId('svg-landmark-selected-ring')).toHaveCount(0);
-
-  // Re-open landmark and click Add to Route -> enters edit mode, appends anchor, and closes popover.
-  await page.getByTestId('svg-landmark-lm-pier').click();
-  await expect(popover).toBeVisible();
-  await page.getByTestId('btn-landmark-add-route').click();
-  await expect(popover).toBeHidden();
-  await expect(page.getByTestId('btn-exit-edit')).toBeVisible();
-  await expect(page.getByTestId('route-point-0')).toContainText('Vice Pier Overlook');
-
-  // Toggling Landmarks off and back on reuses cached payload.
+  // Toggling Landmarks off sets hash to landmarks=0 and hides layer; toggling ON reuses cached payload.
   await toggleBtn.click();
   await expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
-  await expect(page.getByTestId('svg-landmarks-layer')).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => window.location.hash)).toContain('landmarks=0');
+  await expect.poll(readMetaSources).toMatchObject({ landmarksVis: 'none' });
   await toggleBtn.click();
-  await expect(page.getByTestId('svg-landmarks-layer')).toBeVisible();
+  await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect.poll(() => page.evaluate(() => window.location.hash)).not.toContain('landmarks=');
+  await expect.poll(readMetaSources).toMatchObject({ landmarksVis: 'visible' });
   expect(landmarksFetches).toBe(1);
 
-  await page.getByTestId('btn-exit-edit').click();
+  // Explicit ?landmarks=0 skips eager fetch on a fresh load until toggled ON.
+  landmarksFetches = 0;
+  await page.goto('about:blank');
+  await page.goto('/#routes?landmarks=0');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
+  await expect(page.getByTestId('landmarks-legend')).toBeHidden();
+  expect(landmarksFetches).toBe(0);
+  await toggleBtn.click();
+  await expect.poll(() => landmarksFetches).toBe(1);
+  await expect.poll(readMetaSources).toMatchObject({ landmarksVis: 'visible' });
+
   expect(errors).toEqual([]);
 });
 
@@ -2720,6 +2816,7 @@ test('settings Equip Cycling Kit and Start at Windows login toggles', async ({ p
   await expect(kitSeg).toBeVisible();
   await kitSeg.getByRole('button', { name: 'On' }).click();
   await expect.poll(() => sentPatches.some((p) => p.patch?.equip_cycling_kit === true)).toBe(true);
+  await expect(kitSeg.getByRole('button', { name: 'On' })).toHaveAttribute('aria-pressed', 'true');
   await kitSeg.getByRole('button', { name: 'Off' }).click();
   await expect.poll(() => sentPatches.some((p) => p.patch?.equip_cycling_kit === false)).toBe(true);
 
@@ -2760,14 +2857,9 @@ test('settings Equip Cycling Kit and Start at Windows login toggles', async ({ p
   expect(errors).toEqual([]);
 });
 
-test('MapLibre anchor & hover markers preserve maplibregl-marker positioning across updates and POI icons register cleanly', async ({
+test('MapLibre anchor & hover markers preserve maplibregl-marker positioning across updates and POI/shield icons register cleanly', async ({
   page,
 }) => {
-  await page.addInitScript(() => {
-    // @ts-ignore
-    window.__forceSvgMap = true;
-  });
-
   await page.route('https://map-tiles.b-cdn.net/**', async (route) => {
     await route.abort();
   });
@@ -2779,32 +2871,56 @@ test('MapLibre anchor & hover markers preserve maplibregl-marker positioning acr
     const { RoutesMapLibreController } = /** @type {typeof import('../src/routes-maplibre.js')} */ (
       await import(new URL('/src/routes-maplibre.js', window.location.origin).href)
     );
-    const { buildLandmarksGeoJson } = /** @type {typeof import('../src/map-common.js')} */ (
-      await import(new URL('/src/map-common.js', window.location.origin).href)
-    );
-    const { ALL_POI_ICON_DEFS, landmarkIconId, registerMapPoiIcons } =
-      /** @type {typeof import('../src/map-icons.js')} */ (
-        await import(new URL('/src/map-icons.js', window.location.origin).href)
+    const { buildLandmarksGeoJson, buildShieldsGeoJson, buildShieldSymbolLayer } =
+      /** @type {typeof import('../src/map-common.js')} */ (
+        await import(new URL('/src/map-common.js', window.location.origin).href)
       );
+    const {
+      ALL_POI_ICON_DEFS,
+      HIGHWAY_SHIELD_KINDS,
+      landmarkIconId,
+      registerHighwayShieldIcons,
+      registerMapPoiIcons,
+    } = /** @type {typeof import('../src/map-icons.js')} */ (
+      await import(new URL('/src/map-icons.js', window.location.origin).href)
+    );
 
     // 1. Verify all 9 landmark categories map to valid icon definitions and rasterize at 48x48 (2x DPR).
-    /** @type {Map<string, { width: number; height: number; pixelRatio: number }>} */
+    /** @type {Map<string, { width: number; height: number; pixelRatio: number; stretchX?: unknown; stretchY?: unknown; content?: unknown }>} */
     const registered = new Map();
     const fakeMap = {
       /** @param {string} id */
       hasImage(id) {
         return registered.has(id);
       },
-      /** @param {string} id @param {ImageData} img @param {{ pixelRatio?: number }} [opts] */
+      /** @param {string} id @param {ImageData} img @param {{ pixelRatio?: number; stretchX?: unknown; stretchY?: unknown; content?: unknown }} [opts] */
       addImage(id, img, opts) {
         registered.set(id, {
           width: img.width,
           height: img.height,
           pixelRatio: opts?.pixelRatio ?? 1,
+          stretchX: opts?.stretchX,
+          stretchY: opts?.stretchY,
+          content: opts?.content,
         });
       },
     };
     registerMapPoiIcons(/** @type {any} */ (fakeMap));
+    const poiCount = registered.size;
+    const poiDims = Array.from(registered.values());
+    registerHighwayShieldIcons(/** @type {any} */ (fakeMap), 'night');
+    registerHighwayShieldIcons(/** @type {any} */ (fakeMap), 'day');
+    const shieldEntries = Array.from(registered.entries()).filter(([id]) =>
+      id.startsWith('shield-'),
+    );
+    const shieldsGeo = buildShieldsGeoJson([
+      { ref: 'I-97', kind: 'interstate', x: 0, y: 0 },
+      { ref: 'US-628', kind: 'us', x: 1, y: 1 },
+      { ref: 'SR-1A', kind: 'state', x: 2, y: 2 },
+      { ref: 'CR-62', kind: 'county', x: 3, y: 3 },
+      { ref: 'SR-1A', kind: 'toll', x: 4, y: 4 },
+    ]);
+    const shieldLayer = buildShieldSymbolLayer('night');
     const sampleGeo = buildLandmarksGeoJson([
       { id: '1', name: 'A', category: 'native_waink_landmarks', x: 0, y: 0, z: 0 },
       { id: '2', name: 'B', category: 'challenge_skyscrapers', x: 1, y: 1, z: 0 },
@@ -2851,7 +2967,7 @@ test('MapLibre anchor & hover markers preserve maplibregl-marker positioning acr
       onClearMarkersDirty: () => {},
       onAutoFrameLock: () => {},
       onStyleLoaded: () => {},
-      onFallbackToSvg: () => {},
+      onWebGLUnavailable: () => {},
     });
 
     ctrl.init(host);
@@ -2893,9 +3009,14 @@ test('MapLibre anchor & hover markers preserve maplibregl-marker positioning acr
     host.remove();
 
     return {
-      registeredCount: registered.size,
+      registeredCount: poiCount,
       expectedCount: ALL_POI_ICON_DEFS.length,
-      registeredDims: Array.from(registered.values()),
+      registeredDims: poiDims,
+      shieldCount: shieldEntries.length,
+      expectedShieldKinds: HIGHWAY_SHIELD_KINDS.length,
+      shieldMeta: shieldEntries.map(([id, m]) => ({ id, ...m })),
+      shieldNums: shieldsGeo.features.map((f) => f.properties?.shieldNum),
+      shieldIconFit: shieldLayer.layout?.['icon-text-fit'],
       featureIcons,
       fallbackIcon: landmarkIconId('unknown_cat'),
       beforeClasses,
@@ -2910,6 +3031,17 @@ test('MapLibre anchor & hover markers preserve maplibregl-marker positioning acr
   expect(result.expectedCount).toBe(8);
   for (const dim of result.registeredDims) {
     expect(dim).toEqual({ width: 48, height: 48, pixelRatio: 2 });
+  }
+  expect(result.shieldCount).toBe(result.expectedShieldKinds * 2);
+  expect(result.shieldIconFit).toBe('both');
+  expect(result.shieldNums).toEqual(['97', '628', '1A', '62', '1A']);
+  for (const s of result.shieldMeta) {
+    expect(s.width).toBe(44);
+    expect(s.height).toBe(38);
+    expect(s.pixelRatio).toBe(2);
+    expect(Array.isArray(s.stretchX)).toBe(true);
+    expect(Array.isArray(s.stretchY)).toBe(true);
+    expect(Array.isArray(s.content)).toBe(true);
   }
   expect(result.featureIcons).toEqual([
     'poi-landmark',
@@ -2941,11 +3073,6 @@ test('MapLibre anchor & hover markers preserve maplibregl-marker positioning acr
 test('Routes URL hash state persists camera, theme, and overlays across reload without polluting #ride/#settings', async ({
   page,
 }) => {
-  await page.addInitScript(() => {
-    // @ts-ignore
-    window.__forceSvgMap = true;
-  });
-
   await page.route('**/api/map/roads', async (route) => {
     await route.fulfill({
       status: 200,
@@ -2985,11 +3112,20 @@ test('Routes URL hash state persists camera, theme, and overlays across reload w
 
   await page.goto('/#routes?x=-1200&y=450&z=12.5&theme=day&roads=1&landmarks=1');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
-  await expect(page.getByTestId('routes-svg-map')).toHaveAttribute('data-map-theme', 'day');
+  await expect(page.getByTestId('routes-map-frame')).toHaveAttribute('data-map-theme', 'day');
   await expect(page.getByTestId('toggle-roads-layer')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByTestId('toggle-landmarks-layer')).toHaveAttribute('aria-pressed', 'true');
-  await expect(page.getByTestId('svg-roads-layer')).toBeVisible();
-  await expect(page.getByTestId('svg-landmarks-layer')).toBeVisible();
+  const readVis = () =>
+    page.evaluate(() => {
+      const rv = /** @type {any} */ (document.querySelector('gtb-routes-view'));
+      const map = rv?.mapInstance;
+      if (!map) return null;
+      return {
+        roads: map.getLayoutProperty('road-graph-paved', 'visibility'),
+        landmarks: map.getLayoutProperty('landmarks-layer', 'visibility'),
+      };
+    });
+  await expect.poll(readVis).toMatchObject({ roads: 'visible', landmarks: 'visible' });
 
   // Switching to #ride and #settings keeps those hashes clean, then switching back preserves #routes?...
   await page.getByTestId('nav-ride').click();
@@ -2999,17 +3135,17 @@ test('Routes URL hash state persists camera, theme, and overlays across reload w
   await page.getByTestId('nav-routes').click();
   await expect
     .poll(() => page.evaluate(() => window.location.hash))
-    .toContain('#routes?x=-1200&y=450&z=12.5&theme=day&roads=1&landmarks=1');
+    .toContain('#routes?x=-1200&y=450&z=12.5&theme=day&roads=1');
 
-  // Zoom in -> hash updates after debounce, reload restores theme/overlays/zoom cleanly
+  // Zoom in -> hash updates after debounce (default landmarks=true omitted), reload restores theme/overlays/zoom cleanly
   await page.getByTestId('btn-map-zoom-in').click();
   await expect
     .poll(() => page.evaluate(() => window.location.hash))
-    .toMatch(/#routes\?x=-1200&y=450&z=12\.9&theme=day&roads=1&landmarks=1/);
+    .toMatch(/#routes\?x=-1200&y=450&z=13\.5&theme=day&roads=1$/);
 
   await page.reload();
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
-  await expect(page.getByTestId('routes-svg-map')).toHaveAttribute('data-map-theme', 'day');
+  await expect(page.getByTestId('routes-map-frame')).toHaveAttribute('data-map-theme', 'day');
   await expect(page.getByTestId('toggle-roads-layer')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByTestId('toggle-landmarks-layer')).toHaveAttribute('aria-pressed', 'true');
 
@@ -3056,11 +3192,6 @@ test('Routes collapsible Routing controls snap/save options and Elevation Profil
   const saveBodies = [];
   /** @type {Record<string, any> | null} */
   let storedRoute = null;
-
-  await page.addInitScript(() => {
-    // @ts-ignore
-    window.__forceSvgMap = true;
-  });
 
   await page.route('**/api/routes/snap', async (route) => {
     const body = route.request().postDataJSON();
@@ -3158,6 +3289,39 @@ test('Routes collapsible Routing controls snap/save options and Elevation Profil
     });
   });
 
+  /**
+   * @param {import('@playwright/test').Locator} host
+   */
+  const readSegStyles = async (host) =>
+    host.evaluate(async (el) => {
+      const anims = el.getAnimations({ subtree: true });
+      await Promise.all(anims.map((a) => a.finished.catch(() => {})));
+      const track = el.querySelector('.seg-control');
+      const active = el.querySelector('.seg-btn[aria-pressed="true"], .seg-btn.is-active');
+      if (!track || !active) return null;
+      const ts = getComputedStyle(track);
+      const as = getComputedStyle(active);
+      return {
+        track: {
+          backgroundColor: ts.backgroundColor,
+          borderTopWidth: ts.borderTopWidth,
+          borderTopColor: ts.borderTopColor,
+        },
+        active: {
+          backgroundColor: as.backgroundColor,
+          borderTopWidth: as.borderTopWidth,
+          borderTopColor: as.borderTopColor,
+        },
+        trackHeight: track.getBoundingClientRect().height,
+        activeHeight: active.getBoundingClientRect().height,
+      };
+    });
+
+  await page.goto('/#settings');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  const unitsSegStyles = await readSegStyles(page.getByTestId('seg-units'));
+  expect(unitsSegStyles).not.toBeNull();
+
   await page.goto('/#routes');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
   await page.getByTestId('btn-new-route').click();
@@ -3166,9 +3330,9 @@ test('Routes collapsible Routing controls snap/save options and Elevation Profil
   await expect(page.getByTestId('routing-panel')).toHaveCount(0);
   await expect(page.getByTestId('routing-summary-badge')).toHaveText('Default');
 
-  // Click two points on the SVG map to create a draft route.
-  const svgCanvas = page.locator('.routes-svg-canvas');
-  const box = await svgCanvas.boundingBox();
+  // Click two points on the MapLibre map to create a draft route.
+  const mapEl = page.locator('.routes-maplibre-host');
+  const box = await mapEl.boundingBox();
   expect(box).not.toBeNull();
   if (!box) return;
   await page.mouse.click(box.x + box.width * 0.4, box.y + box.height * 0.45);
@@ -3178,6 +3342,47 @@ test('Routes collapsible Routing controls snap/save options and Elevation Profil
   // Expand Routing controls, pick Paved + Avoid highways -> debounced re-snap carries routing options.
   await page.getByTestId('btn-toggle-routing').click();
   await expect(page.getByTestId('routing-panel')).toBeVisible();
+
+  // Routing segmented controls match canonical .seg-control track & active thumb styles.
+  const loopSegStyles = await readSegStyles(page.getByTestId('seg-route-loop'));
+  const surfaceSegStyles = await readSegStyles(page.getByTestId('seg-routing-surface'));
+  const highwaysSegStyles = await readSegStyles(page.getByTestId('seg-routing-highways'));
+  expect(loopSegStyles).not.toBeNull();
+  expect(surfaceSegStyles?.track).toEqual(loopSegStyles?.track);
+  expect(highwaysSegStyles?.track).toEqual(loopSegStyles?.track);
+  expect(surfaceSegStyles?.track).toEqual(unitsSegStyles?.track);
+  expect(highwaysSegStyles?.track).toEqual(unitsSegStyles?.track);
+  expect(surfaceSegStyles?.active).toEqual(loopSegStyles?.active);
+  expect(highwaysSegStyles?.active).toEqual(loopSegStyles?.active);
+  expect(surfaceSegStyles?.active).toEqual(unitsSegStyles?.active);
+  expect(highwaysSegStyles?.active).toEqual(unitsSegStyles?.active);
+  expect(unitsSegStyles?.activeHeight).toBe(28);
+  expect(loopSegStyles?.activeHeight).toBe(26);
+  expect(surfaceSegStyles?.activeHeight).toBe(26);
+  expect(highwaysSegStyles?.activeHeight).toBe(26);
+
+  await page.screenshot({
+    path: `${SCREENSHOT_DIR}/gtbikevi-routes-builder-routing-night.png`,
+    fullPage: true,
+  });
+  await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Day' }).click();
+  await expect(page.getByTestId('routes-map-frame')).toHaveAttribute('data-map-theme', 'day');
+  await page.waitForTimeout(100);
+  await page.screenshot({
+    path: `${SCREENSHOT_DIR}/gtbikevi-routes-builder-routing-day.png`,
+    fullPage: true,
+  });
+  await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Night' }).click();
+  await expect(page.getByTestId('routes-map-frame')).toHaveAttribute('data-map-theme', 'night');
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.waitForTimeout(150);
+  await page.screenshot({
+    path: `${SCREENSHOT_DIR}/gtbikevi-routes-builder-routing-mobile.png`,
+    fullPage: true,
+  });
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.waitForTimeout(100);
+
   await page.getByTestId('seg-routing-surface').getByRole('button', { name: 'Paved' }).click();
   await page.getByTestId('seg-routing-highways').getByRole('button', { name: 'Avoid' }).click();
   await expect(page.getByTestId('routing-summary-badge')).toHaveText('Paved · Avoid Hwys');
@@ -3191,21 +3396,28 @@ test('Routes collapsible Routing controls snap/save options and Elevation Profil
     )
     .toBe(true);
 
-  // Bidirectional hover sync: hovering Elevation Profile shows crosshair, readout chip, and SVG map cursor.
+  // Bidirectional hover sync: hovering Elevation Profile shows crosshair, readout chip, and MapLibre hover cursor.
   const elevSvg = page.locator('.routes-elevation-svg');
   const elevBox = await elevSvg.boundingBox();
   expect(elevBox).not.toBeNull();
   if (!elevBox) return;
+  const readHoverCount = () =>
+    page.evaluate(() => {
+      const rv = /** @type {any} */ (document.querySelector('gtb-routes-view'));
+      return (
+        rv?.mapInstance?.getSource('route-hover-cursor')?.serialize?.()?.data?.features?.length ?? 0
+      );
+    });
   await page.mouse.move(elevBox.x + elevBox.width * 0.5, elevBox.y + elevBox.height * 0.5);
   await expect(page.getByTestId('route-hover-hairline')).toBeVisible();
   await expect(page.getByTestId('route-hover-readout')).toBeVisible();
-  await expect(page.getByTestId('svg-route-hover-cursor')).toBeVisible();
+  await expect.poll(readHoverCount).toBe(1);
 
-  // Leaving clears both Elevation Profile crosshair and SVG map cursor.
+  // Leaving clears both Elevation Profile crosshair and MapLibre hover cursor.
   await page.mouse.move(elevBox.x + elevBox.width * 0.5, elevBox.y - 40);
   await expect(page.getByTestId('route-hover-hairline')).toHaveCount(0);
   await expect(page.getByTestId('route-hover-readout')).toHaveCount(0);
-  await expect(page.getByTestId('svg-route-hover-cursor')).toHaveCount(0);
+  await expect.poll(readHoverCount).toBe(0);
 
   // Save route -> verify outgoing POST /api/routes contains routing options and reload restores them.
   await page.getByTestId('input-route-name').fill('Quiet Paved Loop');
@@ -3227,8 +3439,6 @@ test('Zero-CLS audit for #routes floating toast, overlays, and #ride telemetry/S
 }) => {
   await page.setViewportSize({ width: 1280, height: 800 });
   await page.addInitScript(() => {
-    // @ts-ignore
-    window.__forceSvgMap = true;
     // @ts-ignore
     window.__clsTotal = 0;
     // @ts-ignore
@@ -3347,7 +3557,7 @@ test('Zero-CLS audit for #routes floating toast, overlays, and #ride telemetry/S
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
   await page.getByTestId('btn-new-route').click();
 
-  const mapEl = page.locator('.routes-svg-canvas');
+  const mapEl = page.locator('.routes-maplibre-host');
   const box = await mapEl.boundingBox();
   expect(box).not.toBeNull();
   if (!box) return;
@@ -3391,13 +3601,15 @@ test('Zero-CLS audit for #routes floating toast, overlays, and #ride telemetry/S
   const savedTopAfter = await savedHeading.evaluate((el) => el.getBoundingClientRect().top);
   expect(Math.abs(savedTopAfter - savedTopBefore)).toBeLessThanOrEqual(0.5);
 
-  // Toggle Roads and Landmarks overlays on/off.
+  // Toggle Roads (default OFF -> ON -> OFF) and Landmarks (default ON -> OFF -> ON) overlays.
   await page.getByTestId('toggle-roads-layer').click();
   await expect(page.getByTestId('roads-legend')).toBeVisible();
-  await page.getByTestId('toggle-landmarks-layer').click();
   await expect(page.getByTestId('landmarks-legend')).toBeVisible();
+  await page.getByTestId('toggle-landmarks-layer').click();
+  await expect(page.getByTestId('landmarks-legend')).toBeHidden();
   await page.getByTestId('toggle-roads-layer').click();
   await page.getByTestId('toggle-landmarks-layer').click();
+  await expect(page.getByTestId('landmarks-legend')).toBeVisible();
 
   const routesCls = await page.evaluate(() => {
     // @ts-ignore
@@ -3435,11 +3647,6 @@ test('Zero-CLS audit for #routes floating toast, overlays, and #ride telemetry/S
 test('#routes map tools bar uses non-wrapping SVG icon buttons on desktop and mobile 360px/390px', async ({
   page,
 }) => {
-  await page.addInitScript(() => {
-    // @ts-ignore
-    window.__forceSvgMap = true;
-  });
-
   /** @param {number} width @param {number} height @param {number} minBtnSize */
   async function assertSingleRowIconToolbar(width, height, minBtnSize) {
     await page.setViewportSize({ width, height });
@@ -3500,7 +3707,7 @@ test('#routes map tools bar uses non-wrapping SVG icon buttons on desktop and mo
   await expect(themeBtn).toHaveAttribute('aria-label', 'Day map');
   await expect(themeBtn).toHaveAttribute('aria-pressed', 'false');
   await themeBtn.click();
-  await expect(page.getByTestId('routes-svg-map')).toHaveAttribute('data-map-theme', 'day');
+  await expect(page.getByTestId('routes-map-frame')).toHaveAttribute('data-map-theme', 'day');
   const nightBtn = page.getByTestId('seg-map-theme').getByRole('button', { name: 'Night' });
   await expect(nightBtn).toHaveAttribute('aria-label', 'Night map');
   await expect(nightBtn).toHaveAttribute('aria-pressed', 'true');
@@ -3508,11 +3715,6 @@ test('#routes map tools bar uses non-wrapping SVG icon buttons on desktop and mo
 });
 
 test('#routes mobile center control & distilled route-card layout', async ({ page }) => {
-  await page.addInitScript(() => {
-    // @ts-ignore
-    window.__forceSvgMap = true;
-  });
-
   // 1) Fresh offline session (no trail, no live pos): Center button stays visible & disabled on mobile.
   await page.route('**/api/ride/trail', async (route) => {
     await route.fulfill({
@@ -3565,7 +3767,7 @@ test('#routes mobile center control & distilled route-card layout', async ({ pag
   await expect(centerBtn).toBeVisible();
   await expect(centerBtn).toBeDisabled();
   await expect(centerBtn).toHaveAttribute('data-rider-state', 'none');
-  await expect(page.getByTestId('svg-rider-marker')).toHaveCount(0);
+  await expect(page.locator('.map-rider-pin')).toHaveCount(0);
 
   // Distilled route card: compact height, zero WP noise, icon buttons with accessible names.
   const card = page.getByTestId('route-item-round-and-round');
@@ -3604,10 +3806,7 @@ test('#routes mobile center control & distilled route-card layout', async ({ pag
   await expect(centerBtn).toBeVisible();
   await expect(centerBtn).toBeEnabled();
   await expect(centerBtn).toHaveAttribute('data-rider-state', 'last-known');
-  await expect(page.getByTestId('svg-rider-marker')).toHaveAttribute(
-    'data-rider-state',
-    'last-known',
-  );
+  await expect(page.locator('.map-rider-pin')).toHaveAttribute('data-rider-state', 'last-known');
   await centerBtn.click();
   await expect(centerBtn).toHaveAttribute('aria-pressed', 'true');
 });
@@ -3621,8 +3820,6 @@ test('#ride heading-up bearing, amber route + direction arrows, [x, y] trail bre
 
   // Intercept WebSocket to feed deterministic live GTA VI radian headings & active route state.
   await page.addInitScript(() => {
-    // @ts-ignore
-    window.__forceSvgMap = true;
     const OrigWS = window.WebSocket;
     /** @type {Array<(msg: string) => void>} */
     const listeners = [];
@@ -3838,104 +4035,155 @@ test('#ride heading-up bearing, amber route + direction arrows, [x, y] trail bre
   await page.getByTestId('btn-toggle-page').click();
   const minimap = page.getByTestId('ride-minimap');
   await expect(minimap).toBeVisible();
-  await expect(page.getByTestId('svg-minimap-active-route-stroke')).toHaveAttribute(
-    'stroke',
-    '#38bdf8',
-  );
-  await expect(page.getByTestId('svg-minimap-ride-trail')).toHaveAttribute('stroke', '#e879f9');
-  await expect(page.getByTestId('svg-minimap-route-arrows')).toBeVisible();
-  await expect(page.getByTestId('ride-minimap-svg')).toHaveAttribute(
-    'preserveAspectRatio',
-    'xMidYMid meet',
-  );
+  await expect(page.getByTestId('ride-minimap-maplibre')).toBeVisible();
+  const readMinimapState = () =>
+    page.evaluate(() => {
+      const mm = /** @type {any} */ (document.querySelector('gtb-ride-minimap'));
+      const map = mm?.mapInstance;
+      if (!map) return null;
+      const layerIds = (map.getStyle()?.layers ?? []).map((/** @type {any} */ l) => l.id);
+      const getCount = (/** @type {string} */ id) =>
+        map.getSource(id)?.serialize?.()?.data?.features?.length ?? 0;
+      return {
+        bearing: Math.round(map.getBearing() * 10) / 10,
+        zoom: Math.round(map.getZoom() * 100) / 100,
+        hasActiveRoute: getCount('active-route') > 0,
+        hasTrail: getCount('ride-trail') > 0,
+        hasLandmarksSource: Boolean(map.getSource('scenic-landmarks')),
+        hasLandmarksLayer: layerIds.includes('landmarks-layer'),
+        hasLandmarksLabels: layerIds.includes('landmarks-labels'),
+        hasShieldsLayer: layerIds.includes('highway-shields-labels'),
+        routeColor: map.getPaintProperty('active-route-stroke', 'line-color'),
+        trailColor: map.getPaintProperty('ride-trail-stroke', 'line-color'),
+        trailAboveRoute:
+          layerIds.indexOf('ride-trail-stroke') > layerIds.indexOf('active-route-stroke'),
+      };
+    });
+  await expect.poll(readMinimapState).toMatchObject({
+    hasActiveRoute: true,
+    hasTrail: true,
+    hasLandmarksSource: true,
+    hasLandmarksLayer: true,
+    hasLandmarksLabels: true,
+    hasShieldsLayer: true,
+    routeColor: '#38bdf8',
+    trailColor: '#e879f9',
+    trailAboveRoute: true,
+  });
 
-  // Now push live BIKE telemetry & verify radian->bearing conversion, white player arrow, and z-order!
+  // Now push live BIKE telemetry & verify radian->bearing conversion and white player arrow.
   // @ts-ignore
   await page.evaluate((s) => window.__pushSnap(s), makeSnap(-1200, 200, Math.PI / 2, 'BIKE'));
   await expect(minimap).toHaveAttribute('data-bearing', '270.0');
-  await expect(page.getByTestId('ride-minimap-svg')).toHaveAttribute('data-svg-rotation', '-270.0');
   await expect(page.locator('.minimap-chevron polygon')).toHaveAttribute('fill', '#f8fafc');
-  await expect(page.getByTestId('ride-minimap-svg')).toHaveAttribute(
-    'preserveAspectRatio',
-    'xMidYMid slice',
-  );
-
-  // Verify z-order: ride trail sits AFTER (above) active route stroke in SVG DOM order!
-  const minimapZOrder = await page.evaluate(() => {
-    const route = document.querySelector('[data-testid="svg-minimap-active-route-stroke"]');
-    const trail = document.querySelector('[data-testid="svg-minimap-ride-trail"]');
-    if (!route || !trail) return false;
-    return Boolean(route.compareDocumentPosition(trail) & Node.DOCUMENT_POSITION_FOLLOWING);
-  });
-  expect(minimapZOrder).toBe(true);
+  await expect
+    .poll(async () => {
+      const b = (await readMinimapState())?.bearing;
+      return typeof b === 'number' ? ((b % 360) + 360) % 360 : null;
+    })
+    .toBeCloseTo(270, 0);
 
   // Test PI (South -> 180°) and 3*PI/2 (East -> 90°).
   // @ts-ignore
   await page.evaluate((s) => window.__pushSnap(s), makeSnap(-1100, 200, Math.PI, 'BIKE'));
   await expect(minimap).toHaveAttribute('data-bearing', '180.0');
-  await expect(page.getByTestId('ride-minimap-svg')).toHaveAttribute('data-svg-rotation', '-180.0');
 
   // @ts-ignore
   await page.evaluate((s) => window.__pushSnap(s), makeSnap(-1000, 200, (3 * Math.PI) / 2, 'BIKE'));
   await expect(minimap).toHaveAttribute('data-bearing', '90.0');
-  await expect(page.getByTestId('ride-minimap-svg')).toHaveAttribute('data-svg-rotation', '-90.0');
 
-  // Switch to #routes: verify GPS Blue active route, white rider arrow, magenta trail on top, direction arrows, no WP noise, and Center follow/unfollow on pan.
+  // Exercise minimap + / - zoom controls and verify zoom persists across live telemetry updates.
+  const zoomInBtn = page.getByTestId('btn-minimap-zoom-in');
+  const zoomOutBtn = page.getByTestId('btn-minimap-zoom-out');
+  await expect(minimap).toHaveAttribute('data-zoom', '14.50');
+  await zoomInBtn.click();
+  await expect(minimap).toHaveAttribute('data-zoom', '15.25');
+  await expect.poll(async () => (await readMinimapState())?.zoom).toBeCloseTo(15.25, 1);
+
+  // Subsequent live telemetry update must NOT reset userZoom back to 14.5.
+  // @ts-ignore
+  await page.evaluate((s) => window.__pushSnap(s), makeSnap(-980, 210, (3 * Math.PI) / 2, 'BIKE'));
+  await expect(minimap).toHaveAttribute('data-zoom', '15.25');
+
+  // Max zoom disables zoom-in button; zoom-out disables at min zoom.
+  await zoomInBtn.click();
+  await expect(minimap).toHaveAttribute('data-zoom', '16.00');
+  await expect(zoomInBtn).toBeDisabled();
+  await zoomOutBtn.click();
+  await expect(minimap).toHaveAttribute('data-zoom', '15.25');
+  await expect(zoomInBtn).toBeEnabled();
+  await zoomOutBtn.click();
+  await zoomOutBtn.click();
+  await expect(minimap).toHaveAttribute('data-zoom', '13.75');
+  for (let i = 0; i < 8; i += 1) {
+    if (await zoomOutBtn.isDisabled()) break;
+    await zoomOutBtn.click();
+  }
+  await expect(minimap).toHaveAttribute('data-zoom', '8.00');
+  await expect(zoomOutBtn).toBeDisabled();
+
+  // Switch to #routes: verify GPS Blue active route, white rider arrow, magenta trail on top, no WP noise, and Center follow/unfollow on pan.
   await page.getByTestId('nav-routes').click();
-  await expect(page.getByTestId('routes-svg-map')).toBeVisible();
-  await expect(page.getByTestId('svg-active-route-stroke')).toHaveAttribute('stroke', '#38bdf8');
-  await expect(page.getByTestId('svg-ride-trail')).toHaveAttribute('stroke', '#e879f9');
-  await expect(page.getByTestId('svg-active-route-arrows')).toBeVisible();
-  await expect(page.locator('[data-testid="svg-rider-marker"] polygon')).toHaveAttribute(
-    'fill',
-    '#f8fafc',
-  );
+  await expect(page.getByTestId('routes-maplibre')).toBeVisible();
+  const readRoutesState = () =>
+    page.evaluate(() => {
+      const rv = /** @type {any} */ (document.querySelector('gtb-routes-view'));
+      const map = rv?.mapInstance;
+      if (!map) return null;
+      const layerIds = (map.getStyle()?.layers ?? []).map((/** @type {any} */ l) => l.id);
+      const c = map.getCenter();
+      const draftFeatures = map.getSource('route-line')?.serialize?.()?.data?.features ?? [];
+      return {
+        center: `${c.lng.toFixed(5)},${c.lat.toFixed(5)}`,
+        activeColor: map.getPaintProperty('active-route-stroke', 'line-color'),
+        trailColor: map.getPaintProperty('ride-trail-stroke', 'line-color'),
+        trailAboveRoute:
+          layerIds.indexOf('ride-trail-stroke') > layerIds.indexOf('active-route-stroke'),
+        draftColors: draftFeatures.map((/** @type {any} */ f) => f.properties?.color),
+      };
+    });
+  await expect.poll(readRoutesState).toMatchObject({
+    activeColor: '#38bdf8',
+    trailColor: '#e879f9',
+    trailAboveRoute: true,
+  });
+  await expect(page.locator('.map-rider-pin polygon')).toHaveAttribute('fill', '#f8fafc');
   await expect(page.getByTestId('route-profile-stats')).not.toContainText('WP');
 
-  // Verify Edit draft route line uses Crisp White #f8fafc on Night map and #0f172a on Day map.
+  // Verify Edit draft route line uses grade-colored runs (not #f8fafc).
   await page.getByTestId('btn-new-route').click();
-  const editSvgBox = await page.locator('.routes-svg-canvas').boundingBox();
-  expect(editSvgBox).not.toBeNull();
-  if (editSvgBox) {
-    await page.mouse.click(
-      editSvgBox.x + editSvgBox.width * 0.45,
-      editSvgBox.y + editSvgBox.height * 0.45,
-    );
-    await page.mouse.click(
-      editSvgBox.x + editSvgBox.width * 0.58,
-      editSvgBox.y + editSvgBox.height * 0.52,
-    );
+  const editBox = await page.locator('.routes-maplibre-host').boundingBox();
+  expect(editBox).not.toBeNull();
+  if (editBox) {
+    await page.mouse.click(editBox.x + editBox.width * 0.45, editBox.y + editBox.height * 0.45);
+    await page.mouse.click(editBox.x + editBox.width * 0.58, editBox.y + editBox.height * 0.52);
   }
-  await expect(page.getByTestId('svg-draft-route-stroke')).toHaveAttribute('stroke', '#f8fafc');
+  await expect
+    .poll(async () => (await readRoutesState())?.draftColors?.length ?? 0)
+    .toBeGreaterThanOrEqual(1);
+  const draftColors = (await readRoutesState())?.draftColors ?? [];
+  for (const c of draftColors) {
+    expect(['#22c55e', '#cbd5e1', '#f59e0b', '#ef4444']).toContain(c);
+  }
   await page.getByTestId('btn-exit-edit').click();
-
-  const routesZOrder = await page.evaluate(() => {
-    const route = document.querySelector('[data-testid="svg-active-route-stroke"]');
-    const trail = document.querySelector('[data-testid="svg-ride-trail"]');
-    if (!route || !trail) return false;
-    return Boolean(route.compareDocumentPosition(trail) & Node.DOCUMENT_POSITION_FOLLOWING);
-  });
-  expect(routesZOrder).toBe(true);
 
   // Click Center -> activates followingRider (aria-pressed="true"), tracks subsequent rider moves!
   const centerBtn = page.getByTestId('btn-center-rider');
   await centerBtn.click();
   await expect(centerBtn).toHaveAttribute('aria-pressed', 'true');
-  const vbBefore = await page.locator('.routes-svg-canvas').getAttribute('viewBox');
+  const centerBefore = (await readRoutesState())?.center;
 
   // @ts-ignore
   await page.evaluate((s) => window.__pushSnap(s), makeSnap(-400, 500, (3 * Math.PI) / 2, 'BIKE'));
-  await expect
-    .poll(() => page.locator('.routes-svg-canvas').getAttribute('viewBox'))
-    .not.toBe(vbBefore);
+  await expect.poll(async () => (await readRoutesState())?.center).not.toBe(centerBefore);
   await expect(centerBtn).toHaveAttribute('aria-pressed', 'true');
 
-  // Manually pan/drag the SVG canvas -> immediately cancels followingRider (aria-pressed="false")!
-  const svgBox = await page.locator('.routes-svg-canvas').boundingBox();
-  expect(svgBox).not.toBeNull();
-  if (svgBox) {
-    const sx = svgBox.x + svgBox.width * 0.5;
-    const sy = svgBox.y + svgBox.height * 0.5;
+  // Manually pan/drag the MapLibre canvas -> immediately cancels followingRider (aria-pressed="false")!
+  const mapBox = await page.locator('.routes-maplibre-host').boundingBox();
+  expect(mapBox).not.toBeNull();
+  if (mapBox) {
+    const sx = mapBox.x + mapBox.width * 0.5;
+    const sy = mapBox.y + mapBox.height * 0.5;
     await page.mouse.move(sx, sy);
     await page.mouse.down();
     await page.mouse.move(sx + 60, sy + 40, { steps: 4 });
@@ -3946,7 +4194,7 @@ test('#ride heading-up bearing, amber route + direction arrows, [x, y] trail bre
   expect(errors).toEqual([]);
 });
 
-test('#routes white Edit draft (Night/Day), direct intermediate dot drag (>12 anchors), full-width zoomable elevation + minimap brush, and zero-CLS grade legend', async ({
+test('#routes grade-colored Edit draft (Night/Day), direct intermediate dot drag (>12 anchors), full-width zoomable elevation + minimap brush, and zero-CLS grade legend', async ({
   page,
 }) => {
   /** @type {string[]} */
@@ -3998,8 +4246,6 @@ test('#routes white Edit draft (Night/Day), direct intermediate dot drag (>12 an
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.addInitScript(
     (seed) => {
-      // @ts-ignore
-      window.__forceSvgMap = true;
       window.localStorage.setItem('gtbikevi.routeDraft.v1', JSON.stringify(seed.draft));
       // Track CLS continuously.
       // @ts-ignore
@@ -4094,7 +4340,7 @@ test('#routes white Edit draft (Night/Day), direct intermediate dot drag (>12 an
 
   await page.goto('/#routes');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
-  await expect(page.getByTestId('routes-svg-map')).toBeVisible();
+  await expect(page.getByTestId('routes-maplibre')).toBeVisible();
 
   // 0. Route Builder UX: Route Name in top header, Cancel/Save present, NO Clear button, flattened Routing.
   await expect(page.locator('.routes-builder-head [data-testid="input-route-name"]')).toBeVisible();
@@ -4111,30 +4357,39 @@ test('#routes white Edit draft (Night/Day), direct intermediate dot drag (>12 an
   expect(routingBodyBorder).toBe('0px');
   await page.getByTestId('btn-toggle-routing').click();
 
-  // 1. Edit draft palette: Night = #f8fafc, Day = #0f172a, elevation draft curve stroke = #f8fafc
-  await expect(page.getByTestId('svg-draft-route-stroke')).toHaveAttribute('stroke', '#f8fafc');
-  await expect(page.getByTestId('elev-draft-curve').first()).toHaveAttribute('stroke', '#f8fafc');
-  const dotFillNight = await page
-    .locator('.svg-anchor-dot[data-anchor-index="5"]')
-    .getAttribute('fill');
-  expect(dotFillNight).toBe('#f8fafc');
+  // 1. Edit draft palette: grade-colored runs on BOTH Night & Day, high-contrast casing (#0b0f16 Night, #0f172a Day), elevation draft curve uses grade colors (never #f8fafc).
+  const readDraftStyle = () =>
+    page.evaluate(() => {
+      const rv = /** @type {any} */ (document.querySelector('gtb-routes-view'));
+      const map = rv?.mapInstance;
+      if (!map) return null;
+      const features = map.getSource('route-line')?.serialize?.()?.data?.features ?? [];
+      return {
+        casing: map.getPaintProperty('route-casing', 'line-color'),
+        strokeExpr: map.getPaintProperty('route-stroke', 'line-color'),
+        colors: features.map((/** @type {any} */ f) => f.properties?.color),
+      };
+    });
+  await expect
+    .poll(async () => (await readDraftStyle())?.colors?.length ?? 0)
+    .toBeGreaterThanOrEqual(2);
+  const nightDraft = await readDraftStyle();
+  expect(nightDraft?.casing).toBe('#0b0f16');
+  for (const c of nightDraft?.colors ?? []) {
+    expect(['#22c55e', '#cbd5e1', '#f59e0b', '#ef4444']).toContain(c);
+  }
+  const elevStroke = await page.getByTestId('elev-draft-curve').first().getAttribute('stroke');
+  expect(['#22c55e', '#cbd5e1', '#f59e0b', '#ef4444']).toContain(elevStroke);
+  expect(elevStroke).not.toBe('#f8fafc');
 
-  // Switch to Day map -> Near-Black draft route stroke #0f172a and dot fill #0f172a
+  // Switch to Day map -> dark casing #0f172a stays crisp behind grade colors
   await page.getByTestId('seg-map-theme').getByRole('button').click();
-  await expect(page.getByTestId('svg-draft-route-stroke')).toHaveAttribute('stroke', '#0f172a');
-  const dotFillDay = await page
-    .locator('.svg-anchor-dot[data-anchor-index="5"]')
-    .getAttribute('fill');
-  expect(dotFillDay).toBe('#0f172a');
+  await expect.poll(async () => (await readDraftStyle())?.casing).toBe('#0f172a');
   // Switch back to Night map
   await page.getByTestId('seg-map-theme').getByRole('button').click();
-  await expect(page.getByTestId('svg-draft-route-stroke')).toHaveAttribute('stroke', '#f8fafc');
+  await expect.poll(async () => (await readDraftStyle())?.casing).toBe('#0b0f16');
 
   // 2. Direct drag on an intermediate anchor dot (>12 anchors) without clicking to promote first
-  const dot = page.locator('.svg-anchor-dot[data-anchor-index="5"]');
-  await expect(dot).toBeVisible();
-  const dotBox = await dot.boundingBox();
-  expect(dotBox).not.toBeNull();
   const anchorCountBefore = await page.evaluate(() => {
     const raw = window.localStorage.getItem('gtbikevi.routeDraft.v1');
     return raw ? JSON.parse(raw).controlPoints.length : 0;
@@ -4143,12 +4398,28 @@ test('#routes white Edit draft (Night/Day), direct intermediate dot drag (>12 an
     const raw = window.localStorage.getItem('gtbikevi.routeDraft.v1');
     return raw ? JSON.parse(raw).controlPoints[5] : null;
   });
-  if (dotBox) {
-    const cx = dotBox.x + dotBox.width * 0.5;
-    const cy = dotBox.y + dotBox.height * 0.5;
-    await page.mouse.move(cx, cy);
+  const dotScreenPt = await page.evaluate(async () => {
+    const { gameToLngLat } = /** @type {typeof import('../src/map-common.js')} */ (
+      await import(new URL('/src/map-common.js', window.location.origin).href)
+    );
+    const rv = /** @type {any} */ (document.querySelector('gtb-routes-view'));
+    const map = rv?.mapInstance;
+    const raw = window.localStorage.getItem('gtbikevi.routeDraft.v1');
+    const cps = raw ? JSON.parse(raw).controlPoints : [];
+    const cp = cps[5] ?? null;
+    if (!map || !cp || cps.length < 2) return null;
+    // Center map cleanly on cp5 at z=12.5 so the clustered intermediate dot is well inside the viewport.
+    map.jumpTo({ center: gameToLngLat(cp.x, cp.y), zoom: 12.5 });
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    const pt = map.project(gameToLngLat(cp.x, cp.y));
+    const rect = map.getCanvas().getBoundingClientRect();
+    return { x: rect.left + pt.x, y: rect.top + pt.y };
+  });
+  expect(dotScreenPt).not.toBeNull();
+  if (dotScreenPt) {
+    await page.mouse.move(dotScreenPt.x, dotScreenPt.y);
     await page.mouse.down();
-    await page.mouse.move(cx + 35, cy - 60, { steps: 6 });
+    await page.mouse.move(dotScreenPt.x + 35, dotScreenPt.y - 60, { steps: 6 });
     await page.mouse.up();
   }
   await expect
@@ -4233,7 +4504,14 @@ test('#routes white Edit draft (Night/Day), direct intermediate dot drag (>12 an
     { geometry },
   );
   await expect(page.getByTestId('route-profile-chart')).toBeVisible();
-  await expect(page.getByTestId('svg-active-route-stroke')).toHaveAttribute('stroke', '#38bdf8');
+  await expect
+    .poll(() =>
+      page.evaluate(() => {
+        const rv = /** @type {any} */ (document.querySelector('gtb-routes-view'));
+        return rv?.mapInstance?.getPaintProperty('active-route-stroke', 'line-color');
+      }),
+    )
+    .toBe('#38bdf8');
 
   const profileBoxOpen = await page.locator('.routes-float-profile').boundingBox();
   expect(profileBoxOpen).not.toBeNull();
@@ -4247,6 +4525,14 @@ test('#routes white Edit draft (Night/Day), direct intermediate dot drag (>12 an
   await page.getByTestId('btn-toggle-saved').click();
 
   // 4. Drag-to-zoom on main Elevation Profile -> minimap, highlight slice, Reset Zoom
+  const readZoomHighlightCount = () =>
+    page.evaluate(() => {
+      const rv = /** @type {any} */ (document.querySelector('gtb-routes-view'));
+      return (
+        rv?.mapInstance?.getSource('route-zoom-highlight')?.serialize?.()?.data?.features?.length ??
+        0
+      );
+    });
   const chartSvg = page.locator('.routes-elevation-svg');
   const cBox = await chartSvg.boundingBox();
   expect(cBox).not.toBeNull();
@@ -4260,7 +4546,7 @@ test('#routes white Edit draft (Night/Day), direct intermediate dot drag (>12 an
   }
   await expect(page.getByTestId('elevation-minimap')).toBeVisible();
   await expect(page.getByTestId('btn-elevation-reset-zoom')).toBeVisible();
-  await expect(page.getByTestId('svg-zoom-highlight')).toBeVisible();
+  await expect.poll(readZoomHighlightCount).toBeGreaterThan(0);
 
   // Pan via overview minimap brush -> moves brush rect X position
   const brush = page.getByTestId('elevation-minimap-brush');
@@ -4283,7 +4569,7 @@ test('#routes white Edit draft (Night/Day), direct intermediate dot drag (>12 an
   await page.getByTestId('btn-elevation-reset-zoom').click();
   await expect(page.getByTestId('elevation-minimap')).toHaveCount(0);
   await expect(page.getByTestId('btn-elevation-reset-zoom')).toHaveCount(0);
-  await expect(page.getByTestId('svg-zoom-highlight')).toHaveCount(0);
+  await expect.poll(readZoomHighlightCount).toBe(0);
 
   // 5. Grade Color Bands popover opens with all 4 bands, 0 CLS, and closes on Escape
   // @ts-ignore
@@ -4403,8 +4689,6 @@ test('#routes Ride shows Join Closest vs Route to Start when far from start and 
   });
 
   await page.addInitScript(() => {
-    // @ts-ignore
-    window.__forceSvgMap = true;
     // @ts-ignore
     window.WebSocket = class MockWS extends EventTarget {
       constructor(/** @type {string | URL} */ url, /** @type {string | string[] | undefined} */ p) {
@@ -4552,6 +4836,167 @@ test('PWA manifest/icons/sw headers and manual brake slider lives in Settings ->
   await page.getByTestId('seg-mode-ftms').getByRole('button', { name: 'Hardware' }).click();
   await expect(page.getByTestId('drawer-mock-ftms')).toBeHidden();
   await expect(brakeInput).toBeVisible();
+
+  expect(errors).toEqual([]);
+});
+
+test('IN-GAME speed divergence gate debounces enter/exit, keeps hysteresis, and hides immediately off-bike', async ({
+  page,
+}) => {
+  /** @type {string[]} */
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      errors.push(msg.text());
+    }
+  });
+
+  /** @type {import('@playwright/test').WebSocketRoute | null} */
+  let activeWs = null;
+  await page.routeWebSocket('**/ws', (ws) => {
+    activeWs = ws;
+    ws.send(JSON.stringify({ type: 'welcome', client_id: 1 }));
+  });
+
+  /**
+   * @param {boolean} onBike
+   * @param {number} targetKmh
+   * @param {number} actualKmh
+   */
+  const pushSpeed = (onBike, targetKmh, actualKmh) => {
+    activeWs?.send(
+      JSON.stringify({
+        game_state: onBike ? 'BIKE' : 'WAIT',
+        on_bike: onBike,
+        in_air: false,
+        override_enabled: true,
+        autopilot: false,
+        show_hud: true,
+        hud_mode: 'full',
+        bike_model: 'road',
+        bike_index: 0,
+        pipe_connected: false,
+        trainer_connected: true,
+        sterzo_connected: true,
+        hr_connected: true,
+        ftms_status: {
+          source: 'mock',
+          connected: true,
+          device_name: 'Mock Trainer',
+          native_scanning: false,
+          owner_client_id: null,
+          native_target: 'auto',
+          pinned_device_name: null,
+        },
+        hrm_status: {
+          source: 'mock',
+          connected: true,
+          device_name: 'Mock HRM',
+          native_scanning: false,
+          owner_client_id: null,
+          native_target: 'auto',
+          pinned_device_name: null,
+        },
+        sterzo_status: {
+          source: 'mock',
+          connected: true,
+          device_name: 'Mock Sterzo',
+          native_scanning: false,
+          owner_client_id: null,
+          native_target: 'auto',
+          pinned_device_name: null,
+        },
+        sim_target: { grade_pct: 1.1, wind_mps: 0, crr: 0.004, cw: 0.35 },
+        web_clients: 1,
+        ble_scan: {
+          scanning: false,
+          filter: null,
+          devices: [],
+          error: null,
+          native_ble_available: false,
+        },
+        recording: false,
+        power_w: 150,
+        cadence_rpm: 85,
+        heart_rate_bpm: 0,
+        target_speed_kmh: targetKmh,
+        actual_speed_kmh: actualKmh,
+        raw_grade_pct: 1.1,
+        trainer_grade_pct: 0.6,
+        steer_angle_deg: 0,
+        steer_norm: 0,
+        distance_m: 1200,
+        elapsed_s: 120,
+        trackpoints: 10,
+        last_saved_gpx: null,
+        elev_m: 16,
+        config_exists: true,
+        control: {
+          mock_enabled: true,
+          mock_ftms: true,
+          mock_hrm: true,
+          mock_sterzo: true,
+          mock_watts: 150,
+          mock_cadence: 85,
+          mock_hr: 0,
+          mock_steer_deg: 0,
+          mock_brake: 0,
+          mock_grade_override: false,
+          mock_grade_pct: 0,
+          rider_weight_kg: 75,
+          ftp_w: 250,
+          trainer_difficulty_pct: 50,
+          slope_scale: 0.5,
+          steer_mode: 'native',
+          invert_steer: false,
+          steer_deadband_deg: 1.5,
+          steer_scale: 1,
+          autopilot_mode: 'native_ai',
+          units: 'metric',
+        },
+      }),
+    );
+  };
+
+  await page.goto('/#ride');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+
+  // Flicker below 1000 ms is rejected.
+  pushSpeed(true, 32, 30);
+  await expect(page.getByTestId('val-speed')).toContainText('32.0');
+  await expect(page.getByTestId('val-speed-actual')).toHaveCount(0);
+  await page.waitForTimeout(450);
+  await expect(page.getByTestId('val-speed-actual')).toHaveCount(0);
+  pushSpeed(true, 32, 31.2); // 0.8 < 1.3 resets pending enter dwell
+  await page.waitForTimeout(750);
+  await expect(page.getByTestId('val-speed-actual')).toHaveCount(0);
+
+  // Sustained >= 1.3 km/h divergence enters via real 1000 ms dwell timer (no second packet sent).
+  pushSpeed(true, 32, 30);
+  await expect(page.getByTestId('val-speed-actual')).toHaveCount(0);
+  await expect(page.getByTestId('val-speed-actual')).toContainText('30.0 IN-GAME', {
+    timeout: 3000,
+  });
+
+  // Inside hysteresis deadband (0.8 km/h) stays visible past 2000 ms.
+  pushSpeed(true, 32, 31.2);
+  await page.waitForTimeout(2200);
+  await expect(page.getByTestId('val-speed-actual')).toContainText('31.2 IN-GAME');
+
+  // Convergence (<= 0.5 km/h) stays visible briefly, then hides via real 2000 ms exit dwell timer.
+  pushSpeed(true, 32, 31.6);
+  await page.waitForTimeout(500);
+  await expect(page.getByTestId('val-speed-actual')).toBeVisible();
+  await expect(page.getByTestId('val-speed-actual')).toHaveCount(0, { timeout: 3000 });
+
+  // Re-enter and verify immediate hide when stepping off the bike.
+  pushSpeed(true, 32, 30);
+  await expect(page.getByTestId('val-speed-actual')).toContainText('30.0 IN-GAME', {
+    timeout: 3000,
+  });
+  pushSpeed(false, 32, 0);
+  await expect(page.getByTestId('val-speed-actual')).toHaveCount(0);
 
   expect(errors).toEqual([]);
 });

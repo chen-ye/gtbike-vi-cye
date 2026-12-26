@@ -19,7 +19,14 @@ import {
 } from './sensor-tokens.js';
 import { renderHotkeyTable } from './settings-view.js';
 import { DEFAULT_FTP_W, KG_TO_LB } from './telemetry-format.js';
+import './ui/gtb-segmented.js';
 import { WebBtManager } from './webbt.js';
+
+/** @type {ReadonlyArray<import('./ui/gtb-segmented.js').SegmentOption>} */
+const SETUP_UNIT_OPTIONS = Object.freeze([
+  { value: 'metric', label: 'Metric' },
+  { value: 'imperial', label: 'Imperial' },
+]);
 
 /**
  * @typedef {import('./webbt.js').SensorKind} SensorKind
@@ -399,37 +406,21 @@ export class GtbApp extends LitElement {
 
           <div class="control-row">
             <span class="control-label" id="lbl-setup-units">Display Units</span>
-            <div
-              class="seg-control is-full"
-              role="group"
-              aria-labelledby="lbl-setup-units"
+            <gtb-segmented
+              full
+              labelled-by="lbl-setup-units"
               data-testid="setup-seg-units"
-            >
-              <button
-                type="button"
-                class="seg-btn"
-                aria-pressed=${String(!isImperial)}
-                @click=${() => {
-                  if (this.setupFlow.kind === 'editing') {
-                    this.setupFlow = { ...this.setupFlow, units: 'metric' };
-                  }
-                }}
-              >
-                Metric
-              </button>
-              <button
-                type="button"
-                class="seg-btn"
-                aria-pressed=${String(isImperial)}
-                @click=${() => {
-                  if (this.setupFlow.kind === 'editing') {
-                    this.setupFlow = { ...this.setupFlow, units: 'imperial' };
-                  }
-                }}
-              >
-                Imperial
-              </button>
-            </div>
+              .value=${flow.units}
+              .options=${SETUP_UNIT_OPTIONS}
+              @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ e) => {
+                if (this.setupFlow.kind === 'editing') {
+                  this.setupFlow = {
+                    ...this.setupFlow,
+                    units: e.detail.value === 'imperial' ? 'imperial' : 'metric',
+                  };
+                }
+              }}
+            ></gtb-segmented>
           </div>
 
           <div class="fields-2col">

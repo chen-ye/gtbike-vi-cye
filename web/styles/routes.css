@@ -24,42 +24,26 @@ gtb-routes-view {
   overflow: hidden;
 }
 
-.routes-maplibre-host,
-.routes-svg-wrap,
-.routes-svg-canvas {
+.routes-maplibre-host {
   display: block;
   width: 100%;
   height: 100%;
 }
 
-.routes-svg-wrap {
-  position: relative;
-}
-
-.routes-svg-canvas {
-  cursor: crosshair;
-  touch-action: none;
-}
-
-.svg-route-hit {
-  cursor: pointer;
-}
-
-.svg-anchor-handle {
-  cursor: grab;
-}
-
-.svg-anchor-handle:active {
-  cursor: grabbing;
-}
-
 /* Matte anodized floating hardware card */
 .routes-card {
   background: var(--card-glass);
-  border: 1px solid rgba(255, 255, 255, 0.09);
+  border: 1px solid var(--border-glass);
   border-radius: var(--radius);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 12px 32px rgba(0, 0, 0, 0.56);
+  box-shadow: var(--shadow-float);
   min-width: 0;
+}
+
+gtb-floating-card.routes-card {
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
 }
 
 /* Floating top-right Map Tools icon toolbar (single non-wrapping row on all viewports) */
@@ -73,11 +57,11 @@ gtb-routes-view {
   flex-wrap: nowrap;
   white-space: nowrap;
   gap: 3px;
-  padding: 4px;
+  padding: var(--space-1);
   border-radius: var(--radius);
   background: var(--card-glass);
   border: 1px solid var(--border-strong);
-  box-shadow: inset 0 1px 0 var(--bevel-top), 0 10px 26px var(--scrim-dark);
+  box-shadow: var(--shadow-float);
 }
 
 .routes-map-tools[data-map-theme="day"] {
@@ -100,7 +84,7 @@ gtb-routes-view {
   display: inline-block;
   width: 1px;
   height: 20px;
-  margin: 0 2px;
+  margin: 0 var(--space-0-5);
   background: var(--border-sep);
   flex: 0 0 auto;
 }
@@ -200,7 +184,7 @@ gtb-routes-view {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 8px;
+  gap: var(--space-2);
   pointer-events: none;
 }
 
@@ -218,12 +202,12 @@ gtb-routes-view {
   max-width: calc(100% - 24px);
   z-index: 16;
   display: grid;
-  gap: 8px;
-  padding: 10px 12px;
+  gap: var(--space-2);
+  padding: 10px var(--space-3);
   border-radius: var(--radius);
   background: var(--card-glass);
   border: 1px solid var(--border-strong);
-  box-shadow: inset 0 1px 0 var(--bevel-top), 0 14px 32px var(--scrim-dark);
+  box-shadow: var(--shadow-float);
 }
 
 .landmark-popover.is-below {
@@ -241,18 +225,18 @@ gtb-routes-view {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .landmark-popover-cat {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   font-family: var(--font-display);
   font-stretch: condensed;
   font-size: var(--text-2xs);
   font-weight: 700;
-  letter-spacing: 0.08em;
+  letter-spacing: var(--tracking-kicker);
   text-transform: uppercase;
   color: var(--muted);
 }
@@ -266,34 +250,11 @@ gtb-routes-view {
   flex: 0 0 auto;
 }
 
-.landmark-popover-close {
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  border-radius: 6px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: 1rem;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
-}
-
-.landmark-popover-close:hover {
-  background: var(--surface-hover);
-  color: var(--text);
-}
-
-.landmark-popover[data-map-theme="day"] .landmark-popover-close {
+.landmark-popover[data-map-theme="day"] .icon-btn {
   color: var(--day-card-muted);
 }
 
-.landmark-popover[data-map-theme="day"] .landmark-popover-close:hover {
+.landmark-popover[data-map-theme="day"] .icon-btn:hover:not(:disabled) {
   background: var(--day-close-hover);
   color: var(--day-card-ink);
 }
@@ -315,7 +276,7 @@ gtb-routes-view {
   margin: 0;
   font-size: var(--text-sm);
   font-weight: 600;
-  line-height: 1.3;
+  line-height: var(--leading-ui);
   color: var(--text);
 }
 
@@ -327,22 +288,22 @@ gtb-routes-view {
   display: flex;
   align-items: center;
   justify-content: flex-end;
-  gap: 6px;
+  gap: var(--space-1-5);
 }
 
 /* Quiet non-intrusive CC BY 4.0 attribution chip */
 .map-attribution {
   position: absolute;
-  bottom: 8px;
-  left: 12px;
+  bottom: var(--space-2);
+  left: var(--space-3);
   z-index: 9;
-  padding: 2px 7px;
+  padding: var(--space-0-5) 7px;
   border-radius: var(--radius-sm);
   background: var(--scrim-dark);
   color: var(--text-secondary);
   font-family: var(--font-sans);
   font-size: var(--text-2xs);
-  line-height: 1.3;
+  line-height: var(--leading-ui);
   pointer-events: none;
   max-width: calc(100% - 24px);
 }
@@ -355,12 +316,12 @@ gtb-routes-view {
 /* Floating compact road surface & landmark category legend */
 .roads-legend {
   display: grid;
-  gap: 4px;
+  gap: var(--space-1);
   padding: 7px 10px;
   border-radius: var(--radius-sm);
   background: var(--card-glass);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05), 0 8px 20px rgba(0, 0, 0, 0.48);
+  border: 1px solid var(--border-glass);
+  box-shadow: var(--shadow-float);
   pointer-events: auto;
   max-width: 210px;
 }
@@ -403,7 +364,7 @@ gtb-routes-view {
   font-stretch: condensed;
   font-size: var(--text-2xs);
   font-weight: 600;
-  letter-spacing: 0.06em;
+  letter-spacing: var(--tracking-ui);
   text-transform: uppercase;
   color: var(--text-secondary);
   line-height: 1;
@@ -411,9 +372,9 @@ gtb-routes-view {
 }
 
 .roads-legend-note {
-  margin-top: 2px;
-  padding-top: 4px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  margin-top: var(--space-0-5);
+  padding-top: var(--space-1);
+  border-top: 1px solid var(--hairline);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
   color: var(--muted);
@@ -428,14 +389,14 @@ gtb-routes-view {
 
 .roads-legend-note.is-wrap {
   white-space: normal;
-  line-height: 1.35;
+  line-height: var(--leading-ui);
   overflow-wrap: break-word;
 }
 
 .routes-map-download {
   display: grid;
-  gap: 6px;
-  padding: 8px 10px;
+  gap: var(--space-1-5);
+  padding: var(--space-2) 10px;
   border-radius: var(--radius-sm);
   background: var(--surface-lcd);
   border: 1px solid var(--border-strong);
@@ -456,13 +417,13 @@ gtb-routes-view {
   flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .routes-map-download-text {
   font-size: var(--text-xs);
   color: var(--text-secondary);
-  line-height: 1.35;
+  line-height: var(--leading-ui);
   min-width: 0;
   flex: 1 1 160px;
 }
@@ -471,7 +432,7 @@ gtb-routes-view {
   margin: 0;
   font-size: var(--text-xs);
   color: var(--red-text);
-  line-height: 1.35;
+  line-height: var(--leading-ui);
 }
 
 /* Desktop/Tablet: sheet chrome dissolves so cards float independently over map */
@@ -483,102 +444,22 @@ gtb-routes-view {
   display: none;
 }
 
-.routes-card-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-  min-height: 28px;
-}
-
-.routes-card-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  min-width: 0;
-}
-
-.routes-card-title h2 {
-  margin: 0;
-  font-family: var(--font-display);
-  font-stretch: condensed;
-  font-size: 0.9375rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-secondary);
-  white-space: nowrap;
-}
-
-.routes-count {
-  color: var(--muted);
-  font-variant-numeric: tabular-nums;
-}
-
-.routes-card-head-actions {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-
-.routes-collapse-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.08);
-  background: rgba(255, 255, 255, 0.03);
-  color: var(--muted);
-  cursor: pointer;
-  transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out),
-    border-color var(--dur-fast) var(--ease-out);
-}
-
-.routes-collapse-btn:hover {
-  color: var(--text);
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.16);
-}
-
-.routes-chevron {
-  transition: transform var(--dur-fast) var(--ease-out);
-}
-
-.routes-chevron.is-collapsed {
-  transform: rotate(-90deg);
-}
-
-.routes-card-body {
-  display: grid;
-  gap: 9px;
-  min-width: 0;
-}
-
-.routes-card.is-collapsed .routes-card-body {
-  display: none;
-}
-
 /* Top-Left Floating View-Mode Action Bar */
 .routes-view-bar {
   position: absolute;
   top: 14px;
   left: 14px;
   z-index: 11;
-  padding: 6px 8px;
+  padding: var(--space-1-5) var(--space-2);
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
 }
 
 .routes-view-bar-actions {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   flex-wrap: wrap;
 }
 
@@ -586,15 +467,8 @@ gtb-routes-view {
   display: none;
 }
 
-.routes-done-btn {
-  min-height: 26px;
-  padding: 0 9px;
-}
-
 .routes-mobile-done-btn {
   flex: 0 0 auto;
-  min-height: 30px;
-  padding: 0 10px;
 }
 
 /* Top-Left Floating Route Builder Card */
@@ -605,11 +479,8 @@ gtb-routes-view {
   width: 324px;
   max-height: calc(100% - 28px);
   z-index: 11;
-  padding: 10px 12px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
-  overflow-y: auto;
 }
 
 .routes-float-builder.is-collapsed {
@@ -617,23 +488,37 @@ gtb-routes-view {
   min-width: 176px;
 }
 
+gtb-floating-card.routes-float-builder > .glass-card {
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px var(--space-3);
+  overflow-y: auto;
+}
+
+gtb-floating-card.routes-float-builder > .glass-card > .glass-card-body {
+  gap: 9px;
+}
+
 .routes-builder-head {
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .route-name-input.is-header {
   flex: 1 1 auto;
   min-width: 0;
-  min-height: 28px;
-  padding: 2px 4px;
+  min-height: var(--control-h-sm);
+  padding: var(--space-0-5) var(--space-1);
   border: 0;
-  border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+  border-bottom: 1px solid var(--border-glass);
   border-radius: 0;
   background: transparent;
   color: var(--text);
   font-family: var(--font-display);
   font-stretch: condensed;
-  font-size: 1.05rem;
+  font-size: var(--text-md);
   font-weight: 700;
   letter-spacing: 0.02em;
   transition: border-color var(--dur-fast) var(--ease-out), background var(--dur-fast)
@@ -641,7 +526,7 @@ gtb-routes-view {
 }
 
 .route-name-input.is-header:hover {
-  border-bottom-color: rgba(255, 255, 255, 0.28);
+  border-bottom-color: var(--border-glass-hover);
 }
 
 .route-name-input.is-header:focus {
@@ -653,65 +538,35 @@ gtb-routes-view {
 .routes-builder-commit-bar {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  gap: var(--space-1-5);
   align-items: center;
 }
 
 .routes-builder-commit-bar .keycap.compact {
-  min-height: 28px;
+  min-height: var(--control-h-sm);
   justify-content: center;
 }
 
 .routes-builder-switches {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
+  gap: var(--space-1-5);
 }
 
 .routes-builder-switches .seg-btn {
-  padding: 0 7px;
-  min-height: 26px;
+  padding-inline: var(--space-1-5);
 }
 
 .routes-builder-actions {
   display: grid;
   grid-template-columns: auto auto 1fr 1fr;
-  gap: 6px;
+  gap: var(--space-1-5);
   align-items: center;
 }
 
 .routes-builder-actions .keycap.compact {
-  padding: 0 8px;
+  padding: 0 var(--space-2);
   white-space: nowrap;
-}
-
-.routes-save-row {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 6px;
-  align-items: center;
-}
-
-.route-name-input {
-  width: 100%;
-  min-width: 0;
-  min-height: 30px;
-  padding: 4px 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border);
-  background: var(--surface-lcd);
-  color: var(--text);
-  font-family: var(--font-sans);
-  font-size: var(--text-xs);
-  transition: border-color var(--dur-fast) var(--ease-out);
-}
-
-.route-name-input::placeholder {
-  color: var(--label);
-}
-
-.route-name-input:hover {
-  border-color: var(--border-strong);
 }
 
 .routes-builder-hint {
@@ -720,74 +575,20 @@ gtb-routes-view {
   font-size: var(--text-2xs);
   color: var(--muted);
   text-align: center;
-  padding-top: 2px;
+  padding-top: var(--space-0-5);
 }
 
-/* Route Builder flattened pathfinder Routing section (hairline divider, no nested boxes) */
-.routing-section {
-  display: grid;
-  gap: 6px;
-  padding-top: 6px;
-  border-top: 1px solid rgba(255, 255, 255, 0.07);
-  min-width: 0;
-}
-
-.routing-toggle-btn {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  width: 100%;
-  min-height: 26px;
-  padding: 2px 0;
-  border: 0;
-  border-radius: 0;
-  background: transparent;
-  color: var(--text-secondary);
-  font-family: inherit;
-  cursor: pointer;
-  transition: color var(--dur-fast) var(--ease-out);
-}
-
-.routing-toggle-btn:hover {
-  color: var(--text);
-}
-
-.routing-toggle-label {
-  font-family: var(--font-display);
-  font-stretch: condensed;
-  font-size: var(--text-xs);
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-}
-
-.routing-toggle-right {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-}
-
-.routing-summary-badge {
-  font-family: var(--font-mono);
-  font-size: var(--text-2xs);
-  font-weight: 600;
-  color: var(--muted);
-  white-space: nowrap;
+/* Route Builder flattened pathfinder Routing section (uses <gtb-collapsible-section>) */
+.routing-section .collapsible-summary {
+  max-width: 165px;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 165px;
-}
-
-.routing-summary-badge.is-custom {
-  color: var(--sky-text);
 }
 
 .routing-body {
   display: grid;
   gap: 10px;
-  padding: 4px 0 2px;
+  padding: var(--space-1) 0 var(--space-0-5);
   border: 0;
   border-radius: 0;
   background: transparent;
@@ -795,64 +596,12 @@ gtb-routes-view {
 
 .routing-group {
   display: grid;
-  gap: 4px;
-}
-
-.routing-body .seg-control {
-  background: rgba(255, 255, 255, 0.045);
-  border: 0;
-  padding: 2px;
-  border-radius: var(--radius-sm);
-  gap: 2px;
-}
-
-.routing-body .seg-btn {
-  min-height: 26px;
-  padding: 0 6px;
-  border: 0;
-  box-shadow: none;
-  background: transparent;
-  border-radius: 5px;
-}
-
-.routing-body .seg-btn[aria-pressed="true"] {
-  background: rgba(248, 250, 252, 0.14);
-  color: var(--text);
-  border: 0;
-  box-shadow: none;
+  gap: var(--space-1);
 }
 
 .routing-sliders {
   display: grid;
-  gap: 7px;
-}
-
-.routing-slider-row {
-  display: grid;
-  gap: 2px;
-}
-
-.routing-slider-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: var(--text-2xs);
-  color: var(--text-secondary);
-}
-
-.routing-slider-val {
-  font-family: var(--font-mono);
-  font-variant-numeric: tabular-nums;
-  font-size: var(--text-2xs);
-  font-weight: 600;
-  color: var(--text);
-}
-
-.routing-slider {
-  width: 100%;
-  margin: 0;
-  cursor: pointer;
+  gap: var(--space-2);
 }
 
 .routing-reset-btn {
@@ -864,9 +613,9 @@ gtb-routes-view {
 /* Route Points List inside Route Builder */
 .route-points-section {
   display: grid;
-  gap: 5px;
-  padding-top: 6px;
-  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  gap: var(--space-1);
+  padding-top: var(--space-1-5);
+  border-top: 1px solid var(--hairline);
   min-width: 0;
 }
 
@@ -874,7 +623,7 @@ gtb-routes-view {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 6px;
+  gap: var(--space-1-5);
 }
 
 .route-points-count {
@@ -898,22 +647,22 @@ gtb-routes-view {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 4px;
-  padding: 3px 5px 3px 4px;
+  gap: var(--space-1);
+  padding: 3px 5px 3px var(--space-1);
   min-width: 0;
   transition: background var(--dur-fast) var(--ease-out);
 }
 
 .route-point-row + .route-point-row {
-  border-top: 1px solid rgba(255, 255, 255, 0.055);
+  border-top: 1px solid var(--hairline);
 }
 
 .route-point-row:hover {
-  background: rgba(255, 255, 255, 0.035);
+  background: var(--tint-hover);
 }
 
 .route-point-row.is-focused {
-  background: rgba(56, 189, 248, 0.11);
+  background: var(--sky-subtle);
 }
 
 .route-point-focus {
@@ -922,9 +671,9 @@ gtb-routes-view {
   display: flex;
   align-items: center;
   gap: 7px;
-  padding: 3px 4px;
+  padding: 3px var(--space-1);
   border: 0;
-  border-radius: 5px;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--text);
   font-family: inherit;
@@ -942,7 +691,7 @@ gtb-routes-view {
   color: var(--text);
   font-family: var(--font-display);
   font-stretch: condensed;
-  font-size: 0.6875rem;
+  font-size: var(--text-2xs);
   font-weight: 700;
   display: inline-flex;
   align-items: center;
@@ -980,39 +729,20 @@ gtb-routes-view {
 .route-point-actions {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: var(--space-0-5);
   flex-shrink: 0;
-}
-
-.route-pt-btn {
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border-radius: 4px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--muted);
-  font-family: var(--font-mono);
-  font-size: 0.75rem;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out),
-    border-color var(--dur-fast) var(--ease-out);
 }
 
 .route-points-toggle-row {
   justify-content: center;
-  padding: 2px 4px;
+  padding: var(--space-0-5) var(--space-1);
 }
 
 .route-points-expand-btn {
   width: 100%;
-  min-height: 28px;
+  min-height: var(--control-h-sm);
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--sky-text);
   font-family: var(--font-mono);
@@ -1023,33 +753,8 @@ gtb-routes-view {
 }
 
 .route-points-expand-btn:hover {
-  background: rgba(56, 189, 248, 0.1);
+  background: var(--sky-subtle);
   color: var(--text);
-}
-
-.svg-anchor-dot {
-  cursor: grab;
-}
-
-.svg-anchor-dot:active {
-  cursor: grabbing;
-}
-
-.route-pt-btn:hover:not(:disabled) {
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.12);
-  color: var(--text);
-}
-
-.route-pt-btn.is-del:hover:not(:disabled) {
-  background: var(--red-soft);
-  border-color: var(--red-border);
-  color: var(--red-text);
-}
-
-.route-pt-btn:disabled {
-  opacity: 0.28;
-  cursor: not-allowed;
 }
 
 /* Top-Right Floating Saved Routes Card */
@@ -1060,15 +765,29 @@ gtb-routes-view {
   width: 312px;
   max-height: calc(100% - 86px);
   z-index: 11;
-  padding: 10px 12px;
   display: flex;
   flex-direction: column;
-  gap: 9px;
-  overflow: hidden;
 }
 
 .routes-float-saved.is-collapsed {
   width: 196px;
+}
+
+gtb-floating-card.routes-float-saved > .glass-card {
+  flex: 0 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 10px var(--space-3);
+  overflow: hidden;
+}
+
+gtb-floating-card.routes-float-saved > .glass-card > .glass-card-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
 }
 
 /* Bottom Floating Full-Width Elevation & Route Stats Card */
@@ -1081,9 +800,9 @@ gtb-routes-view {
   max-width: none;
   transform: none;
   z-index: 11;
-  padding: 6px 8px;
+  padding: var(--space-1-5) var(--space-2);
   display: grid;
-  gap: 4px;
+  gap: var(--space-1);
 }
 
 .routes-stage:has(.routes-float-saved.is-collapsed) .routes-float-profile {
@@ -1111,9 +830,9 @@ gtb-routes-view {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: var(--space-2);
   min-height: 20px;
-  padding: 0 2px;
+  padding: 0 var(--space-0-5);
   min-width: 0;
 }
 
@@ -1122,7 +841,7 @@ gtb-routes-view {
   font-stretch: condensed;
   font-size: var(--text-xs);
   font-weight: 700;
-  letter-spacing: 0.08em;
+  letter-spacing: var(--tracking-kicker);
   text-transform: uppercase;
   color: var(--text-secondary);
   white-space: nowrap;
@@ -1142,7 +861,7 @@ gtb-routes-view {
 .elev-header-right {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   flex: 0 0 auto;
 }
 
@@ -1170,7 +889,7 @@ gtb-routes-view {
   justify-content: center;
   height: 20px;
   padding: 0 7px;
-  border-radius: 5px;
+  border-radius: var(--radius-xs);
   border: 1px solid var(--sky-border);
   background: var(--sky-soft);
   color: var(--sky-text);
@@ -1203,7 +922,7 @@ gtb-routes-view {
   padding: 0;
   border-radius: 50%;
   border: 1px solid var(--border-strong);
-  background: rgba(255, 255, 255, 0.04);
+  background: var(--tint-hover);
   color: var(--text-secondary);
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
@@ -1224,7 +943,7 @@ gtb-routes-view {
 /* Zero-CLS floating grade color bands popover above Elevation Profile header */
 .grade-legend-popover {
   position: absolute;
-  bottom: calc(100% + 8px);
+  bottom: calc(100% + var(--space-2));
   right: 0;
   z-index: 30;
   min-width: 214px;
@@ -1232,9 +951,9 @@ gtb-routes-view {
   border-radius: var(--radius-sm);
   background: var(--card-glass);
   border: 1px solid var(--border-strong);
-  box-shadow: inset 0 1px 0 var(--bevel-top), 0 12px 28px var(--scrim-dark);
+  box-shadow: var(--shadow-float);
   display: grid;
-  gap: 5px;
+  gap: var(--space-1);
   pointer-events: auto;
 }
 
@@ -1243,7 +962,7 @@ gtb-routes-view {
   font-stretch: condensed;
   font-size: var(--text-2xs);
   font-weight: 700;
-  letter-spacing: 0.08em;
+  letter-spacing: var(--tracking-kicker);
   text-transform: uppercase;
   color: var(--muted);
   padding-bottom: 3px;
@@ -1254,7 +973,7 @@ gtb-routes-view {
   display: grid;
   grid-template-columns: 14px 72px minmax(0, 1fr);
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .grade-legend-swatch {
@@ -1308,7 +1027,7 @@ gtb-routes-view {
 }
 
 .elev-y-bound.is-min {
-  bottom: 17px;
+  bottom: 24px;
 }
 
 .elev-tick-label {
@@ -1347,8 +1066,8 @@ gtb-routes-view {
 
 /* Compact 24px Overview Minimap Brush */
 .elev-minimap-well {
-  height: 24px;
-  border-radius: 5px;
+  height: var(--control-h-xs);
+  border-radius: var(--radius-xs);
   background: var(--chart-bg);
   border: 1px solid var(--lcd-border);
   overflow: hidden;
@@ -1403,7 +1122,7 @@ gtb-routes-view {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 7px;
+  padding: var(--space-0-5) 7px;
   border-radius: var(--radius-sm);
   background: var(--scrim-dark);
   border: 1px solid var(--border-strong);
@@ -1423,7 +1142,7 @@ gtb-routes-view {
 .route-routing-pill {
   display: inline-flex;
   align-items: center;
-  padding: 1px 6px;
+  padding: 1px var(--space-1-5);
   border-radius: var(--radius-pill);
   background: var(--sky-soft);
   border: 1px solid var(--sky-border);
@@ -1431,12 +1150,8 @@ gtb-routes-view {
   font-size: var(--text-2xs);
   font-weight: 600;
   color: var(--sky-text);
-  line-height: 1.3;
+  line-height: var(--leading-ui);
   white-space: nowrap;
-}
-
-.svg-active-route-hit {
-  cursor: crosshair;
 }
 
 .routes-profile-well.is-snapping svg {
@@ -1445,18 +1160,18 @@ gtb-routes-view {
 }
 
 .route-unsnapped-hint {
-  padding: 5px 2px 1px;
+  padding: 5px var(--space-0-5) 1px;
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
   color: var(--amber-text);
-  line-height: 1.3;
+  line-height: var(--leading-ui);
 }
 
 /* Route surface breakdown under elevation profile */
 .route-surface-summary {
   display: grid;
-  gap: 5px;
-  padding: 6px 2px 1px;
+  gap: var(--space-1);
+  padding: var(--space-1-5) var(--space-0-5) 1px;
 }
 
 .route-card-surface-bar {
@@ -1465,7 +1180,7 @@ gtb-routes-view {
   height: 3px;
   border-radius: var(--radius-pill);
   overflow: hidden;
-  background: rgba(255, 255, 255, 0.06);
+  background: var(--tint-hover);
   gap: 1px;
 }
 
@@ -1480,7 +1195,7 @@ gtb-routes-view {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 10px;
+  gap: var(--space-1) 10px;
 }
 
 .route-surface-pill {
@@ -1506,14 +1221,14 @@ gtb-routes-view {
 /* Compact surface composition bar inside saved route rows */
 .route-card-surface {
   display: block;
-  margin-top: 2px;
+  margin-top: var(--space-0-5);
   min-width: 0;
 }
 
 /* Draggable MapLibre Anchor Pins & Route-Line Reshape Dot */
 .map-anchor-pin {
-  width: 24px;
-  height: 24px;
+  width: var(--control-h-xs);
+  height: var(--control-h-xs);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1537,7 +1252,7 @@ gtb-routes-view {
   color: var(--text);
   font-family: var(--font-display);
   font-stretch: condensed;
-  font-size: 0.75rem;
+  font-size: var(--text-xs);
   font-weight: 700;
   display: flex;
   align-items: center;
@@ -1634,9 +1349,9 @@ gtb-routes-view {
   background: var(--surface-lcd);
   border: 1px solid var(--lcd-border);
   border-radius: var(--radius-sm);
-  padding: 8px 10px;
+  padding: var(--space-2) 10px;
   display: grid;
-  gap: 8px;
+  gap: var(--space-2);
 }
 
 .routes-recordings-head {
@@ -1662,7 +1377,7 @@ gtb-routes-view {
   align-items: center;
   justify-content: space-between;
   gap: var(--space-2);
-  padding: 6px 10px;
+  padding: var(--space-1-5) 10px;
 }
 
 .recording-row + .recording-row {
@@ -1687,54 +1402,18 @@ gtb-routes-view {
 .recording-meta {
   font-family: var(--font-mono);
   font-size: var(--text-2xs);
-  color: var(--label);
+  color: var(--muted);
 }
 
-/* Zero-CLS floating toast overlay anchored inside .routes-map-frame */
+/* Zero-CLS floating toast positioning anchored inside .routes-map-frame (chrome from .gtb-toast) */
 .routes-feedback {
   position: absolute;
   top: 14px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 25;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  max-width: min(440px, calc(100% - 32px));
+  max-width: min(440px, calc(100% - var(--space-8)));
   margin: 0;
-  padding: 7px 8px 7px 12px;
-  border-radius: var(--radius-sm);
-  font-size: var(--text-xs);
-  font-weight: 500;
-  line-height: 1.35;
-  background: var(--card-glass);
-  border: 1px solid var(--border-strong);
-  color: var(--text-secondary);
-  box-shadow: inset 0 1px 0 var(--bevel-top), 0 10px 28px var(--scrim-dark);
-  pointer-events: auto;
-  animation: toast-fade-in var(--dur-med) var(--ease-out);
-}
-
-.routes-feedback-text {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-.routes-feedback.is-ok {
-  border-color: var(--green-border);
-  color: var(--green-text);
-  box-shadow: inset 3px 0 0 var(--green), 0 10px 28px var(--scrim-dark);
-}
-
-.routes-feedback.is-err {
-  border-color: var(--red-border);
-  color: var(--red-text);
-  box-shadow: inset 3px 0 0 var(--red), 0 10px 28px var(--scrim-dark);
-}
-
-.routes-feedback.is-info {
-  border-color: var(--border-strong);
-  color: var(--text-secondary);
 }
 
 .routes-feedback[data-map-theme="day"] {
@@ -1774,17 +1453,17 @@ gtb-routes-view {
   max-height: min(50dvh, 420px);
   overflow-y: auto;
   border-top: 1px solid var(--border);
-  margin: 0 -12px -10px;
+  margin: 0 calc(-1 * var(--space-3)) -10px;
   padding-bottom: 14px;
   mask-image: linear-gradient(to bottom, var(--qr-ink) calc(100% - 14px), transparent);
 }
 
 .route-card {
   position: relative;
-  padding: 8px 12px;
+  padding: var(--space-2) var(--space-3);
   background: transparent;
   display: grid;
-  gap: 6px;
+  gap: var(--space-1-5);
   min-width: 0;
 }
 
@@ -1793,12 +1472,12 @@ gtb-routes-view {
 }
 
 .route-card.is-editing {
-  background: rgba(248, 250, 252, 0.06);
+  background: var(--tint-active);
   box-shadow: inset 3px 0 0 var(--text);
 }
 
 .route-card.is-active {
-  background: rgba(56, 189, 248, 0.08);
+  background: var(--sky-subtle);
   box-shadow: inset 3px 0 0 var(--sky);
 }
 
@@ -1809,7 +1488,7 @@ gtb-routes-view {
   font-size: var(--text-2xs);
   font-weight: 600;
   color: var(--sky-text);
-  line-height: 1.2;
+  line-height: var(--leading-tight);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1835,7 +1514,7 @@ gtb-routes-view {
 .route-card-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
   min-width: 0;
 }
 
@@ -1843,7 +1522,7 @@ gtb-routes-view {
   flex: 0 0 44px;
   width: 44px;
   height: 44px;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: var(--chart-bg);
   border: 1px solid var(--lcd-border);
 }
@@ -1851,7 +1530,7 @@ gtb-routes-view {
 .route-card-title {
   flex: 1 1 auto;
   display: grid;
-  gap: 2px;
+  gap: var(--space-0-5);
   min-width: 0;
 }
 
@@ -1859,7 +1538,7 @@ gtb-routes-view {
   margin: 0;
   font-size: var(--text-sm);
   font-weight: 700;
-  line-height: 1.2;
+  line-height: var(--leading-tight);
   color: var(--text);
   white-space: nowrap;
   overflow: hidden;
@@ -1870,13 +1549,13 @@ gtb-routes-view {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   min-width: 0;
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
   font-size: var(--text-xs);
   color: var(--muted);
-  line-height: 1.2;
+  line-height: var(--leading-tight);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -1888,7 +1567,7 @@ gtb-routes-view {
   font-stretch: condensed;
   font-size: var(--text-2xs);
   font-weight: 700;
-  letter-spacing: 0.06em;
+  letter-spacing: var(--tracking-ui);
   color: var(--text-secondary);
 }
 
@@ -1896,7 +1575,7 @@ gtb-routes-view {
   flex: 0 0 52px;
   width: 52px;
   height: 22px;
-  border-radius: 4px;
+  border-radius: var(--radius-xs);
   background: var(--chart-bg);
   border: 1px solid var(--lcd-border);
 }
@@ -1905,27 +1584,27 @@ gtb-routes-view {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   min-width: 0;
 }
 
 .route-card-actions-main {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-1-5);
   min-width: 0;
 }
 
 .route-card-actions-util {
   display: inline-flex;
   align-items: center;
-  gap: 2px;
+  gap: var(--space-0-5);
   margin-left: auto;
   flex-shrink: 0;
 }
 
 .route-card-actions .keycap.compact {
-  min-height: 28px;
+  min-height: var(--control-h-sm);
   padding: 0 10px;
   font-size: var(--text-2xs);
 }
@@ -1934,7 +1613,7 @@ gtb-routes-view {
   display: flex;
   flex-wrap: nowrap;
   align-items: center;
-  gap: 4px;
+  gap: var(--space-1);
   width: 100%;
   min-width: 0;
 }
@@ -1942,47 +1621,11 @@ gtb-routes-view {
 .route-start-choice .keycap.compact {
   flex: 1 1 auto;
   min-width: 0;
-  padding: 0 6px;
+  padding: 0 var(--space-1-5);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
   font-variant-numeric: tabular-nums;
-}
-
-.route-start-choice .route-icon-btn {
-  flex: 0 0 24px;
-  width: 24px;
-  height: 28px;
-  font-family: var(--font-mono);
-  font-size: 0.95rem;
-}
-
-.route-icon-btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 1px solid transparent;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--muted);
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out), border-color var(--dur-fast)
-    var(--ease-out), color var(--dur-fast) var(--ease-out);
-}
-
-.route-icon-btn:hover {
-  background: var(--surface-hover);
-  border-color: var(--border);
-  color: var(--text);
-}
-
-.route-icon-btn.is-danger:hover {
-  background: var(--red-soft);
-  border-color: var(--danger-border);
-  color: var(--red-text);
 }
 
 .route-icon-svg {
@@ -2001,64 +1644,6 @@ gtb-routes-view {
   border-radius: var(--radius-sm);
   background: var(--surface-lcd);
   border: 1px solid var(--lcd-border);
-}
-
-.panel {
-  background: linear-gradient(180deg, var(--surface-grad-top) 0%, var(--surface) 100%);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
-  padding: var(--space-5);
-  display: grid;
-  gap: var(--space-4);
-  align-content: start;
-  min-width: 0;
-}
-
-.panel-header {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2) var(--space-3);
-}
-
-.panel-title-group {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-
-.panel-title-line {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  min-width: 0;
-  flex-wrap: wrap;
-}
-
-.panel-sub {
-  margin: 0;
-  font-size: var(--text-xs);
-  color: var(--label);
-}
-
-.panel h2 {
-  margin: 0;
-  font-family: var(--font-display);
-  font-stretch: condensed;
-  font-size: 0.9375rem;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-secondary);
-}
-
-.header-actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--space-2);
 }
 
 @media (max-width: 960px) and (min-width: 901px) {
@@ -2176,20 +1761,20 @@ gtb-routes-view {
   }
 
   .routes-tool-btn {
-    width: 44px;
-    height: 44px;
+    width: var(--control-h-touch);
+    height: var(--control-h-touch);
   }
 
   .routes-feedback {
     top: auto;
     bottom: 28px;
-    max-width: calc(100% - 24px);
+    max-width: calc(100% - var(--space-6));
   }
 
   .landmark-popover,
   .landmark-popover.is-below {
-    left: 12px;
-    right: 12px;
+    left: var(--space-3);
+    right: var(--space-3);
     top: auto;
     bottom: 30px;
     transform: none;
@@ -2198,8 +1783,8 @@ gtb-routes-view {
   }
 
   .map-attribution {
-    bottom: 4px;
-    left: 8px;
+    bottom: var(--space-1);
+    left: var(--space-2);
   }
 
   .routes-legends-stack,
@@ -2207,7 +1792,7 @@ gtb-routes-view {
     position: static;
     top: auto;
     right: auto;
-    gap: 6px;
+    gap: var(--space-1-5);
   }
 
   .routes-map-frame:has(.landmark-popover) .routes-legends-stack {
@@ -2216,19 +1801,19 @@ gtb-routes-view {
 
   .roads-legend {
     max-width: 176px;
-    padding: 6px 8px;
+    padding: var(--space-1-5) var(--space-2);
     gap: 3px;
   }
 
   .routes-float-profile {
     position: absolute;
-    left: 8px;
-    right: 8px;
+    left: var(--space-2);
+    right: var(--space-2);
     bottom: 24px;
     transform: none;
     width: auto;
     border-radius: var(--radius-sm);
-    padding: 6px 8px;
+    padding: var(--space-1-5) var(--space-2);
     background: var(--card-glass);
     z-index: 11;
   }
@@ -2238,8 +1823,8 @@ gtb-routes-view {
     .routes-float-profile,
   .routes-stage[data-view-mode="edit"]:has(.routes-float-builder.is-collapsed)
     .routes-float-profile {
-    left: 8px;
-    right: 8px;
+    left: var(--space-2);
+    right: var(--space-2);
   }
 
   .routes-map-frame:has(.routes-float-profile) .routes-feedback,
@@ -2253,11 +1838,11 @@ gtb-routes-view {
   }
 
   .elev-y-bound.is-min {
-    bottom: 14px;
+    bottom: 20px;
   }
 
   .route-points-expand-btn {
-    min-height: 44px;
+    min-height: var(--control-h-touch);
   }
 
   .routes-sheet-chrome {
@@ -2267,7 +1852,7 @@ gtb-routes-view {
     flex: 0 1 auto;
     max-height: 36dvh;
     background: var(--sheet-bg);
-    border-top: 1px solid rgba(255, 255, 255, 0.1);
+    border-top: 1px solid var(--border-glass);
     box-shadow: 0 -10px 28px rgba(0, 0, 0, 0.52);
     z-index: 15;
     overflow: hidden;
@@ -2285,8 +1870,8 @@ gtb-routes-view {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
-    padding: 8px 12px;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
     border: none;
     border-bottom: 1px solid var(--border);
     border-radius: 0;
@@ -2305,7 +1890,7 @@ gtb-routes-view {
     border-radius: 0;
     box-shadow: none;
     background: var(--surface-lcd);
-    padding: 8px 12px;
+    padding: var(--space-2) var(--space-3);
     flex: 0 0 auto;
   }
 
@@ -2316,20 +1901,19 @@ gtb-routes-view {
   .routes-sheet-tabs {
     display: flex;
     align-items: center;
-    gap: 8px;
-    padding: 8px 12px;
+    gap: var(--space-2);
+    padding: var(--space-2) var(--space-3);
     border-bottom: 1px solid var(--border);
     flex: 0 0 auto;
   }
 
-  .routes-sheet-tabs .seg-control {
+  .routes-sheet-tabs gtb-segmented {
     flex: 1 1 auto;
+    min-width: 0;
   }
 
   .routes-sheet-collapse-btn {
     flex: 0 0 auto;
-    width: 38px;
-    height: 38px;
   }
 
   .routes-stage[data-mobile-sheet-collapsed="true"] .routes-float-builder,
@@ -2346,20 +1930,29 @@ gtb-routes-view {
     width: 100%;
     min-width: 0;
     max-height: none;
+    padding: 0;
+    overflow-y: auto;
+    flex: 1 1 auto;
+  }
+
+  gtb-floating-card.routes-float-builder > .glass-card,
+  gtb-floating-card.routes-float-saved > .glass-card {
+    flex: 0 0 auto;
     border: none;
     border-radius: 0;
     box-shadow: none;
     background: transparent;
-    padding: 10px 12px 14px;
-    overflow-y: auto;
-    flex: 1 1 auto;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    padding: 10px var(--space-3) 14px;
+    overflow: visible;
   }
 
   .routes-float-saved {
     position: relative;
   }
 
-  .routes-float-builder .routes-builder-head .routes-card-head-actions {
+  .routes-float-builder .routes-builder-head .glass-card-actions {
     display: none;
   }
 
@@ -2367,7 +1960,7 @@ gtb-routes-view {
     min-height: 36px;
   }
 
-  .routes-float-saved .routes-card-head {
+  .routes-float-saved .glass-card-head {
     position: absolute;
     width: 1px;
     height: 1px;
@@ -2379,8 +1972,8 @@ gtb-routes-view {
     border: 0;
   }
 
-  .routes-float-builder.is-collapsed .routes-card-body,
-  .routes-float-saved.is-collapsed .routes-card-body {
+  .routes-float-builder.is-collapsed .glass-card-body,
+  .routes-float-saved.is-collapsed .glass-card-body {
     display: grid;
   }
 
@@ -2400,8 +1993,8 @@ gtb-routes-view {
     grid-template-columns: repeat(4, minmax(0, 1fr));
   }
 
-  .route-name-input {
-    min-height: 44px;
+  .route-name-input.is-header {
+    min-height: var(--control-h-touch);
     font-size: var(--text-sm);
   }
 
@@ -2409,7 +2002,7 @@ gtb-routes-view {
     max-height: none;
     overflow-y: visible;
     mask-image: none;
-    margin: 0 -12px -14px;
+    margin: 0 calc(-1 * var(--space-3)) -14px;
   }
 
   .route-points-list {
@@ -2423,7 +2016,7 @@ gtb-routes-view {
   }
 
   .landmark-popover-head {
-    min-height: 28px;
+    min-height: var(--control-h-sm);
   }
 
   .landmark-popover-actions .keycap.compact {
@@ -2434,52 +2027,33 @@ gtb-routes-view {
 
 @media (max-width: 640px), (pointer: coarse) {
   .routes-builder-commit-bar .keycap.compact,
-  .routes-builder-switches .seg-btn,
-  .routing-toggle-btn,
-  .routing-group .seg-btn,
   .routing-reset-btn,
   .route-point-focus,
-  .routes-sheet-tabs .seg-btn,
   .routes-view-bar .keycap.compact,
   .routes-mobile-done-btn,
   .route-card-actions .keycap.compact,
-  .route-icon-btn,
-  .route-pt-btn,
-  .routes-collapse-btn,
-  .routes-sheet-collapse-btn,
-  .landmark-popover-close,
   .landmark-popover-actions .keycap.compact {
-    min-height: 44px;
+    min-height: var(--control-h-touch);
   }
 
   .routes-tool-btn {
-    width: 44px;
-    height: 44px;
+    width: var(--control-h-touch);
+    height: var(--control-h-touch);
   }
 
-  .route-card-actions .keycap.compact,
-  .route-icon-btn,
-  .route-pt-btn,
-  .routes-collapse-btn,
-  .routes-sheet-collapse-btn,
-  .landmark-popover-close {
-    min-width: 44px;
+  .route-card-actions .keycap.compact {
+    min-width: var(--control-h-touch);
   }
 
-  .landmark-popover-close {
+  .landmark-popover-head .icon-btn {
     margin: -10px -8px -10px 0;
   }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .routes-collapse-btn,
   .routes-tool-btn,
-  .routing-toggle-btn,
-  .routes-chevron,
   .route-name-input,
   .route-point-row,
-  .route-pt-btn,
-  .route-icon-btn,
   .route-points-expand-btn,
   .route-active-progress-fill,
   .map-anchor-pin-inner,
@@ -2487,7 +2061,6 @@ gtb-routes-view {
     transition: none;
   }
 
-  .routes-feedback,
   .routes-tool-btn.is-loading .routes-tool-icon {
     animation: none;
   }

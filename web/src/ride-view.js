@@ -5,7 +5,14 @@
  */
 
 import { LitElement, html } from 'lit';
-import { renderElevGradeChart, renderPowerHrChart, renderRouteSparkline } from './ride-charts.js';
+import {
+  computeSplitElevFrame,
+  createElevRangeTracker,
+  renderElevGradeChart,
+  renderPowerHrChart,
+  renderRouteSparkline,
+  stepElevRangeTracker,
+} from './ride-charts.js';
 import './ride-minimap.js';
 import { HUD_MODES, formatHudSensorToken, formatSteeringModeToken } from './sensor-tokens.js';
 import {
@@ -18,22 +25,30 @@ import {
   basename,
   bikeTerrainCue,
   classifyZone,
+  createSpeedDivergenceGate,
   formatBikeFullName,
   formatBikeWeight,
   formatDuration,
   gradeClass,
+  isRideReset,
   signed,
+  stepSpeedDivergenceGate,
 } from './telemetry-format.js';
+import './ui/gtb-segmented.js';
 
 /**
  * @typedef {{ kind: 'closed' } | { kind: 'root' } | { kind: 'respawn'; bikeIndex: number } | { kind: 'reset-armed'; paused: boolean }} RideMenuPanel
  * @typedef {import('./client.js').BridgeClient} BridgeClient
  * @typedef {import('./client.js').BikeCatalogEntry} BikeCatalogEntry
  * @typedef {import('./client.js').UiSnapshot} UiSnapshot
+ * @typedef {import('./client.js').HistorySample} HistorySample
  * @typedef {import('./ride-store.js').RideSessionStore} RideSessionStore
+ * @typedef {import('./ride-charts.js').ElevRangeTracker} ElevRangeTracker
+ * @typedef {import('./telemetry-format.js').SpeedDivergenceGate} SpeedDivergenceGate
  */
 
 const RESET_CONFIRM_TIMEOUT_MS = 8000;
+const HUD_MODE_OPTIONS = Object.freeze(HUD_MODES.map((m) => ({ value: m.id, label: m.label })));
 
 export class GtbRideView extends LitElement {
   static properties = {
@@ -51,6 +66,18 @@ export class GtbRideView extends LitElement {
   #prevRidePage = 'data';
   /** @type {number | null} */
   #resetTimer = null;
+  /** @type {SpeedDivergenceGate} */
+  #speedGate = createSpeedDivergenceGate();
+  /** @type {number | null} */
+  #speedGateTimer = null;
+  /** @type {ElevRangeTracker} */
+  #elevRangeTracker = createElevRangeTracker();
+  /** @type {{ active: boolean; id: string | null; reverse: boolean; loopRoute: boolean; totalDistanceM: number; distanceDoneM: number } | null} */
+  #lastElevRouteKey = null;
+  /** @type {number | null} */
+  #lastElevElapsedS = null;
+  /** @type {number | null} */
+  #lastElevDistanceM = null;
   /** @type {(ev: KeyboardEvent) => void} */
   #onKeyDown;
 
@@ -89,12 +116,24 @@ export class GtbRideView extends LitElement {
   connectedCallback() {
     super.connectedCallback();
     window.addEventListener('keydown', this.#onKeyDown);
+    if (this.hasUpdated && this.snapshot) {
+      this.#syncSpeedGate(performance.now());
+    }
   }
 
   disconnectedCallback() {
     window.removeEventListener('keydown', this.#onKeyDown);
     this.#pauseResetTimer();
+    this.#clearSpeedGateTimer();
     super.disconnectedCallback();
+  }
+
+  /** @param {Map<string, unknown>} changed */
+  willUpdate(changed) {
+    if (changed.has('snapshot')) {
+      this.#syncSpeedGate(performance.now());
+      this.#syncElevRangeTracker();
+    }
   }
 
   /** @param {Map<string, unknown>} changed */
@@ -104,6 +143,122 @@ export class GtbRideView extends LitElement {
         this.#pauseResetTimer();
         this.menuPanel = { kind: 'root' };
       }
+    }
+  }
+
+  /**
+   * @param {UiSnapshot | null} snap
+   * @param {HistorySample[]} history
+   * @returns {number}
+   */
+  #resolveLatestElevM(snap, history) {
+    if (Number.isFinite(snap?.elev_m)) {
+      return /** @type {number} */ (snap?.elev_m);
+    }
+    return history.at(-1)?.elev_m ?? this.store?.localElevM ?? 0;
+  }
+
+  #syncElevRangeTracker() {
+    const snap = this.snapshot;
+    if (!snap) {
+      this.#elevRangeTracker = createElevRangeTracker();
+      this.#lastElevRouteKey = null;
+      this.#lastElevElapsedS = null;
+      this.#lastElevDistanceM = null;
+      return;
+    }
+
+    const elapsedS = Number.isFinite(snap.elapsed_s) ? snap.elapsed_s : 0;
+    const distM = Number.isFinite(snap.distance_m) ? snap.distance_m : 0;
+    const rideReset = isRideReset(this.#lastElevElapsedS, elapsedS, distM);
+    const negCmdDistJump =
+      this.#lastElevDistanceM !== null && distM < this.#lastElevDistanceM - 1.0;
+    this.#lastElevElapsedS = elapsedS;
+    this.#lastElevDistanceM = distM;
+
+    const rt = snap.active_route ?? null;
+    const key = rt
+      ? {
+          active: true,
+          id: rt.id ?? null,
+          reverse: Boolean(rt.reverse),
+          loopRoute: Boolean(rt.loop_route),
+          totalDistanceM: Number.isFinite(rt.total_distance_m) ? rt.total_distance_m : 0,
+          distanceDoneM: Number.isFinite(rt.distance_done_m) ? rt.distance_done_m : 0,
+        }
+      : {
+          active: false,
+          id: null,
+          reverse: false,
+          loopRoute: false,
+          totalDistanceM: 0,
+          distanceDoneM: 0,
+        };
+
+    const prev = this.#lastElevRouteKey;
+    const routeSwitched =
+      prev !== null &&
+      (prev.active !== key.active ||
+        (key.active &&
+          (prev.id !== key.id ||
+            prev.reverse !== key.reverse ||
+            prev.loopRoute !== key.loopRoute ||
+            Math.abs(prev.totalDistanceM - key.totalDistanceM) > 1.0 ||
+            key.distanceDoneM < prev.distanceDoneM - 1.0)));
+    this.#lastElevRouteKey = key;
+
+    if (rideReset || negCmdDistJump || routeSwitched || !key.active) {
+      this.#elevRangeTracker = createElevRangeTracker();
+      if (!key.active) return;
+    }
+
+    const history = this.store?.activeHistory() ?? snap.history ?? [];
+    const currentElevM = this.#resolveLatestElevM(snap, history);
+    const frame = computeSplitElevFrame(history, rt, {
+      currentDistanceM: distM,
+      currentElevM,
+      currentGradePct: snap.raw_grade_pct,
+    });
+    if (!frame || !frame.hasElev) {
+      this.#elevRangeTracker = createElevRangeTracker();
+      return;
+    }
+    this.#elevRangeTracker = stepElevRangeTracker(
+      this.#elevRangeTracker,
+      frame.visMinE,
+      frame.visMaxE,
+    );
+  }
+
+  #clearSpeedGateTimer() {
+    if (this.#speedGateTimer !== null) {
+      window.clearTimeout(this.#speedGateTimer);
+      this.#speedGateTimer = null;
+    }
+  }
+
+  /** @param {number} nowMs */
+  #syncSpeedGate(nowMs) {
+    this.#clearSpeedGateTimer();
+    const snap = this.snapshot;
+    const next = stepSpeedDivergenceGate(
+      this.#speedGate,
+      snap?.target_speed_kmh ?? 0,
+      snap?.actual_speed_kmh ?? 0,
+      Boolean(snap?.on_bike),
+      nowMs,
+    );
+    this.#speedGate = next;
+    if (next.nextCheckDelayMs !== null) {
+      const delayMs = Math.max(1, Math.ceil(next.nextCheckDelayMs) + 1);
+      this.#speedGateTimer = window.setTimeout(() => {
+        this.#speedGateTimer = null;
+        const prevVisible = this.#speedGate.visible;
+        this.#syncSpeedGate(performance.now());
+        if (this.#speedGate.visible !== prevVisible) {
+          this.requestUpdate();
+        }
+      }, delayMs);
     }
   }
 
@@ -310,9 +465,7 @@ export class GtbRideView extends LitElement {
     const bikeCatalog = this.#bikeCatalog(snap);
 
     const history = this.store?.activeHistory() ?? snap?.history ?? [];
-    const latestElevM = Number.isFinite(snap?.elev_m)
-      ? /** @type {number} */ (snap?.elev_m)
-      : (history.at(-1)?.elev_m ?? this.store?.localElevM ?? 0);
+    const latestElevM = this.#resolveLatestElevM(snap, history);
     const elevRounded = Math.round(latestElevM * (isImperial ? M_TO_FT : 1));
     const elevDisplay = String(elevRounded === 0 ? 0 : elevRounded);
     const elevUnit = isImperial ? 'ft' : 'm';
@@ -355,7 +508,7 @@ export class GtbRideView extends LitElement {
     const actualSpeed = (snap?.actual_speed_kmh ?? 0) * speedFactor;
     const speedDisplay = virtualSpeed.toFixed(1);
     const actualSpeedDisplay = actualSpeed.toFixed(1);
-    const showActualSpeed = Math.abs(virtualSpeed - actualSpeed) >= (isImperial ? 0.3 : 0.5);
+    const showActualSpeed = this.#speedGate.visible;
 
     const routeTotalM = Math.max(1, activeRoute?.total_distance_m ?? 0);
     const routeDoneM = Math.max(0, activeRoute?.distance_done_m ?? 0);
@@ -482,7 +635,7 @@ export class GtbRideView extends LitElement {
                       </div>
                       <div class="hw-hero-row">
                         <span class="hw-metric" data-testid="val-grade">
-                          <span class="r-hero hw-num ${gradeClass(rawGrade)}">${signed(rawGrade)}</span><span class="hw-unit is-tight">%</span>
+                          <span class="r-val hw-num ${gradeClass(rawGrade)}">${signed(rawGrade)}</span><span class="hw-unit is-tight">%</span>
                         </span>
                         ${
                           showTrainerGrade
@@ -501,12 +654,17 @@ export class GtbRideView extends LitElement {
                         <span class="r-label">ELEV</span>
                       </div>
                       <span class="hw-metric" data-testid="val-elev">
-                        <span class="r-hero is-soft hw-num">${elevDisplay}</span><span class="hw-unit">${elevUnit}</span>
+                        <span class="r-val is-soft hw-num">${elevDisplay}</span><span class="hw-unit">${elevUnit}</span>
                       </span>
                     </div>
                   </div>
 
-                  ${renderElevGradeChart(history, isImperial, activeRoute)}
+                  ${renderElevGradeChart(history, isImperial, activeRoute, {
+                    elevRange: this.#elevRangeTracker.initialized ? this.#elevRangeTracker : null,
+                    currentDistanceM: snap?.distance_m,
+                    currentElevM: latestElevM,
+                    currentGradePct: rawGrade,
+                  })}
                 </article>
               </div>
 
@@ -548,10 +706,10 @@ export class GtbRideView extends LitElement {
                         <article class="lcd-cell is-route" data-testid="cell-distance">
                           ${renderRouteSparkline(activeRoute.profile_samples, routeProgress)}
                           <div class="cell-label-row route-fg">
-                            <span class="hw-route-title r-label">
-                              DIST · <a
+                            <span class="hw-route-title">
+                              <span class="r-label hw-route-prefix">DIST ·</span><a
                                 href="#routes"
-                                class="route-name-link"
+                                class="route-name-link r-label"
                                 data-testid="hud-route-name"
                                 title=${`${activeRoute.name} — open Routes`}
                                 @click=${(/** @type {Event} */ e) => this.#emitNavigate('routes', e)}
@@ -559,12 +717,12 @@ export class GtbRideView extends LitElement {
                             </span>
                             <button
                               type="button"
-                              class="hud-route-stop r-tag"
+                              class="hud-route-stop"
                               data-testid="btn-hud-stop-route"
                               title="Stop active route"
                               @click=${() => this.#stopActiveRoute()}
                             >
-                              STOP
+                              <span class="r-tag hw-stop-txt">STOP</span>
                             </button>
                           </div>
                           <div class="hw-val-row route-fg">
@@ -721,7 +879,7 @@ export class GtbRideView extends LitElement {
                                   return html`
                                   <div class="menu-respawn-panel" data-testid="respawn-panel">
                                     <div class="menu-respawn-head">
-                                      <span class="lcd-label">CHOOSE BICYCLE</span>
+                                      <span class="section-kicker">CHOOSE BICYCLE</span>
                                     </div>
                                     <div
                                       class="bike-radio-group"
@@ -991,21 +1149,17 @@ export class GtbRideView extends LitElement {
 
           <div class="bezel-hud-rail">
             <span class="switch-group-label r-tag" id="lbl-hud">IN-GAME HUD</span>
-            <div class="seg-control" role="group" aria-labelledby="lbl-hud" data-testid="seg-hud">
-              ${HUD_MODES.map(
-                (m) => html`
-                  <button
-                    type="button"
-                    class="seg-btn r-tag"
-                    data-hud-mode=${m.id}
-                    aria-pressed=${String(hudMode === m.id)}
-                    @click=${() => this.client?.sendAction('set_hud_mode', m.index)}
-                  >
-                    ${m.label}
-                  </button>
-                `,
-              )}
-            </div>
+            <gtb-segmented
+              size="compact"
+              data-testid="seg-hud"
+              labelled-by="lbl-hud"
+              .options=${HUD_MODE_OPTIONS}
+              .value=${hudMode}
+              @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ ev) => {
+                const mode = HUD_MODES.find((m) => m.id === ev.detail.value);
+                if (mode) this.client?.sendAction('set_hud_mode', mode.index);
+              }}
+            ></gtb-segmented>
           </div>
         </div>
       </section>
