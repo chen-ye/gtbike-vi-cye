@@ -305,7 +305,7 @@ fn should_show_trainer_grade(cmd: &CommandPacket, display_grade_pct: f32) -> boo
         && (cmd.trainer_grade_pct - display_grade_pct).abs() >= TRAINER_GRADE_DIFF_THRESH_PCT
 }
 
-/// Hysteresis + dwell debounce gate for the inline `IN-GAME` speed readout.
+/// Hysteresis + dwell debounce gate for the inline `GAME` speed readout.
 #[derive(Debug, Default, Clone, Copy)]
 struct SpeedDivergenceGate {
     active: bool,
@@ -2473,7 +2473,7 @@ fn draw_speed_cell(
         let sub_dot_w = measure_text(".", T_SUB, FONT_COND_SEMI, aspect);
         draw_tabular_slot_unit_baseline(
             &format!("{actual:.1}"),
-            "IN-GAME",
+            "GAME",
             cx,
             sub_digit_w * 2.0 + sub_dot_w,
             base_y,

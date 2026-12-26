@@ -175,7 +175,7 @@ Once per session (retrying every `5 s` on empty results), `WorldEnv::ensure_mate
 
 Source: `crates/protocol/src/lib.rs` (`BIKE_PROFILES`, `bike_profile`), applied per tick in `crates/bridge/src/lib.rs`.
 
-Each in-game bicycle maps to a `BikeProfile` defining mass, aerodynamic drag area (`CdA`), and separate paved vs. off-road rolling resistance multipliers:
+Each in-game bicycle (or physics variant sharing a base `spawn_model`) maps to a `BikeProfile` defining mass, aerodynamic drag area (`CdA`), and separate paved vs. off-road rolling resistance multipliers:
 
 | Index | ID | Bike | Archetype | Weight | `CdA` | Paved $C_{rr}$ mult (`0..=2`) | Off-road $C_{rr}$ mult (`3..=7`) |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -184,8 +184,9 @@ Each in-game bicycle maps to a `BikeProfile` defining mass, aerodynamic drag are
 | `2` | `erode` | Del Perro Erode | Modern MTB | `11.5 kg` | `0.46 m²` | `1.35×` | `0.70×` |
 | `3` | `cruiser` | Walter Cruiser | Beach Cruiser | `16.0 kg` | `0.60 m²` | `1.45×` | `0.80×` |
 | `4` | `bmx` | Tuff BMX | BMX | `11.0 kg` | `0.54 m²` | `1.25×` | `0.95×` |
+| `5` | `gravel` (spawns `tribike`) | Endurex Gravel | Gravel | `9.0 kg` | `0.41 m²` | `1.10×` | `0.82×` |
 
-- **Effective rolling resistance:** `BikeProfile::effective_crr(surface_tier)` multiplies the base `surface::crr(surface_tier)` by `paved_crr_mult` for paved tiers `0..=2` (`SMOOTH_PAVED`, `TARMAC`, `ROUGH_PAVED`) and by `offroad_crr_mult` for off-road tiers `3..=7` (`HARDPACK`, `GRASS`, `GRAVEL`, `MUD`, `SAND`). For example, on `TARMAC` (`0.0040`), Endurex Aerobike yields `0.0040` while Del Perro Erode yields `0.0054`; on `GRAVEL` (`0.0120`), Endurex Aerobike yields `0.0180` while Del Perro Erode yields `0.0084`.
+- **Effective rolling resistance:** `BikeProfile::effective_crr(surface_tier)` multiplies the base `surface::crr(surface_tier)` by `paved_crr_mult` for paved tiers `0..=2` (`SMOOTH_PAVED`, `TARMAC`, `ROUGH_PAVED`) and by `offroad_crr_mult` for off-road tiers `3..=7` (`HARDPACK`, `GRASS`, `GRAVEL`, `MUD`, `SAND`). For example, on `TARMAC` (`0.0040`), Endurex Aerobike yields `0.0040`, Endurex Gravel yields `0.0044`, and Del Perro Erode yields `0.0054`; on `GRAVEL` (`0.0120`), Endurex Aerobike yields `0.0180`, Endurex Gravel yields `0.00984`, and Del Perro Erode yields `0.0084`.
 - **Weight override:** Setting `bike_weight_override_kg` overrides only `weight_kg`; `cda` and the paved/off-road $C_{rr}$ multipliers continue to follow the active bicycle. Out-of-range bike indices fall back to `tribike` (`BIKE_PROFILES[0]`).
 
 ## Coasting and braking
@@ -240,7 +241,7 @@ Both `encode_sim_params` (Rust) and `encodeFtmsSimParams` (Web Bluetooth) encode
 | `5` | `u8` | Rolling resistance ($C_{rr}$) | `round(crr * 10_000.0)` (`0.0001`) | `0..=255` (`0.0000..=0.0255`) |
 | `6` | `u8` | Wind resistance ($C_w$) | `round(cw * 100.0)` (`0.01 kg/m`) | `0..=255` (`0.00..=2.55 kg/m`) |
 
-During live ticks, `crates/bridge/src/lib.rs` computes FTMS wind resistance directly as `cw = (active_profile.cda * trainer.cfg.air_density).clamp(0.1, 2.0)` (no `0.5` factor, matching the FTMS specification: `0.36 * 1.225 = 0.44 kg/m`, byte `44` for Endurex Aerobike; `0.60 * 1.225 = 0.74 kg/m`, byte `74` for Walter Cruiser). `SimTarget::default()` and disconnect safety resets use `wind_mps = 0.0`, `grade_pct = 0.0`, `crr = 0.004`, and `cw = 0.49` (byte `49`).
+During live ticks, `crates/bridge/src/lib.rs` computes FTMS wind resistance directly as `cw = (active_profile.cda * trainer.cfg.air_density).clamp(0.1, 2.0)` (no `0.5` factor, matching the FTMS specification: `0.36 * 1.225 = 0.44 kg/m`, byte `44` for Endurex Aerobike; `0.41 * 1.225 = 0.50 kg/m`, byte `50` for Endurex Gravel; `0.60 * 1.225 = 0.74 kg/m`, byte `74` for Walter Cruiser). `SimTarget::default()` and disconnect safety resets use `wind_mps = 0.0`, `grade_pct = 0.0`, `crr = 0.004`, and `cw = 0.49` (byte `49`).
 
 ### Update throttling and watchdogs
 

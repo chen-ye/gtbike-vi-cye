@@ -1162,10 +1162,13 @@ pub async fn run_bridge_with_embedded(
                             })
                             .to_bytes();
                             let _ = socket.send_to(&bytes, active_plugin_addr).await;
-                            eprintln!(
-                                "\n[BRIDGE] Sent SpawnAt({}, [{x:.1}, {y:.1}, {z:.1}])",
-                                BIKE_MODELS[idx as usize]
-                            );
+                            let p = bike_profile(idx);
+                            let label = if p.id != p.spawn_model {
+                                format!("{} ({})", p.id, p.spawn_model)
+                            } else {
+                                p.id.to_string()
+                            };
+                            eprintln!("\n[BRIDGE] Sent SpawnAt({label}, [{x:.1}, {y:.1}, {z:.1}])");
                         } else {
                             eprintln!(
                                 "\n[BRIDGE] RespawnAtLastPos ignored: no recorded ride position yet."

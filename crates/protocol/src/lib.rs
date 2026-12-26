@@ -12,6 +12,7 @@ pub const BRIDGE_UDP_ADDR: &str = "127.0.0.1:47611";
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BikeProfile {
     pub id: &'static str,
+    pub spawn_model: &'static str,
     pub brand: &'static str,
     pub name: &'static str,
     pub archetype: &'static str,
@@ -35,9 +36,10 @@ impl BikeProfile {
     }
 }
 
-pub const BIKE_PROFILES: [BikeProfile; 5] = [
+pub const BIKE_PROFILES: [BikeProfile; 6] = [
     BikeProfile {
         id: "tribike",
+        spawn_model: "tribike",
         brand: "Endurex",
         name: "Aerobike",
         archetype: "Road",
@@ -48,6 +50,7 @@ pub const BIKE_PROFILES: [BikeProfile; 5] = [
     },
     BikeProfile {
         id: "scorcher",
+        spawn_model: "scorcher",
         brand: "Del Perro",
         name: "Scorcher",
         archetype: "Classic MTB",
@@ -58,6 +61,7 @@ pub const BIKE_PROFILES: [BikeProfile; 5] = [
     },
     BikeProfile {
         id: "erode",
+        spawn_model: "erode",
         brand: "Del Perro",
         name: "Erode",
         archetype: "Modern MTB",
@@ -68,6 +72,7 @@ pub const BIKE_PROFILES: [BikeProfile; 5] = [
     },
     BikeProfile {
         id: "cruiser",
+        spawn_model: "cruiser",
         brand: "Walter",
         name: "Cruiser",
         archetype: "Beach Cruiser",
@@ -78,6 +83,7 @@ pub const BIKE_PROFILES: [BikeProfile; 5] = [
     },
     BikeProfile {
         id: "bmx",
+        spawn_model: "bmx",
         brand: "Tuff",
         name: "BMX",
         archetype: "BMX",
@@ -85,6 +91,17 @@ pub const BIKE_PROFILES: [BikeProfile; 5] = [
         cda: 0.54,
         paved_crr_mult: 1.25,
         offroad_crr_mult: 0.95,
+    },
+    BikeProfile {
+        id: "gravel",
+        spawn_model: "tribike",
+        brand: "Endurex",
+        name: "Gravel",
+        archetype: "Gravel",
+        weight_kg: 9.0,
+        cda: 0.41,
+        paved_crr_mult: 1.10,
+        offroad_crr_mult: 0.82,
     },
 ];
 
@@ -96,15 +113,17 @@ pub enum BikeModel {
     Erode = 2,
     Cruiser = 3,
     Bmx = 4,
+    Gravel = 5,
 }
 
 impl BikeModel {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Aerobike,
         Self::Scorcher,
         Self::Erode,
         Self::Cruiser,
         Self::Bmx,
+        Self::Gravel,
     ];
 
     /// Decode a wire bike index, falling back consistently to [`Self::Aerobike`] when out of range.
@@ -114,6 +133,7 @@ impl BikeModel {
             2 => Self::Erode,
             3 => Self::Cruiser,
             4 => Self::Bmx,
+            5 => Self::Gravel,
             _ => Self::Aerobike,
         }
     }
@@ -128,6 +148,10 @@ impl BikeModel {
 
     pub const fn as_str(self) -> &'static str {
         self.profile().id
+    }
+
+    pub const fn spawn_model(self) -> &'static str {
+        self.profile().spawn_model
     }
 }
 
@@ -237,8 +261,8 @@ impl SurfaceTier {
     }
 }
 
-pub const BIKE_MODELS: [&str; 5] = ["tribike", "scorcher", "erode", "cruiser", "bmx"];
-pub const BIKE_WEIGHTS_KG: [f32; 5] = [7.5, 13.5, 11.5, 16.0, 11.0];
+pub const BIKE_MODELS: [&str; 6] = ["tribike", "scorcher", "erode", "cruiser", "bmx", "gravel"];
+pub const BIKE_WEIGHTS_KG: [f32; 6] = [7.5, 13.5, 11.5, 16.0, 11.0, 9.0];
 
 pub fn bike_profile(bike_idx: u8) -> &'static BikeProfile {
     BikeModel::from_wire(bike_idx).profile()
@@ -246,6 +270,10 @@ pub fn bike_profile(bike_idx: u8) -> &'static BikeProfile {
 
 pub fn bike_model_name(bike_idx: u8) -> &'static str {
     BikeModel::from_wire(bike_idx).as_str()
+}
+
+pub fn bike_spawn_model(bike_idx: u8) -> &'static str {
+    BikeModel::from_wire(bike_idx).spawn_model()
 }
 
 pub fn bike_model_weight_kg(bike_idx: u8) -> f32 {
@@ -724,7 +752,10 @@ mod tests {
             assert_eq!(tel_flags::decode_bike_idx(encoded), idx);
             assert_eq!(bike_profile(idx as u8), model.profile());
             assert_eq!(bike_model_name(idx as u8), model.as_str());
+            assert_eq!(bike_spawn_model(idx as u8), model.spawn_model());
         }
+        assert_eq!(bike_model_name(5), "gravel");
+        assert_eq!(bike_spawn_model(5), "tribike");
         // Out-of-range values fall back consistently to BikeModel::Aerobike (index 0) across all helpers.
         assert_eq!(BikeModel::from_wire(99), BikeModel::Aerobike);
         assert_eq!(tel_flags::decode_bike_idx(tel_flags::encode_bike_idx(99)), 0);
@@ -732,23 +763,26 @@ mod tests {
         assert_eq!(tel_flags::decode_bike_idx(tel_flags::encode_bike_idx(usize::MAX)), 0);
         assert_eq!(bike_profile(99), BikeModel::Aerobike.profile());
         assert_eq!(bike_model_name(99), BikeModel::Aerobike.as_str());
+        assert_eq!(bike_spawn_model(99), BikeModel::Aerobike.spawn_model());
         assert_eq!(bike_model_weight_kg(99), BikeModel::Aerobike.profile().weight_kg);
     }
 
     #[test]
     fn bike_model_weight_and_name_match_order() {
         let expected = [
-            (0u8, "tribike", "Endurex", "Aerobike", "Road", 7.5f32, 0.36f32, 1.00f32, 1.50f32),
-            (1u8, "scorcher", "Del Perro", "Scorcher", "Classic MTB", 13.5f32, 0.50f32, 1.45f32, 0.72f32),
-            (2u8, "erode", "Del Perro", "Erode", "Modern MTB", 11.5f32, 0.46f32, 1.35f32, 0.70f32),
-            (3u8, "cruiser", "Walter", "Cruiser", "Beach Cruiser", 16.0f32, 0.60f32, 1.45f32, 0.80f32),
-            (4u8, "bmx", "Tuff", "BMX", "BMX", 11.0f32, 0.54f32, 1.25f32, 0.95f32),
+            (0u8, "tribike", "tribike", "Endurex", "Aerobike", "Road", 7.5f32, 0.36f32, 1.00f32, 1.50f32),
+            (1u8, "scorcher", "scorcher", "Del Perro", "Scorcher", "Classic MTB", 13.5f32, 0.50f32, 1.45f32, 0.72f32),
+            (2u8, "erode", "erode", "Del Perro", "Erode", "Modern MTB", 11.5f32, 0.46f32, 1.35f32, 0.70f32),
+            (3u8, "cruiser", "cruiser", "Walter", "Cruiser", "Beach Cruiser", 16.0f32, 0.60f32, 1.45f32, 0.80f32),
+            (4u8, "bmx", "bmx", "Tuff", "BMX", "BMX", 11.0f32, 0.54f32, 1.25f32, 0.95f32),
+            (5u8, "gravel", "tribike", "Endurex", "Gravel", "Gravel", 9.0f32, 0.41f32, 1.10f32, 0.82f32),
         ];
-        for (idx, id, brand, name, archetype, weight, cda, paved_mult, offroad_mult) in expected {
+        for (idx, id, spawn_model, brand, name, archetype, weight, cda, paved_mult, offroad_mult) in expected {
             let p = bike_profile(idx);
             assert_eq!(BIKE_MODELS[idx as usize], id);
             assert_eq!(BIKE_WEIGHTS_KG[idx as usize], weight);
             assert_eq!(p.id, id);
+            assert_eq!(p.spawn_model, spawn_model);
             assert_eq!(p.brand, brand);
             assert_eq!(p.name, name);
             assert_eq!(p.archetype, archetype);
@@ -757,6 +791,7 @@ mod tests {
             assert!((p.paved_crr_mult - paved_mult).abs() < 1e-6);
             assert!((p.offroad_crr_mult - offroad_mult).abs() < 1e-6);
             assert_eq!(bike_model_name(idx), id);
+            assert_eq!(bike_spawn_model(idx), spawn_model);
             assert!((bike_model_weight_kg(idx) - weight).abs() < 1e-6);
 
             // Paved tiers (0..=2) use paved_crr_mult; offroad tiers (3..=7) use offroad_crr_mult.
@@ -770,10 +805,13 @@ mod tests {
         // Out-of-range index falls back to tribike (index 0).
         assert_eq!(bike_profile(99).id, "tribike");
         assert_eq!(bike_model_name(99), "tribike");
+        assert_eq!(bike_spawn_model(99), "tribike");
         assert!((bike_model_weight_kg(99) - 7.5).abs() < 1e-6);
-        // Road bike is faster on tarmac than MTB, MTB is lower Crr on gravel/sand.
-        assert!(bike_profile(0).effective_crr(surface::TARMAC) < bike_profile(2).effective_crr(surface::TARMAC));
-        assert!(bike_profile(2).effective_crr(surface::GRAVEL) < bike_profile(0).effective_crr(surface::GRAVEL));
+        // Road bike is faster on tarmac than gravel/MTB; gravel sits between road and MTB on both tarmac and gravel.
+        assert!(bike_profile(0).effective_crr(surface::TARMAC) < bike_profile(5).effective_crr(surface::TARMAC));
+        assert!(bike_profile(5).effective_crr(surface::TARMAC) < bike_profile(2).effective_crr(surface::TARMAC));
+        assert!(bike_profile(2).effective_crr(surface::GRAVEL) < bike_profile(5).effective_crr(surface::GRAVEL));
+        assert!(bike_profile(5).effective_crr(surface::GRAVEL) < bike_profile(0).effective_crr(surface::GRAVEL));
         assert!(bike_profile(1).effective_crr(surface::SAND) < bike_profile(0).effective_crr(surface::SAND));
     }
 

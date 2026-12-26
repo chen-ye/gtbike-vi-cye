@@ -58,6 +58,7 @@ Last updated: `2026-12-25` (`main`).
 - **Phone/tablet Web Bluetooth over Tailscale HTTPS:** Live Web Bluetooth pairing from a remote phone or tablet over tailnet HTTPS still needs an in-hand test.
 - **Physical FTMS (`0x1826`) smart trainer ride:** Live power/cadence stream and SIM mode `0x11` grade, wind, and $C_{rr}$ resistance feel against Leonida climbs and descents.
 - **Non-`tribike` bicycle models:** `scorcher`, `erode`, `cruiser`, `bmx` (spawning, handling, `VH_HANDLING_SPEED_CAP`, AI steering, and pedaling animation).
+- **`Endurex Gravel` bike profile (index `5`, spawns `tribike`):** `9.0 kg`, `CdA 0.41 m²`, paved `1.10×` / off-road `0.82×` (`0.50 kg/m` FTMS `cw`) — automated-tested, pending live ride-feel verification.
 - **ViceHook pipe steering (`pad LX`) live ride:** Implemented and requires `[pipe] on = 1` in `ViceHook.ini` plus a game restart.
 - **Sustained `native_ai` obstacle/traffic weaving (`0x023C`):** Waypoint routing, arrival braking, and wander transition are live-verified; crowded intersections and ped avoidance merit longer live testing.
 

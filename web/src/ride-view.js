@@ -913,7 +913,7 @@ export class GtbRideView extends LitElement {
                                               <span class="bike-card-arch">${m.archetype}</span>
                                             </span>
                                             <span class="bike-card-meta">
-                                              ${formatBikeWeight(m.weight_kg, isImperial)} · CdA ${m.cda.toFixed(2)} m² · ${bikeTerrainCue(m)}
+                                              <span class="bike-card-spec">${formatBikeWeight(m.weight_kg, isImperial)} · CdA ${m.cda.toFixed(2)} m²</span><span class="bike-card-sep" aria-hidden="true"> · </span><span class="bike-card-cue">${bikeTerrainCue(m)}</span>
                                             </span>
                                           </button>
                                         `;

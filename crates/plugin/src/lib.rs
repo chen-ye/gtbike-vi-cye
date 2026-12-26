@@ -3,7 +3,7 @@
 //! Thin in-game adapter that communicates with `gtbikevi-bridge` over localhost UDP (Protocol v6):
 //! - Receives `BridgeToPlugin::{Command, Route, SpawnAt}` on `127.0.0.1:47610`
 //! - Sends `PluginToBridge::Telemetry` to `127.0.0.1:47611` at ~20 Hz
-//! - Spawns GTA VI bicycles (`tribike`, `scorcher`, `erode`, `cruiser`, `bmx`)
+//! - Spawns GTA VI bicycles (`tribike`, `scorcher`, `erode`, `cruiser`, `bmx`, `gravel` -> `tribike`)
 //! - Drives forward speed, pedaling gas input, no-knockoff, invincibility, autopilot, cycling kit, and 2D HUD.
 
 mod autopilot;
@@ -23,9 +23,9 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use gtbikevi_protocol::{
-    bike_model_name, cmd_flags, hud_mode, plugin_action, tel_flags, BridgeToPlugin, CommandPacket,
-    PluginToBridge, RouteTarget, SpawnAtTarget, TelemetryPacket, BIKE_MODELS, BRIDGE_UDP_ADDR,
-    PLUGIN_UDP_ADDR,
+    bike_model_name, bike_spawn_model, cmd_flags, hud_mode, plugin_action, tel_flags,
+    BridgeToPlugin, CommandPacket, PluginToBridge, RouteTarget, SpawnAtTarget, TelemetryPacket,
+    BIKE_MODELS, BRIDGE_UDP_ADDR, PLUGIN_UDP_ADDR,
 };
 use vicehook::natives::{CAM, ENTITY, HUD, MAP, PED, PLAYER};
 use vicehook::{sys, Entity, Vector3};
@@ -86,11 +86,24 @@ fn resolve_spawn_z(target_z: f32, ground_z: Option<f32>) -> f32 {
     }
 }
 
+fn format_bike_label(bike_idx: usize) -> String {
+    let idx = bike_idx.min(u8::MAX as usize) as u8;
+    let name = bike_model_name(idx);
+    let spawn = bike_spawn_model(idx);
+    if name != spawn {
+        format!("{name} ({spawn})")
+    } else {
+        name.to_string()
+    }
+}
+
 fn spawn_bike_at_pos(bike_idx: usize, pos: Vector3, notify_msg: &str) -> Option<Entity> {
     let me = PLAYER::PLAYER_PED_ID();
     let hdg = ENTITY::GET_ENTITY_HEADING(me);
-    let name = bike_model_name(bike_idx.min(u8::MAX as usize) as u8);
-    match vicehook::spawn_vehicle(name, pos, hdg) {
+    let idx = bike_idx.min(u8::MAX as usize) as u8;
+    let spawn_model = bike_spawn_model(idx);
+    let label = format_bike_label(bike_idx);
+    match vicehook::spawn_vehicle(spawn_model, pos, hdg) {
         Some(veh) => {
             PED::SET_PED_INTO_VEHICLE(me, veh, -1);
             PED::SET_PED_CAN_BE_KNOCKED_OFF_VEHICLE(me, 1);
@@ -100,12 +113,12 @@ fn spawn_bike_at_pos(bike_idx: usize, pos: Vector3, notify_msg: &str) -> Option<
             let (px, py, pz) = (pos.x, pos.y, pos.z);
             vicehook::notify(notify_msg);
             vicehook::log(&format!(
-                "GTBikeVI: spawned {name} at ({px:.1}, {py:.1}, {pz:.1})"
+                "GTBikeVI: spawned {label} at ({px:.1}, {py:.1}, {pz:.1})"
             ));
             Some(veh)
         }
         None => {
-            vicehook::notify(&format!("Failed to spawn {name} (see ViceHook.log)"));
+            vicehook::notify(&format!("Failed to spawn {label} (see ViceHook.log)"));
             None
         }
     }
@@ -114,8 +127,8 @@ fn spawn_bike_at_pos(bike_idx: usize, pos: Vector3, notify_msg: &str) -> Option<
 fn spawn_bike(bike_idx: usize) -> Option<Entity> {
     let me = PLAYER::PLAYER_PED_ID();
     let pos = ENTITY::GET_ENTITY_COORDS(me, false);
-    let name = bike_model_name(bike_idx.min(u8::MAX as usize) as u8);
-    spawn_bike_at_pos(bike_idx, pos, &format!("Spawned {name}"))
+    let label = format_bike_label(bike_idx);
+    spawn_bike_at_pos(bike_idx, pos, &format!("Spawned {label}"))
 }
 
 fn spawn_bike_at(
@@ -230,10 +243,7 @@ fn main() {
         // 1. Hotkeys (non-numpad friendly)
         if vicehook::key_pressed(VK_OEM_4) {
             bike_idx = (bike_idx + 1) % BIKE_MODELS.len();
-            vicehook::notify(&format!(
-                "GTBikeVI bike: {}",
-                bike_model_name(bike_idx.min(u8::MAX as usize) as u8)
-            ));
+            vicehook::notify(&format!("GTBikeVI bike: {}", format_bike_label(bike_idx)));
         }
         if vicehook::key_pressed(VK_OEM_5) {
             hud_mode = hud_mode::next(hud_mode);
@@ -283,7 +293,7 @@ fn main() {
                                             bike_idx = (bike_idx + 1) % BIKE_MODELS.len();
                                             vicehook::notify(&format!(
                                                 "GTBikeVI bike: {}",
-                                                bike_model_name(bike_idx.min(u8::MAX as usize) as u8)
+                                                format_bike_label(bike_idx)
                                             ));
                                         }
                                         plugin_action::SELECT_BIKE => {
@@ -291,7 +301,7 @@ fn main() {
                                                 bike_idx = pkt.action_arg as usize;
                                                 vicehook::notify(&format!(
                                                     "GTBikeVI bike: {}",
-                                                    bike_model_name(bike_idx.min(u8::MAX as usize) as u8)
+                                                    format_bike_label(bike_idx)
                                                 ));
                                             }
                                         }

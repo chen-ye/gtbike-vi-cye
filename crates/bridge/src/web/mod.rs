@@ -1190,7 +1190,13 @@ mod tests {
         assert_eq!(snap["active_bike_name"], "Aerobike");
         assert_eq!(snap["active_bike_archetype"], "Road");
         assert!((snap["effective_bike_cda"].as_f64().unwrap() - 0.36).abs() < 1e-5);
-        assert_eq!(snap["bike_catalog"].as_array().unwrap().len(), 5);
+        assert_eq!(snap["bike_catalog"].as_array().unwrap().len(), 6);
+        let gravel = &snap["bike_catalog"][5];
+        assert_eq!(gravel["id"], "gravel");
+        assert_eq!(gravel["brand"], "Endurex");
+        assert_eq!(gravel["name"], "Gravel");
+        assert!((gravel["weight_kg"].as_f64().unwrap() - 9.0).abs() < 1e-5);
+        assert!((gravel["cda"].as_f64().unwrap() - 0.41).abs() < 1e-5);
         assert_eq!(snap["plugin_status"]["status"], "not_bundled");
         assert_eq!(snap["config_exists"], true);
         assert_eq!(snap["autostart_supported"], false);

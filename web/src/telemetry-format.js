@@ -135,6 +135,17 @@ export const DEFAULT_BIKE_CATALOG = Object.freeze([
     paved_crr_mult: 1.25,
     offroad_crr_mult: 0.95,
   },
+  {
+    index: 5,
+    id: 'gravel',
+    brand: 'Endurex',
+    name: 'Gravel',
+    archetype: 'Gravel',
+    weight_kg: 9.0,
+    cda: 0.41,
+    paved_crr_mult: 1.1,
+    offroad_crr_mult: 0.82,
+  },
 ]);
 
 /**

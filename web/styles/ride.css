@@ -939,6 +939,10 @@ gtb-ride-minimap {
   align-self: center;
 }
 
+.menu-stack:has(.menu-respawn-panel) {
+  max-width: 660px;
+}
+
 .menu-list {
   display: grid;
   gap: 6px;
@@ -1022,16 +1026,19 @@ gtb-ride-minimap {
 
 .bike-radio-group {
   display: grid;
-  gap: 4px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
   width: 100%;
 }
 
 .bike-radio-card {
   display: grid;
-  gap: 2px;
+  align-content: center;
+  gap: 3px;
   width: 100%;
+  min-width: 0;
   min-height: 44px;
-  padding: 5px 10px;
+  padding: 7px 10px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--surface-lcd);
@@ -1130,9 +1137,14 @@ gtb-ride-minimap {
   font-size: var(--text-xs);
   line-height: 1.2;
   color: var(--muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: normal;
+  overflow-wrap: break-word;
+  min-width: 0;
+}
+
+.bike-card-spec,
+.bike-card-cue {
+  min-width: 0;
 }
 
 .bike-radio-card.is-selected .bike-card-meta,
@@ -1593,12 +1605,57 @@ gtb-ride-minimap {
   }
 
   .bike-radio-group {
-    gap: 3px;
+    gap: 4px;
   }
 
   .bike-radio-card {
-    padding: 4px 10px;
+    align-content: start;
+    padding: 6px 7px;
+    gap: 2px;
+  }
+
+  .bike-card-top {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+  }
+
+  .bike-card-name {
+    gap: 6px;
+    max-width: 100%;
+  }
+
+  .bike-radio-dot {
+    flex: 0 0 12px;
+    width: 12px;
+    height: 12px;
+  }
+
+  .bike-radio-card.is-selected .bike-radio-dot::after,
+  .bike-radio-card[aria-checked="true"] .bike-radio-dot::after {
+    inset: 2.5px;
+  }
+
+  .bike-card-title {
+    font-size: var(--text-xs);
+    line-height: 1.15;
+  }
+
+  .bike-card-arch {
+    padding-left: 18px;
+  }
+
+  .bike-card-meta {
+    display: flex;
+    flex-direction: column;
     gap: 1px;
+    padding-left: 0;
+    font-size: var(--text-2xs);
+    line-height: 1.2;
+  }
+
+  .bike-card-sep {
+    display: none;
   }
 
   .menu-inline-confirm .keycap {

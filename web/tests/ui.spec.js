@@ -365,6 +365,7 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   const erodeCard = page.getByTestId('bike-card-erode');
   const cruiserCard = page.getByTestId('bike-card-cruiser');
   const bmxCard = page.getByTestId('bike-card-bmx');
+  const gravelCard = page.getByTestId('bike-card-gravel');
   await expect(aerobikeCard).toHaveAttribute('role', 'radio');
   await expect(aerobikeCard).toContainText('Endurex Aerobike');
   await expect(aerobikeCard).toContainText('Road');
@@ -377,6 +378,12 @@ test('Option A console, quiet-dark HUD, popover respawn, 0-CLS reset, sensors, s
   await expect(erodeCard).toContainText('Fast on dirt');
   await expect(cruiserCard).toContainText('Soft sand & cruise');
   await expect(bmxCard).toContainText('Street & park');
+  await expect(gravelCard).toHaveAttribute('role', 'radio');
+  await expect(gravelCard).toContainText('Endurex Gravel');
+  await expect(gravelCard).toContainText('Gravel');
+  await expect(gravelCard).toContainText('9.0 kg');
+  await expect(gravelCard).toContainText('CdA 0.41 m²');
+  await expect(gravelCard).toContainText('Loose & mixed');
   await erodeCard.click();
   await expect(erodeCard).toHaveAttribute('aria-checked', 'true');
   await expect(aerobikeCard).toHaveAttribute('aria-checked', 'false');
@@ -1988,13 +1995,15 @@ test('Advanced settings accordion patches fields over WS and At Last Ride Pos re
   await expect(lastPosBtn).toBeVisible();
   await expect(lastPosBtn).toHaveText('At Last Ride Pos');
 
-  // Verify zero horizontal overflow and zero internal vertical scroll on 390px and 360px mobile with respawn panel open.
+  // Verify zero horizontal overflow and zero internal vertical scroll on 390px and 360px mobile with all 6 bike cards visible.
+  await expect(respawnPanel.locator('[role="radio"]')).toHaveCount(6);
   for (const vp of [
     { width: 390, height: 844 },
     { width: 360, height: 800 },
   ]) {
     await page.setViewportSize(vp);
     await page.waitForTimeout(100);
+    await expect(respawnPanel.getByTestId('bike-card-gravel')).toBeVisible();
     const mobileRespawnMetrics = await page.evaluate(() => {
       const menu = document.querySelector('[data-testid="lcd-menu"]');
       return {
