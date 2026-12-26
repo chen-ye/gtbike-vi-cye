@@ -117,7 +117,7 @@ import { buildRoadsGeoJson, surfaceClassByKey } from './route-model.js';
  *   onAppendAnchor: (x: number, y: number) => void;
  *   onInsertAnchor: (index: number, x: number, y: number) => boolean;
  *   onMoveAnchor: (index: number, x: number, y: number) => boolean;
- *   onFocusAnchor: (idx: number) => void;
+ *   onFocusAnchor: (idx: number, opts?: { scrollToRow?: boolean }) => void;
  *   onHoverAnchor: (idx: number | null) => void;
  *   onSelectLandmark: (landmark: MapLandmark, point: { x: number; y: number }) => void;
  *   onDismissLandmark: () => void;
@@ -971,7 +971,7 @@ export class RoutesMapLibreController {
         } else {
           this.#suppressNextDotClick = true;
           this.#cb.cancelInteraction();
-          this.#cb.onFocusAnchor(idx);
+          this.#cb.onFocusAnchor(idx, { scrollToRow: true });
           this.#cb.onHoverAnchor(null);
         }
         this.cleanupLegShapeListeners();
@@ -993,7 +993,7 @@ export class RoutesMapLibreController {
       if (!canAppendOnClick(cooled, Date.now())) return;
       const idx = ev.features?.[0]?.properties?.index;
       if (typeof idx === 'number' && Number.isFinite(idx)) {
-        this.#cb.onFocusAnchor(idx);
+        this.#cb.onFocusAnchor(idx, { scrollToRow: true });
         this.#cb.onHoverAnchor(null);
       }
     });
@@ -1587,7 +1587,10 @@ export class RoutesMapLibreController {
 
       el.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        this.#cb.onFocusAnchor(entry.index);
+        const cooled = expireCooldown(this.#cb.getInteraction(), Date.now());
+        this.#cb.setInteraction(cooled);
+        const scrollToRow = cooled.kind === 'idle';
+        this.#cb.onFocusAnchor(entry.index, scrollToRow ? { scrollToRow: true } : undefined);
       });
 
       marker.on('dragstart', () => {

@@ -5000,3 +5000,350 @@ test('IN-GAME speed divergence gate debounces enter/exit, keeps hysteresis, and 
 
   expect(errors).toEqual([]);
 });
+
+test('#routes desktop Route Points list expands to stage height and map clicks scroll to focused row without drag yank', async ({
+  page,
+}) => {
+  /** @type {string[]} */
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      errors.push(msg.text());
+    }
+  });
+
+  const pointCount = 40;
+  const anchors = Array.from({ length: pointCount }, (_, i) => ({
+    x: -3600 + i * 180,
+    y: Math.sin(i * 0.35) * 650,
+    z: 12 + Math.max(0, Math.sin(i * 0.25)) * 120 + i * 2,
+  }));
+
+  await page.route('**/api/routes/snap', async (route) => {
+    const req = JSON.parse(route.request().postData() ?? '{}');
+    const pts = Array.isArray(req.anchors) ? req.anchors : [];
+    const respGeom = pts.map(
+      (/** @type {{ x: number; y: number }} */ p, /** @type {number} */ idx) => ({
+        x: p.x,
+        y: p.y,
+        z: 12 + Math.max(0, Math.sin(idx * 0.25)) * 120 + idx * 2,
+      }),
+    );
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        anchors: respGeom,
+        waypoints: respGeom,
+        geometry: respGeom,
+        total_distance_m: 8200,
+        elev_gain_m: 340,
+        profile_samples: [15, 60, 120, 80, 140, 70],
+        snapped_to_graph: true,
+      }),
+    });
+  });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.addInitScript(
+    (seed) => {
+      window.localStorage.setItem('gtbikevi.routeDraft.v1', JSON.stringify(seed.draft));
+      // @ts-ignore
+      window.WebSocket = class MockWS extends EventTarget {
+        constructor(
+          /** @type {string | URL} */ url,
+          /** @type {string | string[] | undefined} */ p,
+        ) {
+          super();
+          this.url = String(url);
+          this.protocol = typeof p === 'string' ? p : '';
+          this.readyState = 0;
+          /** @type {((ev: Event) => void) | null} */
+          this.onopen = null;
+          /** @type {((ev: MessageEvent) => void) | null} */
+          this.onmessage = null;
+          /** @type {((ev: CloseEvent) => void) | null} */
+          this.onclose = null;
+          /** @type {((ev: Event) => void) | null} */
+          this.onerror = null;
+          setTimeout(() => {
+            this.readyState = 1;
+            this.onopen?.(new Event('open'));
+            this.dispatchEvent(new Event('open'));
+            const ev = new MessageEvent('message', {
+              data: JSON.stringify({ type: 'welcome', client_id: 'c-points-ux' }),
+            });
+            this.onmessage?.(ev);
+            this.dispatchEvent(ev);
+          }, 10);
+        }
+        send() {}
+        close() {
+          this.readyState = 3;
+        }
+      };
+    },
+    {
+      draft: {
+        editingRouteId: null,
+        name: 'Leonida Grand Tour',
+        loopRoute: false,
+        reverseRoute: false,
+        controlPoints: anchors.map((a, i) => ({
+          id: `cp_ux_${i}`,
+          x: a.x,
+          y: a.y,
+        })),
+      },
+    },
+  );
+
+  await page.goto('/#routes');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('routes-maplibre')).toBeVisible();
+  await expect(page.getByTestId('btn-toggle-all-points')).toContainText('Show all 40 points');
+
+  // Helper to get screen position for an anchor index after centering map on it and waiting for rendered tiles/layers.
+  const projectAnchor = (/** @type {number} */ idx, /** @type {boolean} */ waitForDot = false) =>
+    page.evaluate(
+      async ({ targetIdx, expectDot }) => {
+        const { gameToLngLat } = /** @type {typeof import('../src/map-common.js')} */ (
+          await import(new URL('/src/map-common.js', window.location.origin).href)
+        );
+        const rv = /** @type {any} */ (document.querySelector('gtb-routes-view'));
+        const map = rv?.mapInstance;
+        const raw = window.localStorage.getItem('gtbikevi.routeDraft.v1');
+        const cps = raw ? JSON.parse(raw).controlPoints : [];
+        const cp = cps[targetIdx];
+        if (!map || !cp) return null;
+        map.jumpTo({ center: gameToLngLat(cp.x, cp.y), zoom: 12.5 });
+        for (let attempt = 0; attempt < 30; attempt += 1) {
+          await new Promise((resolve) => requestAnimationFrame(resolve));
+          const pt = map.project(gameToLngLat(cp.x, cp.y));
+          if (!expectDot) {
+            if (attempt >= 2) {
+              const rect = map.getCanvas().getBoundingClientRect();
+              return { x: rect.left + pt.x, y: rect.top + pt.y };
+            }
+            continue;
+          }
+          if (map.getLayer('route-anchors-dots-layer')) {
+            const hits = map.queryRenderedFeatures(pt, { layers: ['route-anchors-dots-layer'] });
+            if (hits.some((/** @type {any} */ f) => f.properties?.index === targetIdx)) {
+              const rect = map.getCanvas().getBoundingClientRect();
+              return { x: rect.left + pt.x, y: rect.top + pt.y };
+            }
+          }
+        }
+        return null;
+      },
+      { targetIdx: idx, expectDot: waitForDot },
+    );
+
+  // 1. Clicking a clustered dot while list is collapsed MUST focus it without auto-expanding.
+  await expect.poll(async () => (await projectAnchor(20, true)) !== null).toBe(true);
+  const dot20Screen = await projectAnchor(20, true);
+  expect(dot20Screen).not.toBeNull();
+  if (dot20Screen) {
+    await page.mouse.click(dot20Screen.x, dot20Screen.y);
+  }
+  await expect(page.locator('.route-point-row[data-point-index="20"]')).toHaveClass(/is-focused/);
+  await expect(page.getByTestId('btn-toggle-all-points')).toContainText('Show all 40 points');
+  await expect(page.locator('.route-point-row[data-point-index]')).toHaveCount(3);
+
+  // 2. Expand all 40 points -> tall desktop Route Points list fills vertical space with zero overlap.
+  await page.getByTestId('btn-toggle-all-points').click();
+  await expect(page.locator('.route-point-row[data-point-index]')).toHaveCount(40);
+  await expect(page.getByTestId('btn-toggle-all-points')).toContainText('Show fewer');
+
+  const layout = await page.evaluate(() => {
+    const stage = document.querySelector('.routes-stage')?.getBoundingClientRect();
+    const builder = document.querySelector('.routes-float-builder')?.getBoundingClientRect();
+    const list = document.querySelector('[data-testid="route-points-list"]');
+    const listRect = list?.getBoundingClientRect();
+    const profile = document.querySelector('.routes-float-profile')?.getBoundingClientRect();
+    return {
+      stageBottom: stage?.bottom ?? 0,
+      builderBottom: builder?.bottom ?? 0,
+      builderRight: builder?.right ?? 0,
+      profileLeft: profile?.left ?? 0,
+      listHeight: listRect?.height ?? 0,
+      listScrollable: list ? list.scrollHeight > list.clientHeight : false,
+      docScrollHeight: document.documentElement.scrollHeight,
+      docScrollWidth: document.documentElement.scrollWidth,
+    };
+  });
+  expect(
+    layout.listHeight,
+    'expanded desktop route points list grows well past 184px',
+  ).toBeGreaterThan(420);
+  expect(layout.listScrollable).toBe(true);
+  expect(layout.builderBottom).toBeLessThanOrEqual(layout.stageBottom - 10);
+  expect(layout.stageBottom - layout.builderBottom).toBeLessThanOrEqual(20);
+  expect(layout.builderRight, 'builder must stay clear of elevation profile').toBeLessThan(
+    layout.profileLeft,
+  );
+  expect(layout.docScrollHeight).toBeLessThanOrEqual(900);
+  expect(layout.docScrollWidth).toBeLessThanOrEqual(1440);
+
+  // 3. Reset list scroll to top, click clustered dot #28 -> scrolls row #28 into view & highlights it.
+  await page.evaluate(() => {
+    const list = document.querySelector('[data-testid="route-points-list"]');
+    if (list) list.scrollTop = 0;
+  });
+  const dot28Screen = await projectAnchor(28, true);
+  expect(dot28Screen).not.toBeNull();
+  if (dot28Screen) {
+    await page.mouse.click(dot28Screen.x, dot28Screen.y);
+  }
+  const row28 = page.locator('.route-point-row[data-point-index="28"]');
+  await expect(row28).toHaveClass(/is-focused/);
+  await expect(row28).toHaveClass(/is-highlighted/);
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const list = document.querySelector('[data-testid="route-points-list"]');
+        const row = document.querySelector('.route-point-row[data-point-index="28"]');
+        if (!list || !row) return null;
+        const lr = list.getBoundingClientRect();
+        const rr = row.getBoundingClientRect();
+        const innerTop = lr.top + list.clientTop;
+        const innerBottom = innerTop + list.clientHeight;
+        return {
+          scrollTop: list.scrollTop,
+          inView: rr.top >= innerTop - 1 && rr.bottom <= innerBottom + 1,
+          winScrollY: window.scrollY,
+        };
+      }),
+    )
+    .toMatchObject({ inView: true, winScrollY: 0 });
+  const scrollAfterDot28 = await page.evaluate(
+    () => document.querySelector('[data-testid="route-points-list"]')?.scrollTop ?? 0,
+  );
+  expect(scrollAfterDot28).toBeGreaterThan(100);
+
+  await page.screenshot({
+    path: `${SCREENSHOT_DIR}/gtbikevi-routes-points-expanded-desktop.png`,
+  });
+
+  // 4. Click direct .map-anchor-pin (Start pin, index 0) -> scrolls back up to row 0 & highlights it.
+  await projectAnchor(0);
+  const startPin = page.locator('.map-anchor-pin.is-start');
+  await expect(startPin).toBeVisible();
+  await startPin.click();
+  const row0 = page.locator('.route-point-row[data-point-index="0"]');
+  await expect(row0).toHaveClass(/is-focused/);
+  await expect(row0).toHaveClass(/is-highlighted/);
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const list = document.querySelector('[data-testid="route-points-list"]');
+        const row = document.querySelector('.route-point-row[data-point-index="0"]');
+        if (!list || !row) return null;
+        const lr = list.getBoundingClientRect();
+        const rr = row.getBoundingClientRect();
+        const innerTop = lr.top + list.clientTop;
+        const innerBottom = innerTop + list.clientHeight;
+        return {
+          scrollTop: list.scrollTop,
+          inView: rr.top >= innerTop - 1 && rr.bottom <= innerBottom + 1,
+          winScrollY: window.scrollY,
+        };
+      }),
+    )
+    .toMatchObject({ inView: true, scrollTop: 0, winScrollY: 0 });
+
+  // 5. Dragging .map-anchor-pin MUST NOT yank the list back to row 0, append a point, or apply is-highlighted.
+  await page.evaluate(() => {
+    const list = document.querySelector('[data-testid="route-points-list"]');
+    if (list) list.scrollTop = list.scrollHeight;
+  });
+  const scrollAtBottom = await page.evaluate(
+    () => document.querySelector('[data-testid="route-points-list"]')?.scrollTop ?? 0,
+  );
+  expect(scrollAtBottom).toBeGreaterThan(200);
+  const startBox = await startPin.boundingBox();
+  expect(startBox).not.toBeNull();
+  if (startBox) {
+    const sx = startBox.x + startBox.width * 0.5;
+    const sy = startBox.y + startBox.height * 0.5;
+    await page.mouse.move(sx, sy);
+    await page.mouse.down();
+    await page.mouse.move(sx + 40, sy + 20, { steps: 6 });
+    await page.mouse.up();
+  }
+  await page.waitForTimeout(250);
+  const afterDrag = await page.evaluate(() => ({
+    count: document.querySelectorAll('.route-point-row[data-point-index]').length,
+    scrollTop: document.querySelector('[data-testid="route-points-list"]')?.scrollTop ?? 0,
+    highlighted: document
+      .querySelector('.route-point-row[data-point-index="0"]')
+      ?.classList.contains('is-highlighted'),
+  }));
+  expect(afterDrag.count).toBe(40);
+  expect(afterDrag.scrollTop).toBeCloseTo(scrollAtBottom, 0);
+  expect(afterDrag.highlighted).toBe(false);
+
+  // 6. Reverse mode preserves canonical data-point-index scrolling.
+  await page.getByTestId('seg-route-reverse').getByRole('button', { name: 'Reverse' }).click();
+  await page.evaluate(() => {
+    const list = document.querySelector('[data-testid="route-points-list"]');
+    if (list) list.scrollTop = list.scrollHeight;
+  });
+  const revDot28 = await projectAnchor(28, true);
+  expect(revDot28).not.toBeNull();
+  if (revDot28) {
+    await page.mouse.click(revDot28.x, revDot28.y);
+  }
+  const revRow28 = page.locator('.route-point-row[data-point-index="28"]');
+  await expect(revRow28).toHaveAttribute('data-testid', 'route-point-11');
+  await expect(revRow28).toHaveClass(/is-focused/);
+  await expect(revRow28).toHaveClass(/is-highlighted/);
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const list = document.querySelector('[data-testid="route-points-list"]');
+        const row = document.querySelector('.route-point-row[data-point-index="28"]');
+        if (!list || !row) return false;
+        const lr = list.getBoundingClientRect();
+        const rr = row.getBoundingClientRect();
+        const innerTop = lr.top + list.clientTop;
+        const innerBottom = innerTop + list.clientHeight;
+        return rr.top >= innerTop - 1 && rr.bottom <= innerBottom + 1;
+      }),
+    )
+    .toBe(true);
+
+  // 7. Tablet-desktop breakpoint (940x800): no overlap with elevation profile.
+  await page.setViewportSize({ width: 940, height: 800 });
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const stage = document.querySelector('.routes-stage')?.getBoundingClientRect();
+        const builder = document.querySelector('.routes-float-builder')?.getBoundingClientRect();
+        const profile = document.querySelector('.routes-float-profile')?.getBoundingClientRect();
+        return Boolean(
+          stage &&
+            builder &&
+            profile &&
+            builder.right < profile.left &&
+            builder.bottom <= stage.bottom - 10,
+        );
+      }),
+    )
+    .toBe(true);
+
+  // 8. Mobile (<=900px) bottom-sheet keeps its existing 150px max-height cap untouched.
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect
+    .poll(async () =>
+      page.evaluate(() => {
+        const list = document.querySelector('[data-testid="route-points-list"]');
+        return list ? Number.parseFloat(getComputedStyle(list).maxHeight) : -1;
+      }),
+    )
+    .toBe(150);
+
+  expect(errors).toEqual([]);
+});

@@ -663,6 +663,20 @@ gtb-floating-card.routes-float-builder > .glass-card > .glass-card-body {
 
 .route-point-row.is-focused {
   background: var(--sky-subtle);
+  box-shadow: inset 2px 0 0 var(--sky);
+}
+
+.route-point-row.is-highlighted {
+  animation: route-point-flash 0.9s var(--ease-out);
+}
+
+@keyframes route-point-flash {
+  0% {
+    background: rgba(56, 189, 248, 0.28);
+  }
+  100% {
+    background: var(--sky-subtle);
+  }
 }
 
 .route-point-focus {
@@ -819,6 +833,47 @@ gtb-floating-card.routes-float-saved > .glass-card > .glass-card-body {
 }
 
 @media (min-width: 901px) {
+  gtb-floating-card.routes-float-builder > .glass-card {
+    overflow: hidden;
+  }
+
+  gtb-floating-card.routes-float-builder:not(.is-collapsed) > .glass-card > .glass-card-body {
+    display: flex;
+    flex-direction: column;
+    flex: 0 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+  }
+
+  gtb-floating-card.routes-float-builder
+    > .glass-card
+    > .glass-card-body
+    > :not(.route-points-section) {
+    flex: 0 0 auto;
+  }
+
+  .route-points-section {
+    display: flex;
+    flex-direction: column;
+    flex: 0 1 auto;
+    min-height: 0;
+  }
+
+  .route-points-head {
+    flex: 0 0 auto;
+  }
+
+  .route-points-list {
+    flex: 0 1 auto;
+    min-height: 0;
+    max-height: none;
+    align-content: start;
+  }
+
+  .route-points-list:has(> .route-point-row:nth-child(5)) {
+    min-height: 140px;
+  }
+
   .routes-map-frame:has(.routes-float-profile) .map-attribution {
     left: auto;
     right: 12px;
@@ -1656,6 +1711,7 @@ gtb-floating-card.routes-float-saved > .glass-card > .glass-card-body {
     width: 280px;
     top: 12px;
     left: 12px;
+    max-height: calc(100% - 24px);
   }
 
   .routes-map-tools {
@@ -2062,6 +2118,10 @@ gtb-floating-card.routes-float-saved > .glass-card > .glass-card-body {
   }
 
   .routes-tool-btn.is-loading .routes-tool-icon {
+    animation: none;
+  }
+
+  .route-point-row.is-highlighted {
     animation: none;
   }
 }

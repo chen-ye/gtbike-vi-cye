@@ -7,6 +7,7 @@ import {
   landmarkCategoryLabel,
   lngLatToGame,
   normalizeLandmarkScreenshotUrl,
+  prefersReducedMotion,
 } from './map-common.js';
 import { landmarkIconId, renderPoiIconSvg } from './map-icons.js';
 import { formatRoutesHash, parseRoutesHashParams } from './map-url-state.js';
@@ -107,6 +108,7 @@ export { gameToLngLat, lngLatToGame };
 const DELETE_CONFIRM_TIMEOUT_MS = 8000;
 const FEEDBACK_DISMISS_TIMEOUT_MS = 4500;
 const ROUTE_POINTS_COLLAPSE_THRESHOLD = 10;
+const ROUTE_POINT_HIGHLIGHT_TIMEOUT_MS = 950;
 const URL_STATE_DEBOUNCE_MS = 200;
 const ROUTING_SNAP_DEBOUNCE_MS = 180;
 
@@ -241,6 +243,7 @@ export class GtbRoutesView extends LitElement {
     showAllRoutePoints: { state: true },
     routingOpen: { state: true },
     focusedAnchorIdx: { state: true },
+    highlightedAnchorIdx: { state: true },
     hoveredAnchorIdx: { state: true },
     hoverRouteSample: { state: true },
     roadsData: { state: true },
@@ -291,6 +294,9 @@ export class GtbRoutesView extends LitElement {
   #deleteTimer = null;
   /** @type {number | null} */
   #feedbackTimer = null;
+  /** @type {number | null} */
+  #highlightTimer = null;
+  #scrollPointSeq = 0;
   /** @type {number | null} */
   #mapSyncPollTimer = null;
   /** @type {number | null} */
@@ -376,6 +382,8 @@ export class GtbRoutesView extends LitElement {
     /** @type {number | null} */
     this.focusedAnchorIdx = null;
     /** @type {number | null} */
+    this.highlightedAnchorIdx = null;
+    /** @type {number | null} */
     this.hoveredAnchorIdx = null;
     /** @type {(RouteSample & { source: 'elevation' | 'map' }) | null} */
     this.hoverRouteSample = null;
@@ -435,8 +443,11 @@ export class GtbRoutesView extends LitElement {
       onAppendAnchor: (x, y) => this.#appendAnchor(x, y),
       onInsertAnchor: (idx, x, y) => this.#insertAnchor(idx, x, y),
       onMoveAnchor: (idx, x, y) => this.#updateAnchorPosition(idx, x, y),
-      onFocusAnchor: (idx) => {
+      onFocusAnchor: (idx, opts) => {
         this.focusedAnchorIdx = idx;
+        if (opts?.scrollToRow) {
+          this.#handleMapAnchorClickScroll(idx);
+        }
       },
       onHoverAnchor: (idx) => {
         this.hoveredAnchorIdx = idx;
@@ -598,6 +609,7 @@ export class GtbRoutesView extends LitElement {
     this.#clearUrlSyncTimer();
     this.#clearRoutingSnapTimer();
     this.#clearFeedbackTimer();
+    this.#clearHighlightTimer();
     this.#bindStore(null);
     this.#cancelInteraction();
     this.#disarmDelete();
@@ -675,6 +687,94 @@ export class GtbRoutesView extends LitElement {
     if (this.#feedbackTimer !== null) {
       window.clearTimeout(this.#feedbackTimer);
       this.#feedbackTimer = null;
+    }
+  }
+
+  #clearHighlightTimer() {
+    if (this.#highlightTimer !== null) {
+      window.clearTimeout(this.#highlightTimer);
+      this.#highlightTimer = null;
+    }
+  }
+
+  /** @param {number} idx */
+  #triggerRowHighlight(idx) {
+    this.#clearHighlightTimer();
+    this.highlightedAnchorIdx = idx;
+    this.#highlightTimer = window.setTimeout(() => {
+      this.#highlightTimer = null;
+      if (this.highlightedAnchorIdx === idx) {
+        this.highlightedAnchorIdx = null;
+      }
+    }, ROUTE_POINT_HIGHLIGHT_TIMEOUT_MS);
+  }
+
+  /** @param {number} idx */
+  #handleMapAnchorClickScroll(idx) {
+    if (this.viewMode !== 'edit' || this.builderCollapsed) return;
+    const totalPoints = this.#routeView.displayPoints.length;
+    const allPointsVisible =
+      totalPoints <= ROUTE_POINTS_COLLAPSE_THRESHOLD || this.showAllRoutePoints;
+    if (!allPointsVisible) return;
+    this.#triggerRowHighlight(idx);
+    const seq = ++this.#scrollPointSeq;
+    void this.updateComplete.then(() => {
+      window.requestAnimationFrame(() => {
+        if (
+          seq !== this.#scrollPointSeq ||
+          this.focusedAnchorIdx !== idx ||
+          this.viewMode !== 'edit' ||
+          this.builderCollapsed
+        ) {
+          return;
+        }
+        const curTotal = this.#routeView.displayPoints.length;
+        if (curTotal > ROUTE_POINTS_COLLAPSE_THRESHOLD && !this.showAllRoutePoints) return;
+        this.#scrollRoutePointRowIntoView(idx);
+      });
+    });
+  }
+
+  /** @param {number} idx */
+  #scrollRoutePointRowIntoView(idx) {
+    const list = this.querySelector('[data-testid="route-points-list"]');
+    if (!(list instanceof HTMLElement) || list.clientHeight <= 0) return;
+    const row = list.querySelector(`.route-point-row[data-point-index="${idx}"]`);
+    if (!(row instanceof HTMLElement)) return;
+    const listRect = list.getBoundingClientRect();
+    const rowRect = row.getBoundingClientRect();
+    if (listRect.height <= 0 || rowRect.height <= 0) return;
+    const behavior = prefersReducedMotion() ? 'auto' : 'smooth';
+    const innerTop = listRect.top + list.clientTop;
+    const innerBottom = innerTop + list.clientHeight;
+    let targetTop = list.scrollTop;
+    if (rowRect.top < innerTop) {
+      targetTop = Math.max(0, list.scrollTop + (rowRect.top - innerTop));
+    } else if (rowRect.bottom > innerBottom) {
+      targetTop = list.scrollTop + (rowRect.bottom - innerBottom);
+    }
+    const shift = targetTop - list.scrollTop;
+    if (shift !== 0) {
+      list.scrollTo({ top: targetTop, behavior });
+    }
+    const cardBody = list.closest('.glass-card-body');
+    if (cardBody instanceof HTMLElement && cardBody.scrollHeight > cardBody.clientHeight) {
+      const cbRect = cardBody.getBoundingClientRect();
+      const cbInnerTop = cbRect.top + cardBody.clientTop;
+      const cbInnerBottom = cbInnerTop + cardBody.clientHeight;
+      const projTop = rowRect.top - shift;
+      const projBottom = rowRect.bottom - shift;
+      if (projTop < cbInnerTop) {
+        cardBody.scrollTo({
+          top: Math.max(0, cardBody.scrollTop + (projTop - cbInnerTop)),
+          behavior,
+        });
+      } else if (projBottom > cbInnerBottom) {
+        cardBody.scrollTo({
+          top: cardBody.scrollTop + (projBottom - cbInnerBottom),
+          behavior,
+        });
+      }
     }
   }
 
@@ -1760,6 +1860,8 @@ export class GtbRoutesView extends LitElement {
     this.draftHistory = recordDraftEdit(this.draftHistory, this.draft, next, opts);
     this.#loadSeq += 1;
     this.feedback = null;
+    this.#clearHighlightTimer();
+    this.highlightedAnchorIdx = null;
     this.draft = next;
     return true;
   }
@@ -1828,6 +1930,8 @@ export class GtbRoutesView extends LitElement {
     this.#failedSnapKey = null;
     this.feedback = null;
     this.hoveredAnchorIdx = null;
+    this.#clearHighlightTimer();
+    this.highlightedAnchorIdx = null;
     this.hoverRouteSample = null;
     this.draftHistory = nextHistory;
     this.draft = targetDraft;
@@ -1883,6 +1987,8 @@ export class GtbRoutesView extends LitElement {
     this.snapping = false;
     this.feedback = null;
     this.focusedAnchorIdx = null;
+    this.#clearHighlightTimer();
+    this.highlightedAnchorIdx = null;
     this.hoveredAnchorIdx = null;
     this.hoverRouteSample = null;
     this.showAllRoutePoints = false;
@@ -2005,6 +2111,8 @@ export class GtbRoutesView extends LitElement {
     this.snapping = false;
     this.showAllRoutePoints = false;
     this.focusedAnchorIdx = null;
+    this.#clearHighlightTimer();
+    this.highlightedAnchorIdx = null;
     this.hoveredAnchorIdx = null;
     this.hoverRouteSample = null;
     this.draftHistory = EMPTY_DRAFT_HISTORY;
@@ -2481,6 +2589,7 @@ export class GtbRoutesView extends LitElement {
 
             const { point: a, canonicalIndex: idx, displayIndex: dispIdx, isStart, isEnd } = row;
             const isFocused = this.focusedAnchorIdx === idx;
+            const isHighlighted = this.highlightedAnchorIdx === idx;
             const dotCls = isStart ? 'is-start' : isEnd ? 'is-end' : '';
             const label =
               a.name?.trim() || (isStart ? 'Start' : isEnd ? 'Finish' : `Pt ${dispIdx + 1}`);
@@ -2497,8 +2606,9 @@ export class GtbRoutesView extends LitElement {
 
             return html`
               <div
-                class="route-point-row ${isFocused ? 'is-focused' : ''}"
+                class="route-point-row ${isFocused ? 'is-focused' : ''} ${isHighlighted ? 'is-highlighted' : ''}"
                 data-testid="route-point-${dispIdx}"
+                data-point-index=${idx}
               >
                 <button
                   type="button"
