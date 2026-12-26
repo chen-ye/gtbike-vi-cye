@@ -17,6 +17,7 @@ import {
   EMPTY_POINT_FC,
   INITIAL_CENTER,
   INITIAL_ZOOM,
+  MAP_FONT_BOLD,
   MAP_GLYPHS_URL,
   MAP_MAX_BOUNDS,
   buildLandmarkLayers,
@@ -36,6 +37,10 @@ import {
   prefersReducedMotion,
 } from './map-common.js';
 import {
+  DOWNHILL_ARROW_ICON_ID,
+  HAZARD_ICON_IDS,
+  hazardIconId,
+  registerBikeOverlayIcons,
   registerHighwayShieldIcons,
   registerMapPoiIcons,
   registerRouteArrowIcons,
@@ -51,7 +56,13 @@ import {
   startAnchorDrag,
   startLegShape,
 } from './route-interaction.js';
-import { buildRoadsGeoJson, surfaceClassByKey } from './route-model.js';
+import {
+  BIKE_COLORS,
+  buildBikeGeoJson,
+  buildHazardsGeoJson,
+  buildRoadsGeoJson,
+  surfaceClassByKey,
+} from './route-model.js';
 
 /**
  * @typedef {'maplibre' | 'webgl-error'} MapEngineState
@@ -62,12 +73,15 @@ import { buildRoadsGeoJson, surfaceClassByKey } from './route-model.js';
  * @typedef {import('./client.js').MapRoadsPayload} MapRoadsPayload
  * @typedef {import('./client.js').MapTileVersions} MapTileVersions
  * @typedef {import('./client.js').RoutePoint} RoutePoint
+ * @typedef {import('./client.js').RouteWarning} RouteWarning
  * @typedef {import('./client.js').UiSnapshot} UiSnapshot
  * @typedef {import('./route-interaction.js').MapInteraction} MapInteraction
+ * @typedef {import('./route-model.js').BikeGeoJson} BikeGeoJson
  * @typedef {import('./route-model.js').DisplayControlPoint} DisplayControlPoint
  * @typedef {import('./route-model.js').RouteView} RouteView
  * @typedef {import('./route-model.js').RouteViewMode} RouteViewMode
  * @typedef {import('./route-model.js').SurfaceClassKey} SurfaceClassKey
+ * @typedef {{ label: string; x: number; y: number; pinned: boolean }} HazardTooltipInfo
  */
 
 /**
@@ -107,6 +121,7 @@ import { buildRoadsGeoJson, surfaceClassByKey } from './route-model.js';
  *   getFocusedAnchorIdx: () => number | null;
  *   getHoveredAnchorIdx: () => number | null;
  *   getLandmarksVisible?: () => boolean;
+ *   getBikeVisible?: () => boolean;
  *   getInteraction: () => MapInteraction;
  *   setInteraction: (next: MapInteraction) => void;
  *   transitionInteraction: (next: MapInteraction) => void;
@@ -121,6 +136,8 @@ import { buildRoadsGeoJson, surfaceClassByKey } from './route-model.js';
  *   onHoverAnchor: (idx: number | null) => void;
  *   onSelectLandmark: (landmark: MapLandmark, point: { x: number; y: number }) => void;
  *   onDismissLandmark: () => void;
+ *   onHoverHazard?: (info: HazardTooltipInfo | null) => void;
+ *   onSelectHazard?: (info: HazardTooltipInfo) => void;
  *   onClearMarkersDirty: () => void;
  *   onAutoFrameLock: () => void;
  *   onUserPan?: () => void;
@@ -134,6 +151,90 @@ import { buildRoadsGeoJson, surfaceClassByKey } from './route-model.js';
 
 export const ANCHOR_CLUSTER_THRESHOLD = 12;
 const DOT_DRAG_THRESHOLD_PX = 4;
+
+export const BIKE_LAYER_IDS = Object.freeze([
+  'bike-lane-casing-left',
+  'bike-lane-casing-right',
+  'bike-paved-path',
+  'bike-unpaved-trail',
+  'bike-downhill-casing',
+  'bike-downhill-line',
+  'bike-downhill-arrows',
+  'bike-downhill-labels',
+]);
+
+export const HAZARD_LAYER_IDS = Object.freeze([
+  'hazard-stunt-jumps',
+  'hazard-drawbridges',
+  'hazard-derelict-spans',
+]);
+
+const HAZARD_INTERACTIVE_LAYERS = Object.freeze([
+  ...HAZARD_LAYER_IDS,
+  'route-warning-hazards-layer',
+]);
+
+/**
+ * Format a concise human-readable tooltip label for a road hazard badge.
+ * @param {string | undefined | null} kind
+ * @param {number | undefined | null} lengthM
+ * @param {string | undefined | null} [fallbackLabel]
+ * @returns {string}
+ */
+export function formatHazardTooltip(kind, lengthM, fallbackLabel) {
+  const len = typeof lengthM === 'number' && Number.isFinite(lengthM) && lengthM > 0 ? lengthM : 0;
+  const distSuffix =
+    len >= 1000 ? ` · ${(len / 1000).toFixed(1)} km` : len > 0 ? ` · ${Math.round(len)} m` : '';
+  if (kind === 'stunt_jump') return 'Stunt Jump';
+  if (kind === 'derelict_span' || kind === 'derelict_bridge_gap') {
+    return `Derelict Span${distSuffix}`;
+  }
+  if (kind === 'drawbridge') return `Drawbridge${distSuffix}`;
+  return typeof fallbackLabel === 'string' && fallbackLabel.trim()
+    ? fallbackLabel.trim()
+    : 'Hazard';
+}
+
+/**
+ * Map a `RouteWarning` kind to its MapLibre hazard badge sprite ID.
+ * @param {RouteWarning['kind']} kind
+ * @returns {string}
+ */
+function warningKindToHazardIconId(kind) {
+  if (kind === 'derelict_bridge_gap') return hazardIconId('derelict_span');
+  if (kind === 'drawbridge') return hazardIconId('drawbridge');
+  return hazardIconId('stunt_jump');
+}
+
+/**
+ * Build Point GeoJSON for active/draft route warning hazard badges (always visible at any zoom).
+ * @param {readonly RouteWarning[] | null | undefined} warnings
+ * @returns {GeoJSON.FeatureCollection<GeoJSON.Point>}
+ */
+export function buildRouteWarningHazardsGeoJson(warnings) {
+  if (!Array.isArray(warnings) || warnings.length === 0) return EMPTY_POINT_FC;
+  /** @type {Array<GeoJSON.Feature<GeoJSON.Point>>} */
+  const features = [];
+  for (const w of warnings) {
+    if (!w || !Number.isFinite(w.x) || !Number.isFinite(w.y)) continue;
+    const lenM =
+      Number.isFinite(w.start_m) && Number.isFinite(w.end_m) ? Math.max(0, w.end_m - w.start_m) : 0;
+    features.push({
+      type: 'Feature',
+      properties: {
+        kind: w.kind,
+        icon: warningKindToHazardIconId(w.kind),
+        length_m: lenM,
+        label: w.label || formatHazardTooltip(w.kind, lenM),
+      },
+      geometry: {
+        type: 'Point',
+        coordinates: gameToLngLat(w.x, w.y),
+      },
+    });
+  }
+  return features.length > 0 ? { type: 'FeatureCollection', features } : EMPTY_POINT_FC;
+}
 
 /** @type {GeoJSON.FeatureCollection<GeoJSON.MultiLineString>} */
 const EMPTY_MULTI_LINE_FC = { type: 'FeatureCollection', features: [] };
@@ -245,12 +346,16 @@ export function resolveTileUrl(theme, tileVersions) {
 /**
  * @param {'night' | 'day'} theme
  * @param {MapTileVersions | undefined} [tileVersions]
- * @param {{ landmarksVisible?: boolean }} [opts]
+ * @param {{ landmarksVisible?: boolean; bikeVisible?: boolean }} [opts]
  * @returns {import('maplibre-gl').StyleSpecification}
  */
 export function buildMapStyle(theme, tileVersions, opts = {}) {
   const isDay = theme === 'day';
   const landmarksVisible = Boolean(opts.landmarksVisible);
+  const bikeVisible = Boolean(opts.bikeVisible);
+  const bikeVisibility = bikeVisible ? 'visible' : 'none';
+  const bikePrimary = BIKE_COLORS[theme].primary;
+  const bikeDownhill = BIKE_COLORS[theme].downhill;
   return {
     version: 8,
     glyphs: MAP_GLYPHS_URL,
@@ -265,6 +370,22 @@ export function buildMapStyle(theme, tileVersions, opts = {}) {
       'road-graph-overlay': {
         type: 'geojson',
         data: EMPTY_MULTI_LINE_FC,
+      },
+      'bike-infra-lines': {
+        type: 'geojson',
+        data: EMPTY_LINE_FC,
+      },
+      'bike-downhill-lines': {
+        type: 'geojson',
+        data: EMPTY_LINE_FC,
+      },
+      'road-hazards': {
+        type: 'geojson',
+        data: EMPTY_POINT_FC,
+      },
+      'route-warning-hazards': {
+        type: 'geojson',
+        data: EMPTY_POINT_FC,
       },
       'region-labels': {
         type: 'geojson',
@@ -341,8 +462,203 @@ export function buildMapStyle(theme, tileVersions, opts = {}) {
         }),
       })),
       ...buildRegionSymbolLayers(theme),
+      {
+        id: 'bike-lane-casing-left',
+        type: 'line',
+        source: 'bike-infra-lines',
+        filter: ['==', ['get', 'kind'], 'bike_lane'],
+        layout: {
+          visibility: bikeVisibility,
+          'line-cap': 'round',
+          'line-join': 'round',
+        },
+        paint: {
+          'line-color': bikePrimary,
+          'line-opacity': isDay ? 0.92 : 0.9,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 9, 1.5, 13, 2.0, 15.5, 2.5],
+          'line-offset': ['interpolate', ['linear'], ['zoom'], 9, 2.5, 13, 3.5, 15.5, 4.5],
+        },
+      },
+      {
+        id: 'bike-lane-casing-right',
+        type: 'line',
+        source: 'bike-infra-lines',
+        filter: ['==', ['get', 'kind'], 'bike_lane'],
+        layout: {
+          visibility: bikeVisibility,
+          'line-cap': 'round',
+          'line-join': 'round',
+        },
+        paint: {
+          'line-color': bikePrimary,
+          'line-opacity': isDay ? 0.92 : 0.9,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 9, 1.5, 13, 2.0, 15.5, 2.5],
+          'line-offset': ['interpolate', ['linear'], ['zoom'], 9, -2.5, 13, -3.5, 15.5, -4.5],
+        },
+      },
+      {
+        id: 'bike-paved-path',
+        type: 'line',
+        source: 'bike-infra-lines',
+        filter: ['==', ['get', 'kind'], 'paved_path'],
+        layout: {
+          visibility: bikeVisibility,
+          'line-cap': 'round',
+          'line-join': 'round',
+        },
+        paint: {
+          'line-color': bikePrimary,
+          'line-opacity': isDay ? 0.92 : 0.9,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 9, 1.9, 13, 2.6, 15.5, 3.4],
+        },
+      },
+      {
+        id: 'bike-unpaved-trail',
+        type: 'line',
+        source: 'bike-infra-lines',
+        filter: ['==', ['get', 'kind'], 'unpaved_trail'],
+        layout: {
+          visibility: bikeVisibility,
+          'line-cap': 'butt',
+          'line-join': 'round',
+        },
+        paint: {
+          'line-color': bikePrimary,
+          'line-opacity': isDay ? 0.92 : 0.9,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 9, 1.8, 13, 2.5, 15.5, 3.2],
+          'line-dasharray': [2, 2],
+        },
+      },
+      {
+        id: 'bike-downhill-casing',
+        type: 'line',
+        source: 'bike-downhill-lines',
+        layout: {
+          visibility: bikeVisibility,
+          'line-cap': 'round',
+          'line-join': 'round',
+        },
+        paint: {
+          'line-color': isDay ? 'rgba(248, 246, 240, 0.72)' : 'rgba(10, 14, 20, 0.72)',
+          'line-opacity': 0.9,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 9, 4.0, 13, 5.2, 15.5, 6.4],
+        },
+      },
+      {
+        id: 'bike-downhill-line',
+        type: 'line',
+        source: 'bike-downhill-lines',
+        layout: {
+          visibility: bikeVisibility,
+          'line-cap': 'round',
+          'line-join': 'round',
+        },
+        paint: {
+          'line-color': bikeDownhill,
+          'line-opacity': 0.92,
+          'line-width': ['interpolate', ['linear'], ['zoom'], 9, 2.4, 13, 3.2, 15.5, 4.0],
+        },
+      },
+      {
+        id: 'bike-downhill-arrows',
+        type: 'symbol',
+        source: 'bike-downhill-lines',
+        minzoom: 10,
+        layout: {
+          visibility: bikeVisibility,
+          'symbol-placement': 'line',
+          'symbol-spacing': 56,
+          'icon-image': DOWNHILL_ARROW_ICON_ID,
+          'icon-size': ['interpolate', ['linear'], ['zoom'], 10, 0.72, 13, 0.92, 15.5, 1.08],
+          'icon-rotation-alignment': 'map',
+          'icon-pitch-alignment': 'map',
+          'icon-keep-upright': false,
+          'icon-allow-overlap': false,
+          'icon-ignore-placement': true,
+        },
+        paint: {
+          'icon-color': isDay ? '#ecfdf5' : '#052e16',
+          'icon-opacity': 0.96,
+        },
+      },
+      {
+        id: 'bike-downhill-labels',
+        type: 'symbol',
+        source: 'bike-downhill-lines',
+        minzoom: 13,
+        layout: {
+          visibility: bikeVisibility,
+          'symbol-placement': 'line-center',
+          'text-field': [
+            'case',
+            ['>', ['abs', ['get', 'drop_m']], 0],
+            [
+              'concat',
+              ['get', 'label'],
+              ' · -',
+              ['to-string', ['round', ['abs', ['get', 'drop_m']]]],
+              ' m',
+            ],
+            ['get', 'label'],
+          ],
+          'text-font': [MAP_FONT_BOLD],
+          'text-size': 11,
+          'text-max-angle': 60,
+          'text-rotation-alignment': 'viewport',
+          'text-optional': true,
+          'text-padding': 4,
+          'text-offset': [0, -1.2],
+        },
+        paint: {
+          'text-color': isDay ? '#064e3b' : '#bbf7d0',
+          'text-halo-color': isDay ? 'rgba(248, 246, 240, 0.95)' : 'rgba(10, 14, 20, 0.95)',
+          'text-halo-width': 1.6,
+        },
+      },
       buildShieldSymbolLayer(theme),
       ...buildLandmarkLayers(theme, { visible: landmarksVisible }),
+      {
+        id: 'hazard-stunt-jumps',
+        type: 'symbol',
+        source: 'road-hazards',
+        minzoom: 11.5,
+        filter: ['==', ['get', 'kind'], 'stunt_jump'],
+        layout: {
+          visibility: bikeVisibility,
+          'icon-image': HAZARD_ICON_IDS.stunt_jump,
+          'icon-size': ['interpolate', ['linear'], ['zoom'], 11.5, 0.68, 13.5, 0.85, 15.5, 1.0],
+          'icon-padding': 2,
+          'icon-allow-overlap': false,
+        },
+      },
+      {
+        id: 'hazard-drawbridges',
+        type: 'symbol',
+        source: 'road-hazards',
+        minzoom: 11.5,
+        filter: ['all', ['==', ['get', 'kind'], 'drawbridge'], ['==', ['get', 'major'], true]],
+        layout: {
+          visibility: bikeVisibility,
+          'icon-image': HAZARD_ICON_IDS.drawbridge,
+          'icon-size': ['interpolate', ['linear'], ['zoom'], 11.5, 0.72, 13.5, 0.88, 15.5, 1.02],
+          'icon-padding': 2,
+          'icon-allow-overlap': false,
+        },
+      },
+      {
+        id: 'hazard-derelict-spans',
+        type: 'symbol',
+        source: 'road-hazards',
+        minzoom: 10.5,
+        filter: ['all', ['==', ['get', 'kind'], 'derelict_span'], ['==', ['get', 'major'], true]],
+        layout: {
+          visibility: bikeVisibility,
+          'icon-image': HAZARD_ICON_IDS.derelict_span,
+          'icon-size': ['interpolate', ['linear'], ['zoom'], 10.5, 0.72, 13, 0.9, 15.5, 1.05],
+          'icon-padding': 2,
+          'icon-allow-overlap': false,
+        },
+      },
       {
         id: 'active-route-casing',
         type: 'line',
@@ -468,6 +784,46 @@ export function buildMapStyle(theme, tileVersions, opts = {}) {
         },
       },
       {
+        id: 'route-warning-hazards-halo',
+        type: 'circle',
+        source: 'route-warning-hazards',
+        paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 8, 12, 13, 15],
+          'circle-color': [
+            'match',
+            ['get', 'kind'],
+            'derelict_bridge_gap',
+            '#ef4444',
+            'drawbridge',
+            '#f59e0b',
+            '#f97316',
+          ],
+          'circle-opacity': 0.24,
+          'circle-stroke-width': 2,
+          'circle-stroke-color': [
+            'match',
+            ['get', 'kind'],
+            'derelict_bridge_gap',
+            '#ef4444',
+            'drawbridge',
+            '#f59e0b',
+            '#f97316',
+          ],
+          'circle-stroke-opacity': 0.9,
+        },
+      },
+      {
+        id: 'route-warning-hazards-layer',
+        type: 'symbol',
+        source: 'route-warning-hazards',
+        layout: {
+          'icon-image': ['get', 'icon'],
+          'icon-size': ['interpolate', ['linear'], ['zoom'], 8, 0.78, 12, 0.95, 15, 1.08],
+          'icon-allow-overlap': true,
+          'icon-ignore-placement': true,
+        },
+      },
+      {
         id: 'route-anchors-dots-layer',
         type: 'circle',
         source: 'route-anchors-dots',
@@ -550,6 +906,14 @@ export class RoutesMapLibreController {
   #roadsGeoJson = null;
   /** @type {MapRoadsPayload | null} */
   #roadsGeoJsonSource = null;
+  /** @type {BikeGeoJson | null} */
+  #bikeGeoJson = null;
+  /** @type {MapRoadsPayload | null} */
+  #bikeGeoJsonSource = null;
+  /** @type {GeoJSON.FeatureCollection<GeoJSON.Point> | null} */
+  #hazardsGeoJson = null;
+  /** @type {MapRoadsPayload | null} */
+  #hazardsGeoJsonSource = null;
   /** @type {GeoJSON.FeatureCollection<GeoJSON.Point>} */
   #regionsGeoJson = EMPTY_POINT_FC;
   /** @type {MapRegionGroup[] | null} */
@@ -620,6 +984,7 @@ export class RoutesMapLibreController {
         container,
         style: buildMapStyle(theme, tileVersions, {
           landmarksVisible: this.#cb.getLandmarksVisible?.() ?? false,
+          bikeVisible: this.#cb.getBikeVisible?.() ?? false,
         }),
         center: initialCam ? gameToLngLat(initialCam.x, initialCam.y) : INITIAL_CENTER,
         zoom: initialCam ? initialCam.z : INITIAL_ZOOM,
@@ -636,6 +1001,7 @@ export class RoutesMapLibreController {
         this.#landmarksAllowOverlap = false;
         registerMapPoiIcons(map);
         registerRouteArrowIcons(map);
+        registerBikeOverlayIcons(map);
         registerHighwayShieldIcons(map, this.#cb.getTheme());
         this.#syncLandmarksOverlap(map);
         this.#cb.onStyleLoaded();
@@ -648,6 +1014,7 @@ export class RoutesMapLibreController {
       map.on('dragstart', (ev) => {
         this.#cb.onAutoFrameLock();
         this.#cb.onDismissLandmark();
+        this.#cb.onHoverHazard?.(null);
         if (ev?.originalEvent && !this.#programmaticMove) {
           this.#cb.onUserPan?.();
         }
@@ -657,6 +1024,7 @@ export class RoutesMapLibreController {
         if (ev?.originalEvent) {
           this.#cb.onAutoFrameLock();
           this.#cb.onDismissLandmark();
+          this.#cb.onHoverHazard?.(null);
         }
       });
 
@@ -719,8 +1087,64 @@ export class RoutesMapLibreController {
     );
   }
 
+  /**
+   * @param {import('maplibre-gl').Map} map
+   * @param {import('maplibre-gl').PointLike} point
+   */
+  #hasHazardHit(map, point) {
+    const layers = HAZARD_INTERACTIVE_LAYERS.filter((id) => Boolean(map.getLayer(id)));
+    return layers.length > 0 && map.queryRenderedFeatures(point, { layers }).length > 0;
+  }
+
   /** @param {import('maplibre-gl').Map} map */
   #bindRouteInteractionHandlers(map) {
+    for (const hazardLayerId of HAZARD_INTERACTIVE_LAYERS) {
+      map.on('mousemove', hazardLayerId, (ev) => {
+        const feat = ev.features?.[0];
+        const props = feat?.properties;
+        if (!props) return;
+        if (this.#cb.getInteraction().kind !== 'shaping-leg') {
+          map.getCanvas().style.cursor = 'pointer';
+        }
+        const label = formatHazardTooltip(
+          typeof props.kind === 'string' ? props.kind : '',
+          typeof props.length_m === 'number' ? props.length_m : Number(props.length_m ?? 0),
+          typeof props.label === 'string' ? props.label : '',
+        );
+        this.#cb.onHoverHazard?.({
+          label,
+          x: ev.point.x,
+          y: ev.point.y,
+          pinned: false,
+        });
+      });
+
+      map.on('mouseleave', hazardLayerId, () => {
+        if (this.#cb.getInteraction().kind !== 'shaping-leg') {
+          map.getCanvas().style.cursor = '';
+        }
+        this.#cb.onHoverHazard?.(null);
+      });
+
+      map.on('click', hazardLayerId, (ev) => {
+        const feat = ev.features?.[0];
+        const props = feat?.properties;
+        if (!props) return;
+        ev.originalEvent?.stopPropagation();
+        const label = formatHazardTooltip(
+          typeof props.kind === 'string' ? props.kind : '',
+          typeof props.length_m === 'number' ? props.length_m : Number(props.length_m ?? 0),
+          typeof props.label === 'string' ? props.label : '',
+        );
+        this.#cb.onSelectHazard?.({
+          label,
+          x: ev.point.x,
+          y: ev.point.y,
+          pinned: true,
+        });
+      });
+    }
+
     map.on('mouseenter', 'landmarks-layer', () => {
       if (this.#cb.getInteraction().kind !== 'shaping-leg') {
         map.getCanvas().style.cursor = 'pointer';
@@ -761,6 +1185,7 @@ export class RoutesMapLibreController {
         (ev.originalEvent?.target instanceof Element &&
           ev.originalEvent.target.closest('.map-anchor-pin')) ||
         this.#hasLandmarkHit(map, ev.point) ||
+        this.#hasHazardHit(map, ev.point) ||
         (map.getLayer('route-anchors-dots-layer') &&
           map.queryRenderedFeatures(ev.point, { layers: ['route-anchors-dots-layer'] }).length > 0)
       ) {
@@ -787,7 +1212,8 @@ export class RoutesMapLibreController {
       if (
         this.#cb.getViewMode() !== 'view' ||
         !canShowLineHover(this.#cb.getInteraction()) ||
-        this.#hasLandmarkHit(map, ev.point)
+        this.#hasLandmarkHit(map, ev.point) ||
+        this.#hasHazardHit(map, ev.point)
       ) {
         this.#cb.onRouteHoverPoint?.(null, null);
         return;
@@ -809,6 +1235,7 @@ export class RoutesMapLibreController {
         (ev.originalEvent.target instanceof Element &&
           ev.originalEvent.target.closest('.map-anchor-pin')) ||
         this.#hasLandmarkHit(map, ev.point) ||
+        this.#hasHazardHit(map, ev.point) ||
         (map.getLayer('route-anchors-dots-layer') &&
           map.queryRenderedFeatures(ev.point, { layers: ['route-anchors-dots-layer'] }).length > 0)
       ) {
@@ -1006,6 +1433,7 @@ export class RoutesMapLibreController {
         this.#cb.getControlPointCount() < 2 ||
         (orig.target instanceof Element && orig.target.closest('.map-anchor-pin')) ||
         this.#hasLandmarkHit(map, ev.point) ||
+        this.#hasHazardHit(map, ev.point) ||
         (map.getLayer('route-anchors-dots-layer') &&
           map.queryRenderedFeatures(ev.point, { layers: ['route-anchors-dots-layer'] }).length > 0)
       ) {
@@ -1077,10 +1505,11 @@ export class RoutesMapLibreController {
     });
 
     map.on('click', (ev) => {
-      if (this.#hasLandmarkHit(map, ev.point)) {
+      if (this.#hasLandmarkHit(map, ev.point) || this.#hasHazardHit(map, ev.point)) {
         return;
       }
       this.#cb.onDismissLandmark();
+      this.#cb.onHoverHazard?.(null);
       if (this.#cb.getViewMode() !== 'edit') return;
       const now = Date.now();
       const cooled = expireCooldown(this.#cb.getInteraction(), now);
@@ -1154,6 +1583,7 @@ export class RoutesMapLibreController {
     this.#map.setStyle(
       buildMapStyle(theme, tileVersions, {
         landmarksVisible: this.#cb.getLandmarksVisible?.() ?? false,
+        bikeVisible: this.#cb.getBikeVisible?.() ?? false,
       }),
     );
   }
@@ -1266,6 +1696,115 @@ export class RoutesMapLibreController {
       this.#roadsGeoJson = buildRoadsGeoJson(roadsData, gameToLngLat);
     }
     return this.#roadsGeoJson;
+  }
+
+  /** @param {MapRoadsPayload | null} roadsData */
+  #getBikeGeoJson(roadsData) {
+    if (!roadsData) {
+      this.#bikeGeoJson = null;
+      this.#bikeGeoJsonSource = null;
+      return { lines: EMPTY_LINE_FC, downhill: EMPTY_LINE_FC };
+    }
+    if (this.#bikeGeoJsonSource !== roadsData || !this.#bikeGeoJson) {
+      this.#bikeGeoJsonSource = roadsData;
+      this.#bikeGeoJson = buildBikeGeoJson(roadsData, gameToLngLat);
+    }
+    return this.#bikeGeoJson;
+  }
+
+  /** @param {MapRoadsPayload | null} roadsData */
+  #getHazardsGeoJson(roadsData) {
+    if (!roadsData) {
+      this.#hazardsGeoJson = null;
+      this.#hazardsGeoJsonSource = null;
+      return EMPTY_POINT_FC;
+    }
+    if (this.#hazardsGeoJsonSource !== roadsData || !this.#hazardsGeoJson) {
+      this.#hazardsGeoJsonSource = roadsData;
+      this.#hazardsGeoJson = buildHazardsGeoJson(roadsData, gameToLngLat);
+    }
+    return this.#hazardsGeoJson;
+  }
+
+  /**
+   * @param {boolean} showBike
+   * @param {MapRoadsPayload | null} roadsData
+   * @param {'night' | 'day'} theme
+   */
+  syncBikeOverlay(showBike, roadsData, theme) {
+    if (!this.#map || !this.#styleReady) return;
+    const isDay = theme === 'day';
+    const visible = Boolean(showBike && roadsData);
+    const bikeData = visible ? this.#getBikeGeoJson(roadsData) : null;
+    const hazardsData = visible ? this.#getHazardsGeoJson(roadsData) : EMPTY_POINT_FC;
+    const infraSrc = this.#map.getSource('bike-infra-lines');
+    if (infraSrc && 'setData' in infraSrc && typeof infraSrc.setData === 'function') {
+      infraSrc.setData(bikeData ? bikeData.lines : EMPTY_LINE_FC);
+    }
+    const dhSrc = this.#map.getSource('bike-downhill-lines');
+    if (dhSrc && 'setData' in dhSrc && typeof dhSrc.setData === 'function') {
+      dhSrc.setData(bikeData ? bikeData.downhill : EMPTY_LINE_FC);
+    }
+    const hazSrc = this.#map.getSource('road-hazards');
+    if (hazSrc && 'setData' in hazSrc && typeof hazSrc.setData === 'function') {
+      hazSrc.setData(hazardsData);
+    }
+    const vis = visible ? 'visible' : 'none';
+    for (const layerId of [...BIKE_LAYER_IDS, ...HAZARD_LAYER_IDS]) {
+      if (this.#map.getLayer(layerId)) {
+        this.#map.setLayoutProperty(layerId, 'visibility', vis);
+      }
+    }
+    const primary = BIKE_COLORS[theme].primary;
+    const downhill = BIKE_COLORS[theme].downhill;
+    for (const id of [
+      'bike-lane-casing-left',
+      'bike-lane-casing-right',
+      'bike-paved-path',
+      'bike-unpaved-trail',
+    ]) {
+      if (this.#map.getLayer(id)) {
+        this.#map.setPaintProperty(id, 'line-color', primary);
+      }
+    }
+    if (this.#map.getLayer('bike-downhill-line')) {
+      this.#map.setPaintProperty('bike-downhill-line', 'line-color', downhill);
+    }
+    if (this.#map.getLayer('bike-downhill-casing')) {
+      this.#map.setPaintProperty(
+        'bike-downhill-casing',
+        'line-color',
+        isDay ? 'rgba(248, 246, 240, 0.72)' : 'rgba(10, 14, 20, 0.72)',
+      );
+    }
+    if (this.#map.getLayer('bike-downhill-arrows')) {
+      this.#map.setPaintProperty(
+        'bike-downhill-arrows',
+        'icon-color',
+        isDay ? '#ecfdf5' : '#052e16',
+      );
+    }
+    if (this.#map.getLayer('bike-downhill-labels')) {
+      this.#map.setPaintProperty(
+        'bike-downhill-labels',
+        'text-color',
+        isDay ? '#064e3b' : '#bbf7d0',
+      );
+      this.#map.setPaintProperty(
+        'bike-downhill-labels',
+        'text-halo-color',
+        isDay ? 'rgba(248, 246, 240, 0.95)' : 'rgba(10, 14, 20, 0.95)',
+      );
+    }
+  }
+
+  /** @param {readonly RouteWarning[] | null | undefined} warnings */
+  syncRouteWarningHazards(warnings) {
+    if (!this.#map || !this.#styleReady) return;
+    const src = this.#map.getSource('route-warning-hazards');
+    if (src && 'setData' in src && typeof src.setData === 'function') {
+      src.setData(buildRouteWarningHazardsGeoJson(warnings));
+    }
   }
 
   /**

@@ -32,3 +32,22 @@ export function renderArrowDownIcon() {
     </svg>
   `;
 }
+
+export function renderLayersIcon() {
+  return svg`
+    <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M12 3 2.5 8 12 13l9.5-5L12 3Z" />
+      <path d="M2.5 12.5 12 17.5l9.5-5" />
+      <path d="M2.5 17 12 22l9.5-5" />
+    </svg>
+  `;
+}
+
+export function renderWarningIcon() {
+  return svg`
+    <svg class="gtb-icon-warning" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M8 2.2 14.3 13.4H1.7L8 2.2Z" />
+      <path d="M8 6.1v3.2M8 11.4v.1" />
+    </svg>
+  `;
+}

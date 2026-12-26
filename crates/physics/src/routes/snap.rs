@@ -8,9 +8,10 @@ use super::geometry::{
 use super::graph::RoadGraph;
 use super::types::{
     edge_key, grid_cell, EdgeProjection, EdgeSnapCandidate, OnewayDir, RoadClass, RoutingOptions,
-    SnapCandidate, SurfacePreference, UndirectedEdge, CELL_SIZE_M, LONG_EDGE_BOTH_ENDPOINTS_M,
-    SERVICE_ALLEY_BIAS_M, SERVICE_ALLEY_NEARBY_NON_ALLEY_M, SNAP_CANDIDATE_WINDOW_M,
-    SNAP_MAX_DIST_M, UTURN_DOT_THRESHOLD,
+    SnapCandidate, SurfacePreference, UndirectedEdge, CELL_SIZE_M, DERELICT_NEARBY_INTACT_M,
+    DERELICT_SNAP_BIAS_M, LONG_EDGE_BOTH_ENDPOINTS_M, SERVICE_ALLEY_BIAS_M,
+    SERVICE_ALLEY_NEARBY_NON_ALLEY_M, SNAP_CANDIDATE_WINDOW_M, SNAP_MAX_DIST_M,
+    UTURN_DOT_THRESHOLD,
 };
 
 impl RoadGraph {
@@ -250,12 +251,17 @@ impl RoadGraph {
             !self.valid_edges[edge_idx as usize].is_service_or_alley
                 && proj.d_2d <= best_d_edge + SERVICE_ALLEY_NEARBY_NON_ALLEY_M as f64
         });
+        let has_nearby_intact = projected.iter().any(|&(edge_idx, proj)| {
+            let e = self.valid_edges[edge_idx as usize];
+            !self.is_derelict_span(e.u, e.v) && proj.d_2d <= best_d_edge + DERELICT_NEARBY_INTACT_M
+        });
 
         #[derive(Clone, Copy)]
         struct ScoredEdgeCandidate {
             cand: EdgeSnapCandidate,
             oneway_dir_vec: Option<(f32, f32)>,
             road_class: RoadClass,
+            is_derelict: bool,
         }
 
         let mut list: Vec<ScoredEdgeCandidate> = Vec::new();
@@ -266,7 +272,8 @@ impl RoadGraph {
             let edge = self.valid_edges[edge_idx as usize];
             let road_class = self.edge_class_typed(edge.u, edge.v);
             let is_dirt = road_class == RoadClass::Dirt;
-            let bias_m = if !is_dirt
+            let is_derelict = self.is_derelict_span(edge.u, edge.v);
+            let mut bias_m = if !is_dirt
                 && edge.is_service_or_alley
                 && has_nearby_non_alley
                 && opts.alley_penalty > 1.0
@@ -275,6 +282,9 @@ impl RoadGraph {
             } else {
                 0.0
             };
+            if opts.avoid_stunt_jumps && is_derelict && has_nearby_intact {
+                bias_m += DERELICT_SNAP_BIAS_M;
+            }
             list.push(ScoredEdgeCandidate {
                 cand: EdgeSnapCandidate {
                     edge_id: Some(edge_idx as usize),
@@ -288,6 +298,7 @@ impl RoadGraph {
                 },
                 oneway_dir_vec: self.oneway_dir_vec(edge),
                 road_class,
+                is_derelict,
             });
         }
 
@@ -351,6 +362,9 @@ impl RoadGraph {
                 preserve_matching(&mut deduped, |c| {
                     c.road_class != RoadClass::Highway && c.road_class != RoadClass::Rail
                 });
+            }
+            if opts.avoid_stunt_jumps {
+                preserve_matching(&mut deduped, |c| !c.is_derelict);
             }
         }
 

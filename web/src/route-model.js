@@ -3,15 +3,35 @@
  * sources of truth (`RouteDraft`) from derived projections (`DerivedSnap`, `RouteView`).
  */
 
+import { gameToLngLat } from './map-common.js';
+
 /**
+ * @typedef {import('./client.js').MapConfig} MapConfig
  * @typedef {import('./client.js').RouteDefinition} RouteDefinition
+ * @typedef {import('./client.js').RouteDetailResponse} RouteDetailResponse
  * @typedef {import('./client.js').RoutePoint} RoutePoint
  * @typedef {import('./client.js').RouteSurface} RouteSurface
+ * @typedef {import('./client.js').RouteWarning} RouteWarning
  * @typedef {import('./client.js').RoutingOptions} RoutingOptions
  * @typedef {import('./client.js').SnappedRoute} SnappedRoute
  * @typedef {import('./client.js').SurfacePreference} SurfacePreference
  * @typedef {import('./client.js').SurfaceSpan} SurfaceSpan
  * @typedef {import('./client.js').MapRoadsPayload} MapRoadsPayload
+ */
+
+/**
+ * @typedef {'bike_lane' | 'paved_path' | 'unpaved_trail'} BikeInfraKind
+ */
+
+/**
+ * @typedef {'derelict_span' | 'drawbridge' | 'stunt_jump'} HazardKind
+ */
+
+/**
+ * @typedef {{
+ *   lines: GeoJSON.FeatureCollection<GeoJSON.LineString>;
+ *   downhill: GeoJSON.FeatureCollection<GeoJSON.LineString>;
+ * }} BikeGeoJson
  */
 
 /**
@@ -127,11 +147,29 @@
  *   retainedPriorSnap: boolean;
  *   anchorGeomOffsets: number[];
  *   unsnappedLegs: number[];
+ *   warnings: RouteWarning[];
  *   legMetrics: LegMetric[];
  * }} RouteView
  */
 
 export const DRAFT_STORAGE_KEY = 'gtbikevi.routeDraft.v1';
+
+/**
+ * Simplified green-only cycling overlay palette for Night and Day basemaps.
+ */
+export const BIKE_COLORS = Object.freeze({
+  night: Object.freeze({
+    primary: '#22c55e',
+    downhill: '#4ade80',
+  }),
+  day: Object.freeze({
+    primary: '#15803d',
+    downhill: '#047857',
+  }),
+});
+
+export const DERELICT_MAJOR_MIN_M = 50;
+export const DRAWBRIDGE_MAJOR_MIN_M = 15;
 
 /** @type {readonly SurfaceClassMeta[]} */
 export const SURFACE_CLASSES = Object.freeze([
@@ -319,6 +357,186 @@ export function buildRoadsGeoJson(payload, worldToLngLat) {
   };
 }
 
+/**
+ * Resolve initial bike/MTB layer visibility from explicit URL state or local map metadata.
+ * @param {MapConfig | null | undefined} mapConfig
+ * @param {boolean | undefined} urlBike
+ * @returns {boolean}
+ */
+export function resolveBikeLayerDefault(mapConfig, urlBike) {
+  if (typeof urlBike === 'boolean') return urlBike;
+  return Boolean(mapConfig?.has_bike_meta);
+}
+
+/**
+ * Convert cycling infrastructure and downhill MTB routes from `/api/map/roads` into
+ * separate GeoJSON LineString FeatureCollections.
+ * @param {MapRoadsPayload | null | undefined} roadsPayload
+ * @param {(x: number, y: number) => [number, number]} [worldToLngLat]
+ * @returns {BikeGeoJson}
+ */
+export function buildBikeGeoJson(roadsPayload, worldToLngLat = gameToLngLat) {
+  const bike = roadsPayload?.bike;
+  /** @type {Array<GeoJSON.Feature<GeoJSON.LineString>>} */
+  const lineFeatures = [];
+  /** @type {Array<GeoJSON.Feature<GeoJSON.LineString>>} */
+  const downhillFeatures = [];
+
+  if (bike && typeof bike === 'object') {
+    /** @type {readonly BikeInfraKind[]} */
+    const kinds = ['bike_lane', 'paved_path', 'unpaved_trail'];
+    for (const kind of kinds) {
+      const rawLines = Array.isArray(bike[kind]) ? bike[kind] : [];
+      for (const poly of rawLines) {
+        if (!Array.isArray(poly) || poly.length < 2) continue;
+        /** @type {Array<[number, number]>} */
+        const coordinates = [];
+        for (const pt of poly) {
+          if (!Array.isArray(pt) || pt.length < 2) continue;
+          const x = pt[0];
+          const y = pt[1];
+          if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+          coordinates.push(worldToLngLat(x, y));
+        }
+        if (coordinates.length >= 2) {
+          lineFeatures.push({
+            type: 'Feature',
+            properties: { kind },
+            geometry: {
+              type: 'LineString',
+              coordinates,
+            },
+          });
+        }
+      }
+    }
+
+    const rawDownhill = Array.isArray(bike.downhill_routes) ? bike.downhill_routes : [];
+    for (const route of rawDownhill) {
+      if (!route || !Array.isArray(route.points) || route.points.length < 2) continue;
+      /** @type {Array<[number, number]>} */
+      const coordinates = [];
+      for (const pt of route.points) {
+        if (!Array.isArray(pt) || pt.length < 2) continue;
+        const x = pt[0];
+        const y = pt[1];
+        if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+        coordinates.push(worldToLngLat(x, y));
+      }
+      if (coordinates.length >= 2) {
+        downhillFeatures.push({
+          type: 'Feature',
+          properties: {
+            id: typeof route.id === 'string' ? route.id : '',
+            label: typeof route.label === 'string' ? route.label : 'Downhill Trail',
+            drop_m: Number.isFinite(route.drop_m) ? route.drop_m : 0,
+            length_m: Number.isFinite(route.length_m) ? route.length_m : 0,
+            avg_grade_pct: Number.isFinite(route.avg_grade_pct) ? route.avg_grade_pct : 0,
+          },
+          geometry: {
+            type: 'LineString',
+            coordinates,
+          },
+        });
+      }
+    }
+  }
+
+  return {
+    lines: {
+      type: 'FeatureCollection',
+      features: lineFeatures,
+    },
+    downhill: {
+      type: 'FeatureCollection',
+      features: downhillFeatures,
+    },
+  };
+}
+
+/**
+ * Convert bridge hazards and stunt jumps from `/api/map/roads` into a Point FeatureCollection.
+ * Short bridge micro-stubs receive `major: false` so map styling can keep the overview clean
+ * while retaining full data (`derelict_span` major at `>= 50 m`, `drawbridge` at `>= 15 m`).
+ * @param {MapRoadsPayload | null | undefined} roadsPayload
+ * @param {(x: number, y: number) => [number, number]} [worldToLngLat]
+ * @returns {GeoJSON.FeatureCollection<GeoJSON.Point>}
+ */
+export function buildHazardsGeoJson(roadsPayload, worldToLngLat = gameToLngLat) {
+  const hazards = roadsPayload?.hazards;
+  /** @type {Array<GeoJSON.Feature<GeoJSON.Point>>} */
+  const features = [];
+
+  if (hazards && typeof hazards === 'object') {
+    const derelict = Array.isArray(hazards.derelict_spans) ? hazards.derelict_spans : [];
+    for (const pt of derelict) {
+      if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+      const lengthM = Number.isFinite(pt.length_m) && pt.length_m > 0 ? pt.length_m : 0;
+      features.push({
+        type: 'Feature',
+        properties: {
+          kind: /** @type {HazardKind} */ ('derelict_span'),
+          length_m: lengthM,
+          label:
+            lengthM > 0
+              ? `Derelict bridge span (${Math.round(lengthM)} m)`
+              : 'Derelict bridge span',
+          major: lengthM >= DERELICT_MAJOR_MIN_M,
+        },
+        geometry: {
+          type: 'Point',
+          coordinates: worldToLngLat(pt.x, pt.y),
+        },
+      });
+    }
+
+    const drawbridges = Array.isArray(hazards.drawbridges) ? hazards.drawbridges : [];
+    for (const pt of drawbridges) {
+      if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) continue;
+      const lengthM = Number.isFinite(pt.length_m) && pt.length_m > 0 ? pt.length_m : 0;
+      features.push({
+        type: 'Feature',
+        properties: {
+          kind: /** @type {HazardKind} */ ('drawbridge'),
+          length_m: lengthM,
+          label: lengthM > 0 ? `Drawbridge (${Math.round(lengthM)} m)` : 'Drawbridge',
+          major: lengthM >= DRAWBRIDGE_MAJOR_MIN_M,
+        },
+        geometry: {
+          type: 'Point',
+          coordinates: worldToLngLat(pt.x, pt.y),
+        },
+      });
+    }
+
+    const stuntJumps = Array.isArray(hazards.stunt_jumps) ? hazards.stunt_jumps : [];
+    for (const pt of stuntJumps) {
+      if (!Array.isArray(pt) || pt.length < 2) continue;
+      const x = pt[0];
+      const y = pt[1];
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      features.push({
+        type: 'Feature',
+        properties: {
+          kind: /** @type {HazardKind} */ ('stunt_jump'),
+          length_m: 0,
+          label: 'Stunt jump',
+          major: true,
+        },
+        geometry: {
+          type: 'Point',
+          coordinates: worldToLngLat(x, y),
+        },
+      });
+    }
+  }
+
+  return {
+    type: 'FeatureCollection',
+    features,
+  };
+}
+
 let nextControlPointSeq = 1;
 
 /** @returns {string} */
@@ -341,6 +559,7 @@ export const DEFAULT_ROUTING_OPTIONS = Object.freeze({
   alley_penalty: 2.2,
   backtrack_penalty: 2.2,
   uturn_penalty_m: 80.0,
+  avoid_stunt_jumps: true,
 });
 
 export const HIGHWAY_PRESETS = Object.freeze([
@@ -406,6 +625,10 @@ export function normalizeRoutingOptions(raw) {
       0.0,
       500.0,
     ),
+    avoid_stunt_jumps:
+      typeof raw.avoid_stunt_jumps === 'boolean'
+        ? raw.avoid_stunt_jumps
+        : Boolean(DEFAULT_ROUTING_OPTIONS.avoid_stunt_jumps),
   };
 }
 
@@ -424,7 +647,8 @@ export function routingOptionsEqual(a, b) {
     Math.abs(na.oneway_penalty - nb.oneway_penalty) < 1e-6 &&
     Math.abs(na.alley_penalty - nb.alley_penalty) < 1e-6 &&
     Math.abs(na.backtrack_penalty - nb.backtrack_penalty) < 1e-6 &&
-    Math.abs(na.uturn_penalty_m - nb.uturn_penalty_m) < 1e-6
+    Math.abs(na.uturn_penalty_m - nb.uturn_penalty_m) < 1e-6 &&
+    na.avoid_stunt_jumps === nb.avoid_stunt_jumps
   );
 }
 
@@ -462,6 +686,10 @@ export function summarizeRoutingOptions(opts) {
     hwMatchedPreset = false;
     if (n.highway_penalty >= 7.5) parts.push('No Hwys');
     else if (n.highway_penalty >= 2.0) parts.push('Avoid Hwys');
+  }
+
+  if (n.avoid_stunt_jumps === false) {
+    parts.push('Allow Jumps');
   }
 
   const otherCustom =
@@ -797,10 +1025,11 @@ export function draftFromSavedRoute(def) {
 }
 
 /**
- * Build a `DerivedSnap` envelope from a saved `RouteDefinition` when precomputed geometry exists.
+ * Build a `DerivedSnap` envelope from a saved `RouteDefinition` (or `RouteDetailResponse`)
+ * when precomputed geometry exists.
  * Returns `null` if the saved route has no geometry yet so the view will derive a snap reactively.
  * @param {RouteDraft} draft
- * @param {RouteDefinition} def
+ * @param {RouteDetailResponse} def
  * @returns {DerivedSnap | null}
  */
 export function derivedSnapFromSavedRoute(draft, def) {
@@ -818,6 +1047,7 @@ export function derivedSnapFromSavedRoute(draft, def) {
       ...(Array.isArray(def.surface_spans) && def.surface_spans.length > 0
         ? { surface_spans: def.surface_spans }
         : {}),
+      ...(Array.isArray(def.warnings) && def.warnings.length > 0 ? { warnings: def.warnings } : {}),
       routing: normalizeRoutingOptions(def.routing),
       snapped_to_graph: true,
     },
@@ -831,7 +1061,7 @@ export function derivedSnapFromSavedRoute(draft, def) {
  */
 export function routingSnapKey(opts) {
   const r = normalizeRoutingOptions(opts);
-  return `${r.surface_preference},${r.highway_penalty.toFixed(2)},${r.oneway_penalty.toFixed(2)},${r.alley_penalty.toFixed(2)},${r.backtrack_penalty.toFixed(2)},${r.uturn_penalty_m.toFixed(1)}`;
+  return `${r.surface_preference},${r.highway_penalty.toFixed(2)},${r.oneway_penalty.toFixed(2)},${r.alley_penalty.toFixed(2)},${r.backtrack_penalty.toFixed(2)},${r.uturn_penalty_m.toFixed(1)},${r.avoid_stunt_jumps === false ? 0 : 1}`;
 }
 
 /**
@@ -1116,6 +1346,9 @@ export function deriveRouteView(draft, snapped, options = {}) {
           (idx) => typeof idx === 'number' && Number.isInteger(idx) && idx >= 0,
         )
       : [];
+  /** @type {RouteWarning[]} */
+  const warnings =
+    isMatching && Array.isArray(snapped.data.warnings) ? [...snapped.data.warnings] : [];
 
   /** @type {LegMetric[]} */
   let legMetrics = [];
@@ -1184,6 +1417,7 @@ export function deriveRouteView(draft, snapped, options = {}) {
     retainedPriorSnap,
     anchorGeomOffsets,
     unsnappedLegs,
+    warnings,
     legMetrics,
   };
 }

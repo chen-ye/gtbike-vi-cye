@@ -1701,6 +1701,7 @@ dependencies = [
  "futures",
  "gtbikevi-physics",
  "gtbikevi-protocol",
+ "quick-xml 0.37.5",
  "serde",
  "serde_json",
  "tokio",

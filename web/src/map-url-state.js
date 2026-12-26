@@ -12,6 +12,7 @@
  *   theme: MapTheme;
  *   roads: boolean;
  *   landmarks: boolean;
+ *   bike?: boolean;
  * }} RoutesHashState
  */
 
@@ -68,6 +69,19 @@ function parseBoolDefaultTrue(raw) {
 }
 
 /**
+ * Parse an optional boolean flag (`1`/`true` -> `true`, `0`/`false` -> `false`, omitted/invalid -> `undefined`).
+ * @param {string | null} raw
+ * @returns {boolean | undefined}
+ */
+function parseOptionalBoolFlag(raw) {
+  if (raw === null || raw.trim() === '') return undefined;
+  const v = raw.trim().toLowerCase();
+  if (v === '1' || v === 'true') return true;
+  if (v === '0' || v === 'false') return false;
+  return undefined;
+}
+
+/**
  * Extract the view name segment from a hash string (stripping `#/`, `?query`).
  * @param {string | null | undefined} hash
  * @returns {string}
@@ -101,12 +115,14 @@ export function parseRoutesHashParams(hash) {
   const theme = rawTheme === 'day' ? 'day' : 'night';
   const roads = parseBoolFlag(params.get('roads'));
   const landmarks = parseBoolDefaultTrue(params.get('landmarks'));
+  const bike = parseOptionalBoolFlag(params.get('bike'));
 
   return {
     ...(x !== undefined && y !== undefined && z !== undefined ? { x, y, z } : {}),
     theme,
     roads,
     landmarks,
+    ...(bike !== undefined ? { bike } : {}),
   };
 }
 
@@ -138,6 +154,9 @@ export function formatRoutesHash(state) {
   }
   if (state.landmarks === false) {
     params.set('landmarks', '0');
+  }
+  if (typeof state.bike === 'boolean') {
+    params.set('bike', state.bike ? '1' : '0');
   }
   const qs = params.toString();
   return qs ? `#routes?${qs}` : '#routes';

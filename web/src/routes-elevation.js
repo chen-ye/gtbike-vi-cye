@@ -25,10 +25,48 @@ import {
  * @typedef {import('./client.js').ActiveRouteSummary} ActiveRouteSummary
  * @typedef {import('./client.js').RouteDefinition} RouteDefinition
  * @typedef {import('./client.js').RoutePoint} RoutePoint
+ * @typedef {import('./client.js').RouteWarning} RouteWarning
  * @typedef {import('./route-model.js').RouteSample} RouteSample
  * @typedef {import('./route-model.js').RouteView} RouteView
  * @typedef {import('./route-model.js').RouteViewMode} RouteViewMode
  */
+
+/**
+ * Orient route warning distance intervals to match `reverse` direction.
+ * @param {readonly RouteWarning[] | undefined} warnings
+ * @param {number} totalDistanceM
+ * @param {boolean} reverse
+ * @returns {RouteWarning[]}
+ */
+export function orientWarnings(warnings, totalDistanceM, reverse) {
+  if (!Array.isArray(warnings) || warnings.length === 0) return [];
+  if (!reverse) return warnings.map((w) => ({ ...w }));
+  const rawTotal =
+    Number.isFinite(totalDistanceM) && totalDistanceM > 0
+      ? totalDistanceM
+      : warnings.reduce((acc, w) => (Number.isFinite(w.end_m) ? Math.max(acc, w.end_m) : acc), 0);
+  return warnings
+    .map((w) => ({
+      ...w,
+      start_m: Math.max(0, rawTotal - w.end_m),
+      end_m: Math.max(0, rawTotal - w.start_m),
+    }))
+    .sort((a, b) => a.start_m - b.start_m);
+}
+
+/**
+ * @param {RouteWarning['kind']} kind
+ * @returns {{ fill: string; stroke: string }}
+ */
+function warningChartColors(kind) {
+  if (kind === 'derelict_bridge_gap') {
+    return { fill: 'rgba(239, 68, 68, 0.16)', stroke: '#ef4444' };
+  }
+  if (kind === 'drawbridge') {
+    return { fill: 'rgba(245, 158, 11, 0.16)', stroke: '#f59e0b' };
+  }
+  return { fill: 'rgba(249, 115, 22, 0.16)', stroke: '#f97316' };
+}
 
 /**
  * Render a tiny inline elevation sparkline from `0..=255` profile samples.
@@ -226,6 +264,7 @@ function buildDistTicks(startM, endM, maxTicks) {
  *   activeRoute: ActiveRouteSummary | null;
  *   activeRouteDef: RouteDefinition | null;
  *   activeGeom: RoutePoint[];
+ *   warnings?: readonly RouteWarning[];
  *   graphLoaded: boolean;
  *   isImperial: boolean;
  *   chartWidth?: number;
@@ -256,6 +295,7 @@ export function renderElevationProfile(params) {
     activeRoute,
     activeRouteDef,
     activeGeom,
+    warnings = [],
     graphLoaded,
     isImperial,
     chartWidth = 560,
@@ -335,6 +375,11 @@ export function renderElevationProfile(params) {
   );
   const spanTotalD = Math.max(1, spanMaxD > 0 ? spanMaxD : fullDistM > 0 ? fullDistM : fullTotalD);
   const spanScale = spanTotalD / fullTotalD;
+  const orientedWarnings = orientWarnings(
+    warnings,
+    spanTotalD,
+    hasDraft ? reverseDraft : activeReverse,
+  );
 
   const svgPts = sampled.map((p) => ({
     x: padLeft + ((p.d - viewStartM) / viewSpanM) * plotW,
@@ -709,6 +754,46 @@ export function renderElevationProfile(params) {
                     width=${(selX1 - selX0).toFixed(1)}
                     height=${yBase - padTop}
                   />
+                `
+              : null
+          }
+          ${
+            orientedWarnings.length > 0
+              ? svg`
+                  <g data-testid="route-profile-warnings">
+                    ${orientedWarnings.map((w) => {
+                      const s0 = Math.max(0, w.start_m) / spanScale;
+                      const s1 = Math.min(spanTotalD, Math.max(w.start_m, w.end_m)) / spanScale;
+                      const c0 = Math.max(viewStartM, s0);
+                      const c1 = Math.min(viewEndM, s1);
+                      if (s1 < viewStartM || s0 > viewEndM) return null;
+                      const x0 = padLeft + ((c0 - viewStartM) / viewSpanM) * plotW;
+                      const x1 = padLeft + ((c1 - viewStartM) / viewSpanM) * plotW;
+                      const bandW = Math.max(2, x1 - x0);
+                      const cx = Math.max(padLeft, Math.min(padLeft + plotW, (x0 + x1) * 0.5));
+                      const colors = warningChartColors(w.kind);
+                      return svg`
+                        <g data-testid="elev-warning-marker" data-warning-kind=${w.kind}>
+                          <title>${w.label}</title>
+                          <rect
+                            x=${(x1 - x0 >= 2 ? x0 : cx - 1).toFixed(1)}
+                            y=${padTop}
+                            width=${bandW.toFixed(1)}
+                            height=${(yBase - padTop).toFixed(1)}
+                            fill=${colors.fill}
+                          />
+                          <rect
+                            x=${(x1 - x0 >= 4 ? x0 : cx - 2).toFixed(1)}
+                            y=${(yBase - 3).toFixed(1)}
+                            width=${Math.max(4, x1 - x0).toFixed(1)}
+                            height="3"
+                            rx="1"
+                            fill=${colors.stroke}
+                          />
+                        </g>
+                      `;
+                    })}
+                  </g>
                 `
               : null
           }

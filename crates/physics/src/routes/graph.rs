@@ -10,10 +10,12 @@ use serde::Deserialize;
 
 use super::geometry::edge_length_m;
 use super::types::{
-    edge_key, grid_cell, undirected_edge_key, GraphEdge, GraphNode, NodeFlags, OnewayDir,
-    RoadClass, UndirectedEdge, NO_GPS_PENALTY, ROAD_CLASS_DIRT, ROAD_CLASS_HIGHWAY,
-    ROAD_CLASS_PAVED, ROAD_CLASS_RAIL, ROAD_CLASS_TUNNEL, ROAD_CLASS_WATER,
+    edge_key, grid_cell, undirected_edge_key, BikeKind, DownhillRoute, GraphEdge, GraphNode,
+    NodeFlags, OnewayDir, RoadClass, UndirectedEdge, NO_GPS_PENALTY, ROAD_CLASS_DIRT,
+    ROAD_CLASS_HIGHWAY, ROAD_CLASS_PAVED, ROAD_CLASS_RAIL, ROAD_CLASS_TUNNEL, ROAD_CLASS_WATER,
 };
+
+pub const ROAD_META_VERSION: u32 = 2;
 
 type RawRoadNode = (f32, f32, f32, Vec<u32>);
 
@@ -43,16 +45,44 @@ struct RawRoadShapes {
 
 #[derive(Deserialize)]
 struct RawRoadMeta {
+    version: u32,
+    #[serde(default)]
+    source_kind: String,
     #[serde(default)]
     node_count: usize,
     node_class: Vec<u8>,
     #[serde(default)]
-    node_flags: Vec<u16>,
+    node_flags: Vec<u32>,
+    #[serde(default)]
+    node_speed_mph: Vec<u8>,
+    #[serde(default)]
+    node_lanes: Vec<u8>,
+    #[serde(default)]
+    node_width_dm: Vec<u16>,
+    #[serde(default)]
+    edge_flags: Vec<[u32; 3]>,
+    #[serde(default)]
+    stunt_jumps: Vec<[f32; 3]>,
+    #[serde(default)]
+    downhill_routes: Vec<DownhillRoute>,
+}
+
+#[derive(Debug, Default)]
+struct LoadedRoadMeta {
+    source_kind: String,
+    node_class: Vec<u8>,
+    node_flags: Vec<u32>,
+    node_speed_mph: Vec<u8>,
+    node_lanes: Vec<u8>,
+    node_width_dm: Vec<u16>,
+    edge_flags: HashMap<u64, u8>,
+    stunt_jumps: Vec<[f32; 3]>,
+    downhill_routes: Vec<DownhillRoute>,
 }
 
 /// Leonida road graph with connected-component filtering, 200 m edge/polyline spatial hash grid,
 /// reverse wrong-way edges for bicycles, optional curved shape expansion, optional road
-/// surface/class & flag metadata, and multi-candidate Viterbi + A* routing.
+/// surface/class & flag metadata (v2), and multi-candidate Viterbi + A* routing.
 #[derive(Debug, Clone)]
 pub struct RoadGraph {
     pub(super) nodes: Vec<GraphNode>,
@@ -60,8 +90,15 @@ pub struct RoadGraph {
     pub(super) edges: Vec<GraphEdge>,
     pub(super) shapes: HashMap<u64, Vec<[f32; 3]>>,
     pub(super) grid: HashMap<(i32, i32), Vec<u32>>,
+    pub(super) source_kind: String,
     pub(super) node_class: Vec<u8>,
-    pub(super) node_flags: Vec<u16>,
+    pub(super) node_flags: Vec<u32>,
+    pub(super) node_speed_mph: Vec<u8>,
+    pub(super) node_lanes: Vec<u8>,
+    pub(super) node_width_dm: Vec<u16>,
+    pub(super) edge_flags: HashMap<u64, u8>,
+    pub(super) stunt_jumps: Vec<[f32; 3]>,
+    pub(super) downhill_routes: Vec<DownhillRoute>,
     pub(super) node_component: Vec<u32>,
     pub(super) main_component: u32,
     pub(super) valid_edges: Vec<UndirectedEdge>,
@@ -110,16 +147,16 @@ impl RoadGraph {
             Vec::new()
         };
 
-        let (node_class, node_flags) = meta_path
+        let meta = meta_path
             .map(|mp| load_optional_meta(mp, raw_nodes.len()))
             .unwrap_or_default();
 
-        normalize_raw_oneway_polarity(&mut raw_nodes, &node_class, &node_flags);
-        Self::from_raw_nodes_with_meta(raw_nodes, raw_shapes, node_class, node_flags)
+        normalize_raw_oneway_polarity(&mut raw_nodes, &meta.node_class, &meta.node_flags);
+        Self::from_raw_nodes_with_loaded_meta(raw_nodes, raw_shapes, meta)
     }
 
     /// Construct a `RoadGraph` from raw JSON strings (handy for unit tests).
-    /// Invalid or length-mismatched `meta_json` degrades gracefully to empty classes.
+    /// Invalid, non-v2, or length-mismatched `meta_json` degrades gracefully to empty metadata.
     pub fn load_from_json_with_meta(
         graph_json: &str,
         shapes_json: Option<&str>,
@@ -134,11 +171,11 @@ impl RoadGraph {
                 .shapes,
             None => Vec::new(),
         };
-        let (node_class, node_flags) = meta_json
+        let meta = meta_json
             .map(|mj| parse_optional_meta_str(mj, raw_nodes.len()))
             .unwrap_or_default();
-        normalize_raw_oneway_polarity(&mut raw_nodes, &node_class, &node_flags);
-        Self::from_raw_nodes_with_meta(raw_nodes, raw_shapes, node_class, node_flags)
+        normalize_raw_oneway_polarity(&mut raw_nodes, &meta.node_class, &meta.node_flags);
+        Self::from_raw_nodes_with_loaded_meta(raw_nodes, raw_shapes, meta)
     }
 
     /// Attach per-node road class metadata (clears `node_flags`). Ignored if length does not
@@ -149,7 +186,7 @@ impl RoadGraph {
 
     /// Attach per-node road class and packed flag metadata. Mismatched lengths degrade to empty.
     /// Rebuilds the valid edge spatial index so rail/service flags take effect immediately.
-    pub fn with_node_meta(mut self, node_class: Vec<u8>, node_flags: Vec<u16>) -> Self {
+    pub fn with_node_meta(mut self, node_class: Vec<u8>, node_flags: Vec<u32>) -> Self {
         if node_class.len() == self.nodes.len() {
             self.node_class = node_class;
         } else {
@@ -172,14 +209,13 @@ impl RoadGraph {
         raw_nodes: Vec<(f32, f32, f32, Vec<u32>)>,
         raw_shapes: Vec<(u32, u32, Vec<[f32; 3]>)>,
     ) -> Result<Self, String> {
-        Self::from_raw_nodes_with_meta(raw_nodes, raw_shapes, Vec::new(), Vec::new())
+        Self::from_raw_nodes_with_loaded_meta(raw_nodes, raw_shapes, LoadedRoadMeta::default())
     }
 
-    fn from_raw_nodes_with_meta(
+    fn from_raw_nodes_with_loaded_meta(
         raw_nodes: Vec<(f32, f32, f32, Vec<u32>)>,
         raw_shapes: Vec<(u32, u32, Vec<[f32; 3]>)>,
-        node_class: Vec<u8>,
-        node_flags: Vec<u16>,
+        meta: LoadedRoadMeta,
     ) -> Result<Self, String> {
         let node_count = raw_nodes.len();
         if node_count > u32::MAX as usize {
@@ -272,13 +308,28 @@ impl RoadGraph {
 
         let (node_component, main_component) = compute_components(node_count, &edge_offsets, &edges);
 
-        let valid_class = if node_class.len() == node_count {
-            node_class
+        let valid_class = if meta.node_class.len() == node_count {
+            meta.node_class
         } else {
             Vec::new()
         };
-        let valid_flags = if node_flags.len() == node_count {
-            node_flags
+        let valid_flags = if meta.node_flags.len() == node_count {
+            meta.node_flags
+        } else {
+            Vec::new()
+        };
+        let valid_speed = if meta.node_speed_mph.len() == node_count {
+            meta.node_speed_mph
+        } else {
+            Vec::new()
+        };
+        let valid_lanes = if meta.node_lanes.len() == node_count {
+            meta.node_lanes
+        } else {
+            Vec::new()
+        };
+        let valid_width = if meta.node_width_dm.len() == node_count {
+            meta.node_width_dm
         } else {
             Vec::new()
         };
@@ -289,8 +340,15 @@ impl RoadGraph {
             edges,
             shapes,
             grid,
+            source_kind: meta.source_kind,
             node_class: valid_class,
             node_flags: valid_flags,
+            node_speed_mph: valid_speed,
+            node_lanes: valid_lanes,
+            node_width_dm: valid_width,
+            edge_flags: meta.edge_flags,
+            stunt_jumps: meta.stunt_jumps,
+            downhill_routes: meta.downhill_routes,
             node_component,
             main_component,
             valid_edges: Vec::new(),
@@ -390,6 +448,14 @@ impl RoadGraph {
         !self.node_flags.is_empty()
     }
 
+    pub fn has_bike_meta(&self) -> bool {
+        !self.node_flags.is_empty()
+    }
+
+    pub fn source_kind(&self) -> Option<&str> {
+        (!self.source_kind.is_empty()).then_some(self.source_kind.as_str())
+    }
+
     pub fn main_component(&self) -> u32 {
         self.main_component
     }
@@ -409,12 +475,66 @@ impl RoadGraph {
         self.node_component.get(n).copied() == Some(self.main_component)
     }
 
-    pub fn node_flags(&self, n: usize) -> u16 {
+    pub fn node_flags(&self, n: usize) -> u32 {
         self.node_flags.get(n).copied().unwrap_or(0)
     }
 
     pub fn node_flags_typed(&self, n: usize) -> NodeFlags {
         NodeFlags(self.node_flags(n))
+    }
+
+    pub fn node_speed_mph(&self, n: usize) -> Option<u8> {
+        self.node_speed_mph.get(n).copied()
+    }
+
+    pub fn node_lanes(&self, n: usize) -> Option<u8> {
+        self.node_lanes.get(n).copied()
+    }
+
+    pub fn node_width_dm(&self, n: usize) -> Option<u16> {
+        self.node_width_dm.get(n).copied()
+    }
+
+    pub fn edge_flags(&self, u: u32, v: u32) -> u8 {
+        self.edge_flags
+            .get(&undirected_edge_key(u, v))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn stunt_jumps(&self) -> &[[f32; 3]] {
+        &self.stunt_jumps
+    }
+
+    pub fn downhill_routes(&self) -> &[DownhillRoute] {
+        &self.downhill_routes
+    }
+
+    /// Return the pure game-coded cycling infrastructure kind for undirected edge `(u, v)`.
+    /// Requires both endpoints to carry a cycling designation so cross-streets do not bleed.
+    pub fn edge_bike_kind(&self, u: u32, v: u32) -> Option<BikeKind> {
+        let a = self.node_flags_typed(u as usize).bike_kind()?;
+        let b = self.node_flags_typed(v as usize).bike_kind()?;
+        if a == b {
+            return Some(a);
+        }
+        Some(match (a, b) {
+            (BikeKind::UnpavedTrail, _) | (_, BikeKind::UnpavedTrail) => BikeKind::UnpavedTrail,
+            (BikeKind::PavedPath, _) | (_, BikeKind::PavedPath) => BikeKind::PavedPath,
+            _ => BikeKind::BikeLane,
+        })
+    }
+
+    /// True if either endpoint of undirected edge `(u, v)` is marked as a derelict bridge span.
+    pub fn is_derelict_span(&self, u: u32, v: u32) -> bool {
+        self.node_flags_typed(u as usize).is_derelict_span()
+            || self.node_flags_typed(v as usize).is_derelict_span()
+    }
+
+    /// True if either endpoint of undirected edge `(u, v)` is marked as a drawbridge deck/span.
+    pub fn is_drawbridge(&self, u: u32, v: u32) -> bool {
+        self.node_flags_typed(u as usize).is_drawbridge()
+            || self.node_flags_typed(v as usize).is_drawbridge()
     }
 
     /// True if node `n` is classified as rail (`node_class == 5`) or carries `FLAG_RAIL`
@@ -521,7 +641,7 @@ fn extract_main_region_nodes(mut raw_graph: RawRoadGraph) -> Result<Vec<RawRoadN
 }
 
 #[inline]
-fn is_rail_raw(node_idx: usize, node_class: &[u8], node_flags: &[u16]) -> bool {
+fn is_rail_raw(node_idx: usize, node_class: &[u8], node_flags: &[u32]) -> bool {
     node_class.get(node_idx).copied() == Some(ROAD_CLASS_RAIL)
         || node_flags
             .get(node_idx)
@@ -542,7 +662,7 @@ fn is_rail_raw(node_idx: usize, node_class: &[u8], node_flags: &[u16]) -> bool {
 fn normalize_raw_oneway_polarity(
     raw_nodes: &mut [RawRoadNode],
     node_class: &[u8],
-    node_flags: &[u16],
+    node_flags: &[u32],
 ) -> bool {
     let node_count = raw_nodes.len();
     if node_count == 0 || node_count > u32::MAX as usize {
@@ -729,36 +849,119 @@ fn compute_components(
     (comp, best_comp)
 }
 
-fn load_optional_meta(meta_path: &Path, expected_nodes: usize) -> (Vec<u8>, Vec<u16>) {
-    let Ok(file) = File::open(meta_path) else {
-        return (Vec::new(), Vec::new());
+fn load_optional_meta(meta_path: &Path, expected_nodes: usize) -> LoadedRoadMeta {
+    let file = match File::open(meta_path) {
+        Ok(f) => f,
+        Err(err) => {
+            eprintln!(
+                "[ROUTE] Failed to open road metadata {}: {err}",
+                meta_path.display()
+            );
+            return LoadedRoadMeta::default();
+        }
     };
-    let Ok(raw) = serde_json::from_reader::<_, RawRoadMeta>(BufReader::new(file)) else {
-        return (Vec::new(), Vec::new());
+    let raw = match serde_json::from_reader::<_, RawRoadMeta>(BufReader::new(file)) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!(
+                "[ROUTE] Ignoring incompatible or invalid road-meta.json at {} ({err}); run `GTBikeVI.exe map build` to rebuild.",
+                meta_path.display()
+            );
+            return LoadedRoadMeta::default();
+        }
     };
-    validate_raw_meta(raw, expected_nodes)
+    validate_raw_meta(raw, expected_nodes, Some(meta_path))
 }
 
-fn parse_optional_meta_str(meta_json: &str, expected_nodes: usize) -> (Vec<u8>, Vec<u16>) {
-    let Ok(raw) = serde_json::from_str::<RawRoadMeta>(meta_json) else {
-        return (Vec::new(), Vec::new());
+fn parse_optional_meta_str(meta_json: &str, expected_nodes: usize) -> LoadedRoadMeta {
+    let raw = match serde_json::from_str::<RawRoadMeta>(meta_json) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!(
+                "[ROUTE] Ignoring invalid road-meta.json ({err}); run `GTBikeVI.exe map build` to rebuild."
+            );
+            return LoadedRoadMeta::default();
+        }
     };
-    validate_raw_meta(raw, expected_nodes)
+    validate_raw_meta(raw, expected_nodes, None)
 }
 
-fn validate_raw_meta(raw: RawRoadMeta, expected_nodes: usize) -> (Vec<u8>, Vec<u16>) {
+fn validate_raw_meta(
+    raw: RawRoadMeta,
+    expected_nodes: usize,
+    source_path: Option<&Path>,
+) -> LoadedRoadMeta {
+    if raw.version != ROAD_META_VERSION {
+        let loc = source_path
+            .map(|p| format!(" at {}", p.display()))
+            .unwrap_or_default();
+        eprintln!(
+            "[ROUTE] Ignoring road-meta.json{loc} with version {} (expected {ROAD_META_VERSION}); run `GTBikeVI.exe map build` to rebuild.",
+            raw.version
+        );
+        return LoadedRoadMeta::default();
+    }
     if raw.node_class.len() != expected_nodes {
-        return (Vec::new(), Vec::new());
+        return LoadedRoadMeta::default();
     }
     if raw.node_count != 0 && raw.node_count != expected_nodes {
-        return (Vec::new(), Vec::new());
+        return LoadedRoadMeta::default();
     }
     let node_flags = if raw.node_flags.len() == expected_nodes {
         raw.node_flags
     } else {
         Vec::new()
     };
-    (raw.node_class, node_flags)
+    let node_speed_mph = if raw.node_speed_mph.len() == expected_nodes {
+        raw.node_speed_mph
+    } else {
+        Vec::new()
+    };
+    let node_lanes = if raw.node_lanes.len() == expected_nodes {
+        raw.node_lanes
+    } else {
+        Vec::new()
+    };
+    let node_width_dm = if raw.node_width_dm.len() == expected_nodes {
+        raw.node_width_dm
+    } else {
+        Vec::new()
+    };
+    let mut edge_flags = HashMap::with_capacity(raw.edge_flags.len());
+    for [u, v, flags] in raw.edge_flags {
+        if (u as usize) < expected_nodes && (v as usize) < expected_nodes && u != v && flags != 0 {
+            edge_flags.insert(undirected_edge_key(u, v), (flags & 0xFF) as u8);
+        }
+    }
+    let stunt_jumps = raw
+        .stunt_jumps
+        .into_iter()
+        .filter(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
+        .collect();
+    let downhill_routes = raw
+        .downhill_routes
+        .into_iter()
+        .filter(|r| {
+            r.points.len() >= 2
+                && r.length_m.is_finite()
+                && r.drop_m.is_finite()
+                && r.avg_grade_pct.is_finite()
+                && r.points
+                    .iter()
+                    .all(|p| p[0].is_finite() && p[1].is_finite() && p[2].is_finite())
+        })
+        .collect();
+    LoadedRoadMeta {
+        source_kind: raw.source_kind,
+        node_class: raw.node_class,
+        node_flags,
+        node_speed_mph,
+        node_lanes,
+        node_width_dm,
+        edge_flags,
+        stunt_jumps,
+        downhill_routes,
+    }
 }
 
 #[cfg(test)]
@@ -829,12 +1032,21 @@ mod tests {
         assert_eq!(g.edge_class(7, 0), ROAD_CLASS_WATER);
         assert_eq!(g.edge_class(7, 7), ROAD_CLASS_WATER);
 
-        // Graceful fallback on invalid JSON or mismatched node_class length.
+        // Reject v1 cleanly (no compatibility shim), invalid JSON, and mismatched node_class length.
         let graph_json = r#"{"regions":{"main":{"nodes":[[0,0,0,[2]],[10,0,0,[]]]}}}"#;
+        let v1_rejected = RoadGraph::load_from_json_with_meta(
+            graph_json,
+            None,
+            Some(r#"{"version":1,"node_count":2,"node_class":[1,1]}"#),
+        )
+        .unwrap();
+        assert!(!v1_rejected.has_meta());
+        assert!(!v1_rejected.has_bike_meta());
+
         let bad_len = RoadGraph::load_from_json_with_meta(
             graph_json,
             None,
-            Some(r#"{"version":1,"node_count":2,"node_class":[1]}"#),
+            Some(r#"{"version":2,"node_count":2,"node_class":[1]}"#),
         )
         .unwrap();
         assert!(!bad_len.has_meta());
@@ -845,21 +1057,55 @@ mod tests {
         let good = RoadGraph::load_from_json_with_meta(
             graph_json,
             None,
-            Some(r#"{"version":1,"node_count":2,"node_class":[1,1]}"#),
+            Some(r#"{"version":2,"node_count":2,"node_class":[1,1]}"#),
         )
         .unwrap();
         assert!(good.has_meta());
         assert!(!good.has_node_flags());
+        assert!(!good.has_bike_meta());
         assert_eq!(good.edge_class(0, 1), ROAD_CLASS_HIGHWAY);
 
         let mismatched_flags = RoadGraph::load_from_json_with_meta(
             graph_json,
             None,
-            Some(r#"{"version":1,"node_count":2,"node_class":[1,1],"node_flags":[128]}"#),
+            Some(r#"{"version":2,"node_count":2,"node_class":[1,1],"node_flags":[128]}"#),
         )
         .unwrap();
         assert!(mismatched_flags.has_meta());
         assert!(!mismatched_flags.has_node_flags());
+
+        // Full v2 metadata round-trip: bike kinds, hazards, speed/lanes/width, edge_flags, stunt_jumps.
+        let v2_flags_lane = super::super::types::FLAG_HAS_BIKE_LANE | super::super::types::FLAG_ROAD_STREET;
+        let v2_flags_path = super::super::types::FLAG_BIKE_PATH;
+        let v2_flags_trail_lane = super::super::types::FLAG_HAS_BIKE_LANE | super::super::types::FLAG_ROAD_TRAIL;
+        let v2_flags_trail_path = super::super::types::FLAG_BIKE_PATH | super::super::types::FLAG_ROUGH_SURFACE;
+        let v2_flags_alley_b23 = super::super::types::FLAG_HAS_BIKE_LANE | super::super::types::FLAG_SERVICE_OR_ALLEY;
+        let v2_flags_derelict = super::super::types::FLAG_DERELICT_SPAN;
+        let v2_flags_db = super::super::types::FLAG_DRAWBRIDGE;
+        let v2_graph_json = r#"{"regions":{"main":{"nodes":[[0,0,0,[2]],[10,0,0,[4]],[20,0,0,[6]],[30,0,0,[8]],[40,0,0,[10]],[50,0,0,[12]],[60,0,0,[14]],[70,0,0,[]]]}}}"#;
+        let v2_meta = format!(
+            r#"{{"version":2,"source_kind":"local","node_count":8,"node_class":[0,0,0,0,2,0,0,0],"node_flags":[{v2_flags_lane},{v2_flags_lane},{v2_flags_path},{v2_flags_trail_path},{v2_flags_trail_lane},{v2_flags_alley_b23},{v2_flags_derelict},{v2_flags_db}],"node_speed_mph":[25,25,15,10,15,10,20,30],"node_lanes":[2,2,1,1,1,1,2,2],"node_width_dm":[80,80,20,16,30,40,60,70],"edge_flags":[[2,3,5],[99,1,1]],"stunt_jumps":[[1.0,2.0,3.0]]}}"#
+        );
+        let gv2 = RoadGraph::load_from_json_with_meta(v2_graph_json, None, Some(&v2_meta)).unwrap();
+        assert!(gv2.has_bike_meta());
+        assert_eq!(gv2.source_kind(), Some("local"));
+        assert_eq!(gv2.node_speed_mph(0), Some(25));
+        assert_eq!(gv2.node_lanes(2), Some(1));
+        assert_eq!(gv2.node_width_dm(0), Some(80));
+        assert_eq!(gv2.edge_flags(2, 3), 5);
+        assert_eq!(gv2.edge_flags(3, 2), 5);
+        assert_eq!(gv2.edge_flags(0, 1), 0);
+        assert_eq!(gv2.stunt_jumps(), &[[1.0, 2.0, 3.0]]);
+        assert_eq!(gv2.edge_bike_kind(0, 1), Some(BikeKind::BikeLane));
+        assert_eq!(gv2.edge_bike_kind(1, 2), Some(BikeKind::PavedPath));
+        assert_eq!(gv2.edge_bike_kind(2, 3), Some(BikeKind::UnpavedTrail));
+        assert_eq!(gv2.edge_bike_kind(3, 4), Some(BikeKind::UnpavedTrail));
+        assert_eq!(gv2.edge_bike_kind(4, 5), None); // alley with bit23 is NOT a bike lane
+        assert!(gv2.is_derelict_span(5, 6));
+        assert!(gv2.is_derelict_span(6, 7));
+        assert!(!gv2.is_derelict_span(0, 1));
+        assert!(gv2.is_drawbridge(6, 7));
+        assert!(!gv2.is_drawbridge(5, 6));
     }
 
     fn make_divided_corridor(pairs: usize, rhd: bool, no_gps_flag: u32) -> Vec<RawRoadNode> {

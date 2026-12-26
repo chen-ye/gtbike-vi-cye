@@ -669,8 +669,11 @@ mod tests {
         let cfg: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(cfg["graph_loaded"], false);
         assert_eq!(cfg["graph_loading"], false);
+        assert_eq!(cfg["graph_source"], "none");
         assert_eq!(cfg["has_basemap"], false);
         assert_eq!(cfg["has_road_meta"], false);
+        assert_eq!(cfg["has_bike_meta"], false);
+        assert!(cfg["can_build_local_graph"].is_boolean());
         assert_eq!(cfg["has_landmarks"], false);
         assert_eq!(cfg["has_shields"], false);
         assert_eq!(cfg["map_sync_status"], "idle");
@@ -703,6 +706,13 @@ mod tests {
         for cls in ["paved", "highway", "dirt", "tunnel", "rail"] {
             assert_eq!(roads["lines"][cls].as_array().unwrap().len(), 0);
         }
+        assert_eq!(roads["bike"]["bike_lane"].as_array().unwrap().len(), 0);
+        assert_eq!(roads["bike"]["paved_path"].as_array().unwrap().len(), 0);
+        assert_eq!(roads["bike"]["unpaved_trail"].as_array().unwrap().len(), 0);
+        assert_eq!(roads["bike"]["downhill_routes"].as_array().unwrap().len(), 0);
+        assert_eq!(roads["hazards"]["derelict_spans"].as_array().unwrap().len(), 0);
+        assert_eq!(roads["hazards"]["drawbridges"].as_array().unwrap().len(), 0);
+        assert_eq!(roads["hazards"]["stunt_jumps"].as_array().unwrap().len(), 0);
 
         let (status, _) = http_req(addr, "GET", "/api/map/basemap", None).await;
         assert_eq!(status, 404);
@@ -919,7 +929,9 @@ mod tests {
         assert_eq!(status, 200);
         let cfg: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(cfg["graph_loaded"], true);
+        assert_eq!(cfg["graph_source"], "gtavimap");
         assert_eq!(cfg["has_road_meta"], true);
+        assert_eq!(cfg["has_bike_meta"], false);
 
         let (status, headers, body) =
             http_req_with_headers(addr, "GET", "/api/map/roads", None).await;
@@ -937,7 +949,8 @@ mod tests {
             .read()
             .await
             .roads_json_cache
-            .get()
+            .read()
+            .unwrap()
             .is_some());
 
         let (status2, _, body2) = http_req_with_headers(addr, "GET", "/api/map/roads", None).await;
@@ -1012,6 +1025,55 @@ mod tests {
         assert!(!miss_snap.snapped_to_graph);
         assert_eq!(miss_snap.unsnapped_legs, vec![0]);
         assert!(miss_snap.surface.is_empty());
+
+        // Swapping in a new local v2 graph immediately refreshes /api/map/roads and warnings!
+        {
+            use gtbikevi_physics::{FLAG_DERELICT_SPAN, FLAG_HAS_BIKE_LANE, FLAG_ROAD_STREET};
+            let g2_json = r#"{"regions":{"main":{"nodes":[[0,0,0,[2]],[100,0,0,[0]]]}}}"#;
+            let lane = FLAG_HAS_BIKE_LANE | FLAG_ROAD_STREET;
+            let g2_meta = serde_json::json!({
+                "version": 2,
+                "source_kind": "local",
+                "node_count": 2,
+                "node_class": [0, 0],
+                "node_flags": [lane | FLAG_DERELICT_SPAN, lane]
+            })
+            .to_string();
+            let g2 = RoadGraph::load_from_json_with_meta(g2_json, None, Some(&g2_meta)).unwrap();
+            state.route_manager.write().await.set_graph_ready(Arc::new(g2));
+        }
+        let (st, body) = http_req(addr, "GET", "/api/map/config", None).await;
+        assert_eq!(st, 200);
+        let cfg2: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(cfg2["graph_source"], "local_rpf");
+        assert_eq!(cfg2["has_bike_meta"], true);
+
+        let (st, body) = http_req(addr, "GET", "/api/map/roads", None).await;
+        assert_eq!(st, 200);
+        let roads2: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(roads2["bike"]["bike_lane"].as_array().unwrap().len(), 1);
+        assert_eq!(roads2["hazards"]["derelict_spans"].as_array().unwrap().len(), 1);
+
+        let (st, body) = http_req(addr, "GET", "/api/routes", None).await;
+        assert_eq!(st, 200);
+        let list2: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let mixed2 = list2["routes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == "mixed-surface")
+            .unwrap();
+        assert_eq!(mixed2["has_derelict_warning"], true);
+        assert!(mixed2["warning_count"].as_u64().unwrap() >= 1);
+
+        let (st, body) = http_req(addr, "GET", "/api/routes/mixed-surface", None).await;
+        assert_eq!(st, 200);
+        let detail: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(detail["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["kind"] == "derelict_bridge_gap"));
 
         server.abort();
     }
@@ -1331,10 +1393,14 @@ mod tests {
         });
 
         let (status, body) =
-            http_req(addr2, "POST", "/api/map/sync", Some(r#"{"force":true}"#)).await;
+            http_req(addr2, "POST", "/api/map/sync", Some(r#"{"force":true,"mode":"remote"}"#)).await;
         assert_eq!(status, 202);
         let v: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(v["status"], "syncing");
+
+        let (status, _) =
+            http_req(addr2, "POST", "/api/map/sync", Some(r#"{"mode":"bogus"}"#)).await;
+        assert_eq!(status, 400);
 
         let (status, body) = http_req(addr2, "GET", "/api/map/config", None).await;
         assert_eq!(status, 200);

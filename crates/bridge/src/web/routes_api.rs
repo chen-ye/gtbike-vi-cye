@@ -24,14 +24,14 @@ use crate::map_sync::{HIGHWAY_SHIELDS_FILE, LANDMARKS_FILE, REGIONS_FILE};
 use crate::plugin_deploy::{self, PluginDeployStatus};
 use crate::routes::{
     anchors_from_geometry, downsample_trail, snap_route_with_graph_and_options, ActiveRouteSummary,
-    MapGraphState, RouteStartMode, RouteSummary,
+    MapGraphState, RouteDetailResponse, RouteStartMode, RouteSummary,
 };
 use crate::storage;
 use crate::tunnel::TunnelStatus;
 
 use super::{ActionKind, ActionWireKind, BridgeAction, UiSnapshot, WebState};
 
-const EMPTY_ROADS_JSON: &str = r#"{"has_meta":false,"classes":["paved","highway","dirt","tunnel","rail"],"lines":{"paved":[],"highway":[],"dirt":[],"tunnel":[],"rail":[]}}"#;
+const EMPTY_ROADS_JSON: &str = r#"{"has_meta":false,"classes":["paved","highway","dirt","tunnel","rail"],"lines":{"paved":[],"highway":[],"dirt":[],"tunnel":[],"rail":[]},"bike":{"bike_lane":[],"paved_path":[],"unpaved_trail":[],"downhill_routes":[]},"hazards":{"derelict_spans":[],"drawbridges":[],"stunt_jumps":[]}}"#;
 const MAX_TRAIL_POINTS: usize = 600;
 
 #[derive(Debug, Deserialize)]
@@ -48,8 +48,11 @@ pub(super) struct MapConfigResponse {
     graph_loaded: bool,
     graph_loading: bool,
     graph_nodes: usize,
+    graph_source: String,
     has_basemap: bool,
     has_road_meta: bool,
+    has_bike_meta: bool,
+    can_build_local_graph: bool,
     has_landmarks: bool,
     has_shields: bool,
     map_sync_status: String,
@@ -107,7 +110,9 @@ pub(super) async fn get_map_config(State(state): State<WebState>) -> Json<MapCon
         graph_loaded,
         graph_loading,
         graph_nodes,
+        graph_source,
         graph_has_meta,
+        has_bike_meta,
         map_sync_status,
         map_sync_error,
         map_dir,
@@ -117,12 +122,19 @@ pub(super) async fn get_map_config(State(state): State<WebState>) -> Json<MapCon
             mgr.graph_loaded(),
             mgr.graph_loading(),
             mgr.graph_nodes(),
+            mgr.graph_source().to_string(),
             mgr.graph_has_meta(),
+            mgr.graph_has_bike_meta(),
             mgr.map_sync_status().to_string(),
             mgr.map_sync_error(),
             mgr.map_dir.clone(),
         )
     };
+    let can_build_local_graph = tokio::task::spawn_blocking(|| {
+        crate::road_builder::detect_local_build_sources(None, None).available
+    })
+    .await
+    .unwrap_or(false);
     let has_basemap = map_dir.join("leonida-basemap.json").is_file();
     let has_road_meta = graph_has_meta || map_dir.join("road-meta.json").is_file();
     let has_landmarks = map_dir.join(LANDMARKS_FILE).is_file();
@@ -140,8 +152,11 @@ pub(super) async fn get_map_config(State(state): State<WebState>) -> Json<MapCon
         graph_loaded,
         graph_loading,
         graph_nodes,
+        graph_source,
         has_basemap,
         has_road_meta,
+        has_bike_meta,
+        can_build_local_graph,
         has_landmarks,
         has_shields,
         map_sync_status,
@@ -151,18 +166,29 @@ pub(super) async fn get_map_config(State(state): State<WebState>) -> Json<MapCon
     })
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum MapSyncMode {
+    #[default]
+    Auto,
+    Local,
+    Remote,
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct MapSyncBody {
     #[serde(default)]
     force: bool,
+    #[serde(default)]
+    mode: MapSyncMode,
 }
 
 pub(super) async fn post_map_sync(State(state): State<WebState>, body: Bytes) -> impl IntoResponse {
-    let force = if body.iter().all(|b| b.is_ascii_whitespace()) {
-        false
+    let req = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        MapSyncBody::default()
     } else {
         match serde_json::from_slice::<MapSyncBody>(&body) {
-            Ok(b) => b.force,
+            Ok(b) => b,
             Err(err) => {
                 return (
                     StatusCode::BAD_REQUEST,
@@ -183,6 +209,34 @@ pub(super) async fn post_map_sync(State(state): State<WebState>, body: Bytes) ->
             .into_response();
     }
 
+    {
+        let mgr = state.route_manager.read().await;
+        if mgr.graph_state.is_loading() {
+            return (
+                StatusCode::ACCEPTED,
+                Json(serde_json::json!({ "status": "syncing" })),
+            )
+                .into_response();
+        }
+    }
+
+    if req.mode == MapSyncMode::Local {
+        let local_ok = tokio::task::spawn_blocking(|| {
+            crate::road_builder::detect_local_build_sources(None, None).available
+        })
+        .await
+        .unwrap_or(false);
+        if !local_ok {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "local GTA VI game files (levels.rpf) and vicerpf are required for mode=\"local\""
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let map_dir = {
         let mut mgr = state.route_manager.write().await;
         if mgr.graph_state.is_loading() {
@@ -197,44 +251,73 @@ pub(super) async fn post_map_sync(State(state): State<WebState>, body: Bytes) ->
     };
 
     let rm = state.route_manager.clone();
-    tokio::task::spawn_blocking(move || match crate::map_sync::sync_map_cache(&map_dir, force) {
-        Ok(report) => {
-            eprintln!(
-                "[MAP] Sync finished (downloaded: {}, skipped: {})",
-                if report.downloaded.is_empty() {
-                    "none".to_string()
-                } else {
-                    report.downloaded.join(", ")
-                },
-                if report.skipped.is_empty() {
-                    "none".to_string()
-                } else {
-                    report.skipped.join(", ")
-                },
-            );
-            {
+    let force = req.force;
+    let mode = req.mode;
+    tokio::task::spawn_blocking(move || {
+        let sync_res = match mode {
+            MapSyncMode::Local => {
+                let opts = crate::road_builder::RoadBuildOptions {
+                    out_dir: map_dir.clone(),
+                    ..Default::default()
+                };
+                crate::road_builder::build_road_network(&opts).map(|report| {
+                    eprintln!(
+                        "[MAP] Local build finished ({} nodes, {} edges, {} shapes, {} stunt jumps, {} downhill routes)",
+                        report.output_nodes,
+                        report.output_undirected_edges,
+                        report.output_shapes,
+                        report.stunt_jumps,
+                        report.downhill_routes,
+                    );
+                })
+            }
+            MapSyncMode::Remote | MapSyncMode::Auto => {
+                let remote_only = mode == MapSyncMode::Remote;
+                crate::map_sync::sync_map_cache_with_options(&map_dir, force, remote_only).map(
+                    |report| {
+                        eprintln!(
+                            "[MAP] Sync finished (downloaded: {}, skipped: {})",
+                            if report.downloaded.is_empty() {
+                                "none".to_string()
+                            } else {
+                                report.downloaded.join(", ")
+                            },
+                            if report.skipped.is_empty() {
+                                "none".to_string()
+                            } else {
+                                report.skipped.join(", ")
+                            },
+                        );
+                    },
+                )
+            }
+        };
+        match sync_res {
+            Ok(()) => {
+                {
+                    let mut mgr = rm.blocking_write();
+                    mgr.graph_state = MapGraphState::LoadingGraph;
+                }
+                match gtbikevi_physics::RoadGraph::load_from_dir(&map_dir) {
+                    Ok(graph) => {
+                        let nodes = graph.node_count();
+                        let mut mgr = rm.blocking_write();
+                        mgr.set_graph_ready(Arc::new(graph));
+                        eprintln!("[ROUTE] Loaded synced Leonida road graph ({nodes} nodes)");
+                    }
+                    Err(err) => {
+                        let mut mgr = rm.blocking_write();
+                        mgr.graph_state =
+                            MapGraphState::Failed(format!("failed to load road graph: {err}"));
+                        eprintln!("[ROUTE] Failed to load synced road graph: {err}");
+                    }
+                }
+            }
+            Err(err) => {
                 let mut mgr = rm.blocking_write();
-                mgr.graph_state = MapGraphState::LoadingGraph;
+                mgr.graph_state = MapGraphState::Failed(err.to_string());
+                eprintln!("[MAP] Sync failed: {err}");
             }
-            match gtbikevi_physics::RoadGraph::load_from_dir(&map_dir) {
-                Ok(graph) => {
-                    let nodes = graph.node_count();
-                    let mut mgr = rm.blocking_write();
-                    mgr.set_graph_ready(Arc::new(graph));
-                    eprintln!("[ROUTE] Loaded synced Leonida road graph ({nodes} nodes)");
-                }
-                Err(err) => {
-                    let mut mgr = rm.blocking_write();
-                    mgr.graph_state =
-                        MapGraphState::Failed(format!("failed to load road graph: {err}"));
-                    eprintln!("[ROUTE] Failed to load synced road graph: {err}");
-                }
-            }
-        }
-        Err(err) => {
-            let mut mgr = rm.blocking_write();
-            mgr.graph_state = MapGraphState::Failed(err.to_string());
-            eprintln!("[MAP] Sync failed: {err}");
         }
     });
 
@@ -512,25 +595,30 @@ pub(super) async fn post_tunnel_stop(State(state): State<WebState>) -> Json<Tunn
 }
 
 pub(super) async fn get_map_roads(State(state): State<WebState>) -> impl IntoResponse {
-    let (graph_opt, graph_loading, cache) = {
+    let (graph_opt, graph_gen, graph_loading, cache) = {
         let mgr = state.route_manager.read().await;
         (
             mgr.road_graph(),
+            mgr.graph_generation,
             mgr.graph_loading(),
             mgr.roads_json_cache.clone(),
         )
     };
 
-    if let Some(cached) = cache.get() {
-        return (
-            StatusCode::OK,
-            [
-                (header::CONTENT_TYPE, "application/json"),
-                (header::CACHE_CONTROL, "public, max-age=3600"),
-            ],
-            cached.clone(),
-        )
-            .into_response();
+    if let Ok(guard) = cache.read() {
+        if let Some((cached_gen, ref json)) = *guard {
+            if cached_gen == graph_gen {
+                return (
+                    StatusCode::OK,
+                    [
+                        (header::CONTENT_TYPE, "application/json"),
+                        (header::CACHE_CONTROL, "public, max-age=3600"),
+                    ],
+                    json.as_ref().clone(),
+                )
+                    .into_response();
+            }
+        }
     }
 
     let Some(graph) = graph_opt else {
@@ -551,15 +639,24 @@ pub(super) async fn get_map_roads(State(state): State<WebState>) -> impl IntoRes
     };
 
     let json = tokio::task::spawn_blocking(move || {
-        cache
-            .get_or_init(|| {
-                let overlay = graph.export_road_lines();
-                serde_json::to_string(&overlay).unwrap_or_else(|_| {
-                    serde_json::to_string(&RoadOverlayLines::empty(false))
-                        .unwrap_or_else(|_| EMPTY_ROADS_JSON.to_string())
-                })
-            })
-            .clone()
+        if let Ok(guard) = cache.read() {
+            if let Some((cached_gen, ref json)) = *guard {
+                if cached_gen == graph_gen {
+                    return json.as_ref().clone();
+                }
+            }
+        }
+        let overlay = graph.export_road_lines();
+        let serialized = serde_json::to_string(&overlay).unwrap_or_else(|_| {
+            serde_json::to_string(&RoadOverlayLines::empty(false))
+                .unwrap_or_else(|_| EMPTY_ROADS_JSON.to_string())
+        });
+        if let Ok(mut guard) = cache.write() {
+            if guard.as_ref().is_none_or(|(g, _)| *g <= graph_gen) {
+                *guard = Some((graph_gen, Arc::new(serialized.clone())));
+            }
+        }
+        serialized
     })
     .await
     .unwrap_or_else(|_| EMPTY_ROADS_JSON.to_string());
@@ -604,10 +701,27 @@ pub(super) struct RouteListResponse {
 }
 
 pub(super) async fn get_routes(State(state): State<WebState>) -> Json<RouteListResponse> {
-    let mgr = state.route_manager.read().await;
-    let routes: Vec<RouteSummary> = mgr.list_routes().iter().map(RouteSummary::from).collect();
-    let active_id = mgr.active.as_ref().map(|a| a.route.id.clone());
-    let graph_loaded = mgr.graph_loaded();
+    let (raw_routes, active_id, graph_opt) = {
+        let mgr = state.route_manager.read().await;
+        (
+            mgr.list_routes(),
+            mgr.active.as_ref().map(|a| a.route.id.clone()),
+            mgr.road_graph(),
+        )
+    };
+    let graph_loaded = graph_opt.is_some();
+    let routes: Vec<RouteSummary> = if let Some(graph) = graph_opt {
+        tokio::task::spawn_blocking(move || {
+            raw_routes
+                .iter()
+                .map(|r| RouteSummary::from_with_graph(r, Some(graph.as_ref())))
+                .collect()
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        raw_routes.iter().map(RouteSummary::from).collect()
+    };
     Json(RouteListResponse {
         routes,
         active_id,
@@ -619,9 +733,22 @@ pub(super) async fn get_route_by_id(
     State(state): State<WebState>,
     AxumPath(id): AxumPath<String>,
 ) -> impl IntoResponse {
-    let mgr = state.route_manager.read().await;
-    match mgr.load_route(&id) {
-        Ok(route) => (StatusCode::OK, Json(route)).into_response(),
+    let (res, graph_opt) = {
+        let mgr = state.route_manager.read().await;
+        (mgr.load_route(&id), mgr.road_graph())
+    };
+    match res {
+        Ok(route) => {
+            let warnings = if let Some(graph) = graph_opt {
+                let geom = route.geometry.clone();
+                tokio::task::spawn_blocking(move || graph.compute_route_warnings(&geom))
+                    .await
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            (StatusCode::OK, Json(RouteDetailResponse { route, warnings })).into_response()
+        }
         Err(err) => (
             io_error_status(&err),
             Json(serde_json::json!({ "error": err.to_string() })),

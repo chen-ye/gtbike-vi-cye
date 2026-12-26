@@ -72,13 +72,18 @@ GTBikeVI leaves `F1`–`F3` and `F5`–`F10` unbound for VODKA. `F4` opens ViceM
 </table>
 
 - Browse live rides and active routes in `View` mode; click `New Route` or `Edit` to drop anchors, drag pins, or drag legs along roads.
-- Toggle `Roads` for the road surface overlay (highway, paved, dirt, tunnel, rail) and `Landmarks` for points of interest, alongside region labels, highway shields, elevation, and surface breakdowns.
+- Open the `Layers` popover (`Layers`, `Center`, `+`, `−` map toolbar) to switch `Day`/`Night`, toggle `Bike & Hazards` (simplified green overlay for bike lanes, paved paths, and unpaved trails, plus downhill bike routes and badges for broken bridges, drawbridges, and stunt jumps), `Roads` (highway, paved, dirt, tunnel, rail), and `Landmarks`, or click `Build/Rebuild Local Graph`.
+- Route planning defaults to `Avoid stunt jumps / broken bridges` in `Routing` and shows clickable warning pills and elevation markers for hazards along a route (with a `Re-snap around gaps` prompt on older routes that cross broken spans).
 - Import `.gpx` tracks, export saved routes as GPX 1.1, or convert your current ride trail into a route.
 
-When road graph files are missing, `#routes` prompts you inline to download them into `~/.config/gtbikevi/leonida-map/` (no silent first-boot requests). For optional road surface classes (`road-meta.json`), extract from your read-only GTA VI install using [`vicerpf`](https://github.com/0x000NULL/vicerpf/releases):
+When road graph files are missing, `#routes` prompts you inline to download them into `~/.config/gtbikevi/leonida-map/` (no silent first-boot requests). To generate the full local Leonida road graph — including game-coded bike lanes, downhill bike routes, and stunt-jump/bridge metadata — directly from your read-only GTA VI install with [`vicerpf`](https://github.com/0x000NULL/vicerpf/releases):
 
 ```powershell
-uv run python scripts/build-road-meta.py --validate
+# Build local road graph, bike lanes, downhill routes, and hazard metadata
+.\GTBikeVI.exe map build
+
+# Or download the base road graph when game files / vicerpf are unavailable
+.\GTBikeVI.exe map sync --remote-only
 ```
 
 ## Headless CLI and files
@@ -89,7 +94,7 @@ Data layout:
 - `~/.config/gtbikevi/config.toml`: Persistent `#settings` values (`defaults < config.toml < CLI flags`; mock toggles are never saved).
 - `~/.config/gtbikevi/active-session.jsonl`: Append-only active ride journal resumed across crashes until `Reset Ride`.
 - `~/.config/gtbikevi/routes/`: Saved editable route JSON files (GPX 1.1 is used for import/export interchange).
-- `~/.config/gtbikevi/leonida-map/`: Cached Leonida road graph, shapes, regions, tile metadata, and optional `road-meta.json`.
+- `~/.config/gtbikevi/leonida-map/`: Cached Leonida road graph, shapes, regions, tile metadata, and `road-meta.json` (v2 bike-lane, downhill-route, and hazard metadata).
 - `recordings/`: Exported GPX 1.1 rides.
 
 ## Building from source

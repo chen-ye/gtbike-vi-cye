@@ -125,10 +125,59 @@
  */
 
 /**
+ * @typedef {Object} DownhillRoute
+ * @property {string} id
+ * @property {string} label
+ * @property {number} drop_m
+ * @property {number} length_m
+ * @property {number} avg_grade_pct
+ * @property {Array<[number, number, number]>} points
+ */
+
+/**
+ * @typedef {Object} HazardPoint
+ * @property {number} x
+ * @property {number} y
+ * @property {number} z
+ * @property {number} length_m
+ */
+
+/**
+ * @typedef {Object} BikeOverlayLines
+ * @property {Array<Array<[number, number]>>} bike_lane
+ * @property {Array<Array<[number, number]>>} paved_path
+ * @property {Array<Array<[number, number]>>} unpaved_trail
+ * @property {DownhillRoute[]} downhill_routes
+ */
+
+/**
+ * @typedef {Object} HazardOverlayLines
+ * @property {HazardPoint[]} derelict_spans
+ * @property {HazardPoint[]} drawbridges
+ * @property {Array<[number, number, number]>} stunt_jumps
+ */
+
+/**
  * @typedef {Object} MapRoadsPayload
  * @property {boolean} has_meta
  * @property {string[]} classes
  * @property {Record<string, number[][]>} lines
+ * @property {BikeOverlayLines} [bike]
+ * @property {HazardOverlayLines} [hazards]
+ */
+
+/**
+ * @typedef {'derelict_bridge_gap' | 'drawbridge' | 'stunt_jump'} RouteWarningKind
+ */
+
+/**
+ * @typedef {Object} RouteWarning
+ * @property {RouteWarningKind} kind
+ * @property {number} start_m
+ * @property {number} end_m
+ * @property {number} x
+ * @property {number} y
+ * @property {string} label
  */
 
 /**
@@ -143,6 +192,7 @@
  * @property {number} alley_penalty
  * @property {number} backtrack_penalty
  * @property {number} uturn_penalty_m
+ * @property {boolean} [avoid_stunt_jumps]
  */
 
 /**
@@ -159,6 +209,8 @@
  * @property {number[]} profile_samples
  * @property {Array<[number, number]>} [shape_preview]
  * @property {RouteSurface | null} [surface]
+ * @property {number} [warning_count]
+ * @property {boolean} [has_derelict_warning]
  * @property {number} updated_at_unix_s
  */
 
@@ -183,6 +235,10 @@
  */
 
 /**
+ * @typedef {RouteDefinition & { warnings?: RouteWarning[] }} RouteDetailResponse
+ */
+
+/**
  * @typedef {Object} SnappedRoute
  * @property {RouteAnchor[]} anchors
  * @property {RouteWaypoint[]} waypoints
@@ -194,6 +250,7 @@
  * @property {SurfaceSpan[]} [surface_spans]
  * @property {number[]} [leg_geom_offsets]
  * @property {number[]} [unsnapped_legs]
+ * @property {RouteWarning[]} [warnings]
  * @property {boolean} [snapped_to_graph]
  * @property {RoutingOptions} [routing]
  */
@@ -274,12 +331,19 @@
  */
 
 /**
+ * @typedef {'auto' | 'local' | 'remote'} MapSyncMode
+ */
+
+/**
  * @typedef {Object} MapConfig
  * @property {boolean} graph_loaded
  * @property {boolean} [graph_loading]
  * @property {number} graph_nodes
+ * @property {'local_rpf' | 'gtavimap' | 'none'} [graph_source]
  * @property {boolean} has_basemap
  * @property {boolean} [has_road_meta]
+ * @property {boolean} [has_bike_meta]
+ * @property {boolean} [can_build_local_graph]
  * @property {boolean} [has_landmarks]
  * @property {boolean} [has_shields]
  * @property {'idle' | 'syncing' | 'error'} [map_sync_status]
@@ -626,15 +690,18 @@ export class BridgeClient extends EventTarget {
   }
 
   /**
-   * Trigger background download/sync of Leonida road graph assets.
+   * Trigger background download/sync or local rebuild of Leonida road graph assets.
    * @param {boolean} [force]
+   * @param {MapSyncMode} [mode]
    * @returns {Promise<{ ok?: boolean; status?: string; map_sync_status?: string; error?: string | null }>}
    */
-  syncMapData(force = false) {
+  syncMapData(force = false, mode = undefined) {
+    /** @type {{ force: boolean; mode?: MapSyncMode }} */
+    const body = mode ? { force, mode } : { force };
     return this.#requestJson('/api/map/sync', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ force }),
+      body: JSON.stringify(body),
     });
   }
 
@@ -757,7 +824,7 @@ export class BridgeClient extends EventTarget {
 
   /**
    * @param {string} id
-   * @returns {Promise<RouteDefinition>}
+   * @returns {Promise<RouteDetailResponse>}
    */
   getRoute(id) {
     return this.#requestJson(`/api/routes/${encodeURIComponent(id)}`);

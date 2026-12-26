@@ -559,6 +559,241 @@ function rasterizeHighwayShieldIcon(kind, theme) {
 }
 
 /**
+ * @typedef {'stunt_jump' | 'derelict_span' | 'drawbridge'} HazardIconKind
+ * @typedef {'hazard-stunt-jump' | 'hazard-derelict-span' | 'hazard-drawbridge'} HazardIconId
+ */
+
+export const DOWNHILL_ARROW_ICON_ID = 'downhill-arrow';
+
+/** @type {Readonly<Record<HazardIconKind, HazardIconId>>} */
+export const HAZARD_ICON_IDS = Object.freeze({
+  stunt_jump: 'hazard-stunt-jump',
+  derelict_span: 'hazard-derelict-span',
+  drawbridge: 'hazard-drawbridge',
+});
+
+/**
+ * Resolve the MapLibre sprite ID for a hazard kind.
+ * @param {HazardIconKind | string | null | undefined} kind
+ * @returns {HazardIconId}
+ */
+export function hazardIconId(kind) {
+  if (kind === 'derelict_span') return HAZARD_ICON_IDS.derelict_span;
+  if (kind === 'drawbridge') return HAZARD_ICON_IDS.drawbridge;
+  return HAZARD_ICON_IDS.stunt_jump;
+}
+
+const HAZARD_LOGICAL_SIZE = 22;
+const HAZARD_CANVAS_SIZE = HAZARD_LOGICAL_SIZE * ICON_PIXEL_RATIO;
+
+/**
+ * Synchronously rasterize a white SDF chevron pointing along `+X` for downhill MTB lines.
+ * Registered with `{ pixelRatio: 2, sdf: true }` so MapLibre tints it per theme via `icon-color`.
+ * @returns {ImageData | null}
+ */
+export function rasterizeDownhillArrowIcon() {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = ARROW_CANVAS_SIZE;
+  canvas.height = ARROW_CANVAS_SIZE;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.clearRect(0, 0, ARROW_CANVAS_SIZE, ARROW_CANVAS_SIZE);
+  ctx.scale(ICON_PIXEL_RATIO, ICON_PIXEL_RATIO);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.strokeStyle = '#ffffff';
+  ctx.lineWidth = 2.8;
+  ctx.beginPath();
+  ctx.moveTo(5.0, 3.2);
+  ctx.lineTo(11.2, 8.0);
+  ctx.lineTo(5.0, 12.8);
+  ctx.stroke();
+
+  return ctx.getImageData(0, 0, ARROW_CANVAS_SIZE, ARROW_CANVAS_SIZE);
+}
+
+/**
+ * Trace a rounded diamond silhouette inside `22x22` logical coordinates.
+ * @param {CanvasRenderingContext2D} ctx
+ * @param {number} cx
+ * @param {number} cy
+ * @param {number} r
+ */
+function traceDiamond(ctx, cx, cy, r) {
+  ctx.beginPath();
+  ctx.moveTo(cx, cy - r);
+  ctx.lineTo(cx + r, cy);
+  ctx.lineTo(cx, cy + r);
+  ctx.lineTo(cx - r, cy);
+  ctx.closePath();
+}
+
+/**
+ * Trace a rounded warning triangle silhouette inside `22x22` logical coordinates.
+ * @param {CanvasRenderingContext2D} ctx
+ */
+function traceWarningTriangle(ctx) {
+  ctx.beginPath();
+  ctx.moveTo(11, 2.4);
+  ctx.lineTo(19.6, 18.2);
+  ctx.lineTo(2.4, 18.2);
+  ctx.closePath();
+}
+
+/**
+ * Synchronously rasterize a high-contrast 2× warning badge (`44×44` px) for a road hazard.
+ * @param {HazardIconKind} kind
+ * @returns {ImageData | null}
+ */
+export function rasterizeHazardIcon(kind) {
+  if (typeof document === 'undefined') return null;
+  const canvas = document.createElement('canvas');
+  canvas.width = HAZARD_CANVAS_SIZE;
+  canvas.height = HAZARD_CANVAS_SIZE;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  ctx.clearRect(0, 0, HAZARD_CANVAS_SIZE, HAZARD_CANVAS_SIZE);
+  ctx.scale(ICON_PIXEL_RATIO, ICON_PIXEL_RATIO);
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  switch (kind) {
+    case 'stunt_jump': {
+      traceDiamond(ctx, 11, 11, 9.5);
+      ctx.strokeStyle = BADGE_OUTER;
+      ctx.lineWidth = 2.6;
+      ctx.stroke();
+
+      traceDiamond(ctx, 11, 11, 8.8);
+      ctx.fillStyle = '#1c1409';
+      ctx.fill();
+      ctx.strokeStyle = '#f97316';
+      ctx.lineWidth = 1.65;
+      ctx.stroke();
+
+      // Solid launch ramp rising left-to-right
+      ctx.beginPath();
+      ctx.moveTo(5.8, 13.8);
+      ctx.lineTo(11.6, 13.8);
+      ctx.lineTo(11.6, 10.6);
+      ctx.closePath();
+      ctx.fillStyle = '#fb923c';
+      ctx.fill();
+
+      // Airborne jump arc + landing tick
+      ctx.beginPath();
+      ctx.moveTo(11.9, 9.8);
+      ctx.quadraticCurveTo(14.3, 6.9, 16.4, 11.4);
+      ctx.strokeStyle = '#fef3c7';
+      ctx.lineWidth = 1.45;
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(15.2, 10.6);
+      ctx.lineTo(16.5, 11.8);
+      ctx.lineTo(17.1, 10.0);
+      ctx.stroke();
+      break;
+    }
+    case 'derelict_span': {
+      traceWarningTriangle(ctx);
+      ctx.strokeStyle = BADGE_OUTER;
+      ctx.lineWidth = 3.6;
+      ctx.stroke();
+
+      traceWarningTriangle(ctx);
+      ctx.fillStyle = '#1b1012';
+      ctx.fill();
+      ctx.strokeStyle = '#ef4444';
+      ctx.lineWidth = 1.85;
+      ctx.stroke();
+
+      // Broken bridge deck with center gap
+      ctx.strokeStyle = GLYPH_INK;
+      ctx.lineWidth = 1.7;
+      ctx.beginPath();
+      ctx.moveTo(6.2, 13.2);
+      ctx.lineTo(9.4, 13.2);
+      ctx.moveTo(12.6, 13.2);
+      ctx.lineTo(15.8, 13.2);
+      ctx.stroke();
+
+      // Red-amber drop bars inside the collapsed gap
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(9.6, 13.8);
+      ctx.lineTo(10.3, 15.8);
+      ctx.moveTo(12.4, 13.8);
+      ctx.lineTo(11.7, 15.8);
+      ctx.stroke();
+      break;
+    }
+    case 'drawbridge': {
+      traceRoundedRect(ctx, 1.3, 1.3, 19.4, 19.4, 5.4);
+      ctx.fillStyle = BADGE_OUTER;
+      ctx.fill();
+
+      traceRoundedRect(ctx, 2.2, 2.2, 17.6, 17.6, 4.6);
+      ctx.fillStyle = '#17140d';
+      ctx.fill();
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1.65;
+      ctx.stroke();
+
+      // Raised bascule bridge leaves + abutments
+      ctx.strokeStyle = GLYPH_INK;
+      ctx.lineWidth = 1.65;
+      ctx.beginPath();
+      ctx.moveTo(4.8, 13.6);
+      ctx.lineTo(7.4, 13.6);
+      ctx.lineTo(10.1, 7.8);
+      ctx.moveTo(17.2, 13.6);
+      ctx.lineTo(14.6, 13.6);
+      ctx.lineTo(11.9, 7.8);
+      ctx.stroke();
+
+      // Water / gap warning bar below raised span
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1.35;
+      ctx.beginPath();
+      ctx.moveTo(6.2, 16.4);
+      ctx.lineTo(15.8, 16.4);
+      ctx.stroke();
+      break;
+    }
+  }
+
+  return ctx.getImageData(0, 0, HAZARD_CANVAS_SIZE, HAZARD_CANVAS_SIZE);
+}
+
+/**
+ * Register the SDF downhill directional arrow and all three hazard warning badge icons
+ * on a MapLibre `Map` instance at 2× pixel ratio. Safe to invoke on every `style.load` event.
+ * @param {import('maplibre-gl').Map} map
+ */
+export function registerBikeOverlayIcons(map) {
+  if (!map.hasImage(DOWNHILL_ARROW_ICON_ID)) {
+    const arrow = rasterizeDownhillArrowIcon();
+    if (arrow) {
+      map.addImage(DOWNHILL_ARROW_ICON_ID, arrow, { pixelRatio: ICON_PIXEL_RATIO, sdf: true });
+    }
+  }
+  /** @type {readonly HazardIconKind[]} */
+  const kinds = ['stunt_jump', 'derelict_span', 'drawbridge'];
+  for (const kind of kinds) {
+    const id = HAZARD_ICON_IDS[kind];
+    if (map.hasImage(id)) continue;
+    const img = rasterizeHazardIcon(kind);
+    if (!img) continue;
+    map.addImage(id, img, { pixelRatio: ICON_PIXEL_RATIO });
+  }
+}
+
+/**
  * Register all 5 highway shield family sprites (`interstate`, `us`, `state`, `county`, `toll`)
  * for `theme` at 2× pixel ratio with 9-slice `stretchX`/`stretchY`/`content` metadata.
  * Safe to invoke on every `style.load` event; skips IDs already present on the style.

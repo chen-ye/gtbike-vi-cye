@@ -44,6 +44,9 @@ jobs:
       - name: Build release bridge and unified desktop app
         run: cargo build --release -p gtbikevi-bridge -p gtbikevi-desktop
 
+      - name: Check map build CLI help
+        run: .\target\release\gtbikevi-bridge.exe map build --help
+
       - name: Upload release bridge binary for E2E tests
         uses: actions/upload-artifact@v4
         with:
@@ -90,18 +93,3 @@ jobs:
       # GitHub Actions sets CI=true, so playwright.config.js uses SwiftShader WebGL here (hardware D3D11 locally).
       - name: Run Playwright E2E tests
         run: bun run test:e2e
-
-  scripts:
-    name: Scripts (smoke check)
-    runs-on: windows-latest
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
-
-      - name: Install Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-
-      - name: Check build-road-meta.py CLI
-        run: python scripts/build-road-meta.py --help

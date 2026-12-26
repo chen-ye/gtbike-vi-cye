@@ -22,11 +22,15 @@ import {
   prefersReducedMotion,
 } from './map-common.js';
 import {
+  DOWNHILL_ARROW_ICON_ID,
+  hazardIconId,
+  registerBikeOverlayIcons,
   registerHighwayShieldIcons,
   registerMapPoiIcons,
   registerRouteArrowIcons,
 } from './map-icons.js';
 import { hasLiveRiderPos } from './ride-store.js';
+import { BIKE_COLORS, buildBikeGeoJson, buildHazardsGeoJson } from './route-model.js';
 
 /**
  * @typedef {import('./client.js').BridgeClient} BridgeClient
@@ -40,9 +44,140 @@ const MINIMAP_ZOOM = 14.5;
 const MINIMAP_MIN_ZOOM = 8;
 const MINIMAP_MAX_ZOOM = 16;
 const MINIMAP_ZOOM_STEP = 0.75;
+const MINIMAP_THEME = /** @type {'night' | 'day'} */ ('night');
+const BIKE_OVERLAY_MIN_ZOOM = 12.5;
 
-/** @returns {import('maplibre-gl').StyleSpecification} */
-function buildMinimapStyle() {
+/**
+ * Subtle cycling infrastructure and major hazard layers kept strictly beneath route and trail strokes.
+ * @param {'night' | 'day'} theme
+ * @returns {Array<import('maplibre-gl').LineLayerSpecification | import('maplibre-gl').SymbolLayerSpecification>}
+ */
+function buildMinimapBikeLayers(theme) {
+  const bikeColors = BIKE_COLORS[theme];
+  const arrowHaloColor = theme === 'day' ? 'rgba(244, 241, 234, 0.85)' : 'rgba(10, 14, 20, 0.85)';
+  return [
+    {
+      id: 'bike-lane-left',
+      type: 'line',
+      source: 'bike-infra',
+      minzoom: BIKE_OVERLAY_MIN_ZOOM,
+      filter: ['==', ['get', 'kind'], 'bike_lane'],
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': bikeColors.primary,
+        'line-width': ['interpolate', ['linear'], ['zoom'], 12.5, 1.0, 14.5, 1.35, 16, 1.75],
+        'line-offset': ['interpolate', ['linear'], ['zoom'], 12.5, -1.9, 14.5, -2.8, 16, -3.7],
+        'line-opacity': 0.56,
+      },
+    },
+    {
+      id: 'bike-lane-right',
+      type: 'line',
+      source: 'bike-infra',
+      minzoom: BIKE_OVERLAY_MIN_ZOOM,
+      filter: ['==', ['get', 'kind'], 'bike_lane'],
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': bikeColors.primary,
+        'line-width': ['interpolate', ['linear'], ['zoom'], 12.5, 1.0, 14.5, 1.35, 16, 1.75],
+        'line-offset': ['interpolate', ['linear'], ['zoom'], 12.5, 1.9, 14.5, 2.8, 16, 3.7],
+        'line-opacity': 0.56,
+      },
+    },
+    {
+      id: 'bike-paved-path',
+      type: 'line',
+      source: 'bike-infra',
+      minzoom: BIKE_OVERLAY_MIN_ZOOM,
+      filter: ['==', ['get', 'kind'], 'paved_path'],
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': bikeColors.primary,
+        'line-width': ['interpolate', ['linear'], ['zoom'], 12.5, 1.5, 14.5, 2.1, 16, 2.7],
+        'line-opacity': 0.6,
+      },
+    },
+    {
+      id: 'bike-unpaved-trail',
+      type: 'line',
+      source: 'bike-infra',
+      minzoom: BIKE_OVERLAY_MIN_ZOOM,
+      filter: ['==', ['get', 'kind'], 'unpaved_trail'],
+      layout: { 'line-cap': 'butt', 'line-join': 'round' },
+      paint: {
+        'line-color': bikeColors.primary,
+        'line-width': ['interpolate', ['linear'], ['zoom'], 12.5, 1.5, 14.5, 2.1, 16, 2.7],
+        'line-dasharray': [2.2, 1.8],
+        'line-opacity': 0.6,
+      },
+    },
+    {
+      id: 'bike-downhill-line',
+      type: 'line',
+      source: 'bike-downhill',
+      minzoom: BIKE_OVERLAY_MIN_ZOOM,
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': bikeColors.downhill,
+        'line-width': ['interpolate', ['linear'], ['zoom'], 12.5, 1.9, 14.5, 2.5, 16, 3.2],
+        'line-opacity': 0.65,
+      },
+    },
+    {
+      id: 'bike-downhill-arrows',
+      type: 'symbol',
+      source: 'bike-downhill',
+      minzoom: BIKE_OVERLAY_MIN_ZOOM,
+      layout: {
+        'symbol-placement': 'line',
+        'symbol-spacing': 72,
+        'icon-image': DOWNHILL_ARROW_ICON_ID,
+        'icon-size': ['interpolate', ['linear'], ['zoom'], 12.5, 0.52, 14.5, 0.68, 16, 0.8],
+        'icon-rotation-alignment': 'map',
+        'icon-pitch-alignment': 'map',
+        'icon-keep-upright': false,
+        'icon-allow-overlap': false,
+        'icon-ignore-placement': true,
+      },
+      paint: {
+        'icon-color': bikeColors.downhill,
+        'icon-halo-color': arrowHaloColor,
+        'icon-halo-width': 1.0,
+        'icon-opacity': 0.82,
+      },
+    },
+    {
+      id: 'road-hazards-major',
+      type: 'symbol',
+      source: 'road-hazards',
+      minzoom: BIKE_OVERLAY_MIN_ZOOM,
+      filter: ['==', ['get', 'major'], true],
+      layout: {
+        'icon-image': [
+          'match',
+          ['get', 'kind'],
+          'derelict_span',
+          hazardIconId('derelict_span'),
+          'drawbridge',
+          hazardIconId('drawbridge'),
+          hazardIconId('stunt_jump'),
+        ],
+        'icon-size': ['interpolate', ['linear'], ['zoom'], 12.5, 0.62, 14.5, 0.74, 16, 0.86],
+        'icon-padding': 2,
+        'icon-allow-overlap': false,
+      },
+      paint: {
+        'icon-opacity': 0.85,
+      },
+    },
+  ];
+}
+
+/**
+ * @param {'night' | 'day'} [theme]
+ * @returns {import('maplibre-gl').StyleSpecification}
+ */
+function buildMinimapStyle(theme = MINIMAP_THEME) {
   return {
     version: 8,
     glyphs: MAP_GLYPHS_URL,
@@ -53,6 +188,18 @@ function buildMinimapStyle() {
         tileSize: 256,
         minzoom: 8,
         maxzoom: 16,
+      },
+      'bike-infra': {
+        type: 'geojson',
+        data: EMPTY_LINE_FC,
+      },
+      'bike-downhill': {
+        type: 'geojson',
+        data: EMPTY_LINE_FC,
+      },
+      'road-hazards': {
+        type: 'geojson',
+        data: EMPTY_POINT_FC,
       },
       'region-labels': {
         type: 'geojson',
@@ -91,9 +238,10 @@ function buildMinimapStyle() {
         source: 'leonida',
         paint: { 'raster-fade-duration': 100 },
       },
-      ...buildRegionSymbolLayers('night', { subtle: true }),
-      buildShieldSymbolLayer('night', { subtle: true }),
-      ...buildLandmarkLayers('night', { subtle: true, visible: true, includeSelection: false }),
+      ...buildMinimapBikeLayers(theme),
+      ...buildRegionSymbolLayers(theme, { subtle: true }),
+      buildShieldSymbolLayer(theme, { subtle: true }),
+      ...buildLandmarkLayers(theme, { subtle: true, visible: true, includeSelection: false }),
       {
         id: 'active-route-casing',
         type: 'line',
@@ -138,7 +286,7 @@ function buildMinimapStyle() {
           'line-opacity': 0.92,
         },
       },
-      buildRouteArrowLayer('active-route-dir-arrows', 'active-route', 'night'),
+      buildRouteArrowLayer('active-route-dir-arrows', 'active-route', theme),
       {
         id: 'next-wp-halo',
         type: 'circle',
@@ -193,12 +341,19 @@ export class GtbRideMinimap extends LitElement {
   /** @type {string} */
   #lastActiveRouteKey = '';
   #overlaysRequested = false;
+  #bikeOverlayRequested = false;
   /** @type {GeoJSON.FeatureCollection<GeoJSON.Point>} */
   #regionsFc = EMPTY_POINT_FC;
   /** @type {GeoJSON.FeatureCollection<GeoJSON.Point>} */
   #shieldsFc = EMPTY_POINT_FC;
   /** @type {GeoJSON.FeatureCollection<GeoJSON.Point>} */
   #landmarksFc = EMPTY_POINT_FC;
+  /** @type {GeoJSON.FeatureCollection<GeoJSON.LineString>} */
+  #bikeLinesFc = EMPTY_LINE_FC;
+  /** @type {GeoJSON.FeatureCollection<GeoJSON.LineString>} */
+  #bikeDownhillFc = EMPTY_LINE_FC;
+  /** @type {GeoJSON.FeatureCollection<GeoJSON.Point>} */
+  #hazardsFc = EMPTY_POINT_FC;
 
   constructor() {
     super();
@@ -279,6 +434,9 @@ export class GtbRideMinimap extends LitElement {
     if (!this.webglUnavailable && !this.#map) {
       this.#initMap();
     }
+    if (changed.has('client') && this.client && this.#map && !this.webglUnavailable) {
+      void this.#loadBikeOverlay();
+    }
     if (changed.has('snapshot')) {
       const nextRouteKey = `${this.snapshot?.active_route?.id ?? ''}:${Boolean(this.snapshot?.active_route?.reverse)}`;
       if (nextRouteKey !== this.#lastActiveRouteKey) {
@@ -324,6 +482,55 @@ export class GtbRideMinimap extends LitElement {
       this.#regionsFc.features.length > 0 ||
       this.#shieldsFc.features.length > 0 ||
       this.#landmarksFc.features.length > 0;
+  }
+
+  async #loadBikeOverlay() {
+    if (!this.client || !this.#map || this.#bikeOverlayRequested) return;
+    this.#bikeOverlayRequested = true;
+    try {
+      const cfg = await this.client.getMapConfig();
+      if (!this.#map || cfg?.has_bike_meta !== true) return;
+      const roadsPayload = await this.client.getMapRoads();
+      if (!this.#map) return;
+      const bikeGeo = buildBikeGeoJson(roadsPayload);
+      const hazardsGeo = buildHazardsGeoJson(roadsPayload);
+      const majorHazards = hazardsGeo.features.filter((f) => f.properties?.major === true);
+      this.#bikeLinesFc = bikeGeo.lines;
+      this.#bikeDownhillFc = bikeGeo.downhill;
+      this.#hazardsFc =
+        majorHazards.length > 0
+          ? { type: 'FeatureCollection', features: majorHazards }
+          : EMPTY_POINT_FC;
+      this.#syncBikeLayers();
+      this.#syncHazardsLayer();
+    } catch {
+      // Absorb offline/404/network errors cleanly so the minimap remains functional.
+    }
+  }
+
+  #syncBikeLayers() {
+    if (!this.#map || !this.#styleReady) return;
+    if (this.#bikeLinesFc.features.length > 0) {
+      const linesSrc = this.#map.getSource('bike-infra');
+      if (linesSrc && 'setData' in linesSrc && typeof linesSrc.setData === 'function') {
+        linesSrc.setData(this.#bikeLinesFc);
+      }
+    }
+    if (this.#bikeDownhillFc.features.length > 0) {
+      const downhillSrc = this.#map.getSource('bike-downhill');
+      if (downhillSrc && 'setData' in downhillSrc && typeof downhillSrc.setData === 'function') {
+        downhillSrc.setData(this.#bikeDownhillFc);
+      }
+    }
+  }
+
+  #syncHazardsLayer() {
+    if (!this.#map || !this.#styleReady) return;
+    if (this.#hazardsFc.features.length === 0) return;
+    const src = this.#map.getSource('road-hazards');
+    if (src && 'setData' in src && typeof src.setData === 'function') {
+      src.setData(this.#hazardsFc);
+    }
   }
 
   #syncRegionsLayer() {
@@ -386,7 +593,10 @@ export class GtbRideMinimap extends LitElement {
         this.#styleReady = true;
         registerMapPoiIcons(map);
         registerRouteArrowIcons(map);
-        registerHighwayShieldIcons(map, 'night');
+        registerHighwayShieldIcons(map, MINIMAP_THEME);
+        registerBikeOverlayIcons(map);
+        this.#syncBikeLayers();
+        this.#syncHazardsLayer();
         this.#syncRegionsLayer();
         this.#syncShieldsLayer();
         this.#syncLandmarksLayer();
@@ -413,6 +623,7 @@ export class GtbRideMinimap extends LitElement {
       });
 
       this.#map = map;
+      void this.#loadBikeOverlay();
 
       if (typeof ResizeObserver !== 'undefined') {
         this.#resizeObserver?.disconnect();

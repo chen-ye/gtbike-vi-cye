@@ -173,7 +173,7 @@ All direct game memory reads use SEH-safe `sys::memRead` gated behind exact `1.0
   - Verifies the 9-byte prologue signature at `RVA 0x3E950E0` before reading wind globals (`RVA 0xAB46410` direction override, `0x9FEFFB4` flags, `0x9FEFFC0` wind vector, `0x9FEFFCC` scale, and `*(ptr@0x9E44F08) + 0x170/+0x180`).
   - Projects world wind velocity `(wx, wy)` against horizontally normalized bike forward `(fx_u, fy_u)` as `-(wx * fx_u + wy * fy_u)` (positive = headwind, negative = tailwind, clamped `±30 m/s`), falling back to scalar `MISC::GET_WIND_SPEED()` if the signature mismatches or a read fails.
 - **Live surface material $C_{rr}$:**
-  - Calls `MISC::_GET_GROUND_Z_AND_MATERIAL_FOR_3D_COORD` (`0x004F7197441A49C1`) via raw 7-slot `nativeInit`/`nativePush64`/`nativeCall` with `include_flags = 0x91` (world + props/bridges + water) and 16-byte aligned out-buffers (`ViceHook`'s generated Rust wrapper has mismatched arg types).
+  - Calls `MISC::_GET_GROUND_Z_AND_MATERIAL_FOR_3D_COORD` (`0x004F7197441A49C1`) via raw 7-slot `nativeInit`/`nativePush64`/`nativeCall` with `include_flags = 0x91` (world + props/bridges + water) and 16-byte aligned out-buffers (`ViceHook` `0.29.2`'s generated Rust wrapper had mismatched arg types `p4: Entity`; fixed in the `0.34.0` SDK header to `p4: u64, p5: u64` with the same 7-slot ABI — see §6.1).
   - Verifies the 10-byte code signature at `RVA 0x3EB1CAB` before lazily loading `phMaterialMgr` at `RVA 0xA9B33C0` (`count` at `+0x18`, `stride` at `+0x1C`, `array` at `+0x20`, ASCII name pointer at entry `+0x18`), hashes each name with case-insensitive `joaat`, and maps it via `surface::classify_material_name` into the 8 protocol surface tiers.
   - Samples at **4 Hz** with **2-reading hysteresis** (`~0.5 s`) so curb lines or painted markings do not chatter resistance; falls back to `PATHFIND::IS_POINT_ON_ROAD` (`TARMAC` vs `GRASS`) if ground lookup or material load is unavailable.
 
@@ -287,16 +287,30 @@ Verified against local `0x000NULL/vicehook` (`src/pipe.cpp`, `src/console.cpp`, 
   - Pure-stdlib 8-bit RGBA PNG decoder/encoder reconstructs all 5 scanline filters (`None`, `Sub`, `Up`, `Average`, `Paeth`) for exact pixel round-tripping during `--crop`.
 - **Upstream MCP reference (`tools/mcp.py`):** ViceHook ships a zero-dependency stdio MCP server exposing 15 pipe-backed tools (`console`, `native`, `lua`, `log`, `menu`, `picture`, `reload`, `run_part`, `fixture`, `player`, `world`, `stats`, `log_stream`, `pad`, `wait_until`).
 
+### 6.1 ViceHook `0.33.0` → `0.34.0` Upgrade Findings
+
+- **Compatibility:** ABI, control pipe, and 2D overlay remain compatible (`0.34.0` adds a spawn-wait blink fix).
+- **`MISC::_GET_GROUND_Z_AND_MATERIAL_FOR_3D_COORD` (`0x004F7197441A49C1`):** SDK header signature fixed from `p4: Entity` to `p4: u64, p5: u64` — same 7-slot ABI (no runtime dispatch fix; `crates/plugin/src/world_env.rs` already pushes 7 slots manually).
+- **Other natives & pin:** `0` other GTBikeVI natives changed between `0.33.0` and `0.34.0`. `Cargo.lock` still pins `0.29.2`.
+
 ---
 
 ## 7. Leonida Road Graph & `road_nodes.rpf` Schema (`1.0.2.1`)
 
-Verified directly against GTA VI `1.0.2.1`'s `levels.rpf/levels/americas/road_nodes.rpf` (`b7602f9ff0471984.rpf`, **790** `.zmt` files converted to XML via `vicerpf`) and cross-matched against the **59,186**-node `road-graph.json`.
+Verified directly against GTA VI `1.0.2.1`'s `levels.rpf/levels/americas/road_nodes.rpf` (`b7602f9ff0471984.rpf`, **790** `.zmt` XML files: `784` regional `_0x0FC36CB7` + `6` non-regional, converted via `vicerpf`) and cross-matched against the **59,186**-node `road-graph.json`.
 
-### 7.1 Exact Node Filter & Matching
+### 7.1 Archive Totals, Node Filter & Matching
 
-- Selecting road nodes satisfying **`bit 8 && !bit 3`** in the 64-bit node flag mask (`_0x4B621302`) — i.e., active road-network nodes excluding water/boat paths — reproduces the exact **59,186** main-region nodes in `road-graph.json`.
-- Matching by 3D coordinate (`4.0 m` spatial grid) aligns all `59,186 / 59,186` nodes with `0` unmatched and maximum distance `< 0.01 m`.
+- **Archive record totals:** `219,087` regional nodes (`_0xA2A107F9`), `456,072` regional links (`_0x7177E247`), `63,808` global promoted records (`_0x0C69A100` / `_0x14DDBC4D`), `145,518` global links (`_0x0F2DA4C2`), and `60,994` `CSpawnLink` records (`_0x21FA92C9` / `_0xBA3E78E9`).
+- **Regional link checks:** `0` regional links have `l_from == 0 && l_to == 0`. Edge `no_gps` (`enc & 1`) equals `u.bit0 || v.bit0` (`3,215` edges: `2,284` both, `466` `u` only, `465` `v` only).
+- **Exact `(bit 8, bit 3)` split** on the 64-bit node flag mask (`_0x4B621302`):
+
+| `bit 8` (`promoted`) | `bit 3` (`water`) | Node Count | Status |
+|---|---|---:|---|
+| `1` | `0` | `59,186` | Exact `GTAVIMap` `road-graph.json` (`0` unmatched, max dist `< 0.01 m` on `4.0 m` grid) |
+| `1` | `1` | `4,620` | Promoted water/boat nodes |
+| `0` | `1` | `19,407` | Unpromoted water/boat nodes |
+| `0` | `0` | `135,874` | Excluded unpromoted land nodes (adding `bda=12 \| bda=13 \| bit 23` yields `~68,152` nodes total, `+8,966`) |
 
 ### 7.2 XML Field Hash Reference (`*.zmt.xml`)
 
@@ -304,18 +318,65 @@ Verified directly against GTA VI `1.0.2.1`'s `levels.rpf/levels/americas/road_no
 |---|---|---|---|
 | `_0x2FEEA5D2` (nodes) | `_0x0C928991` | `"x,y,z"` (`f32×3`) | 3D world position in Leonida meters |
 | `_0x2FEEA5D2` (nodes) | `_0x65F1B6A3` | struct (`_0x9E70E58E`, `_0x3DBCF2F4`) | Node address `(area_id, node_id)` used to join link attributes |
-| `_0x2FEEA5D2` (nodes) | `_0x4B621302` | 8-byte LE hex bitmask | Node flags: bit `0` = `no_gps`, bit `3` = `water`, bit `4` = `junction` (degree ≥ 3), bit `5` = `tunnel`, bit `8` = drivable road inclusion, bit `12` = `off_main_network`, bit `24` = `high_speed_strip` (70–100 mph), bit `41` = `elevated` (bridges/viaducts) |
+| `_0x2FEEA5D2` (nodes) | `_0x4B621302` | `u64` LE (16 hex) | Node `PNF_*` bitmask (see full verified table below) |
 | `_0x2FEEA5D2` (nodes) | `_0x3B407343` | `f32` (`m/s`) | Road speed limit (converted via `× 2.23694` to mph; observed range `4..100 mph`) |
-| `_0x2FEEA5D2` (nodes) | `_0xD2CFA3BC` | `u32` hex | Street-name hash (`!= 0` marks `named_street`, `35.52%` of nodes) |
-| `_0x2FEEA5D2` (nodes) | `_0xBDA79497` | `u8` enum | Road class/hierarchy: `0` = interstate/expressway, `1` = major arterial, `5` = dirt/off-road, `9`/`10` = service/parking/alley, `11` = rail/Metrorail (`w = 1.50 m`), `12` = narrow path/boardwalk/bike/ATV (`w_p50 = 1.60 m`) |
+| `_0x2FEEA5D2` (nodes) | `_0xD2CFA3BC` | `u32` hex | Street-name hash (`!= 0` marks `named_street`, `35.52%` of promoted nodes) |
+| `_0x2FEEA5D2` (nodes) | `_0xBDA79497` | `u8` enum | `RC_*` road class (`391d8bab`, see table below) |
 | `_0x2FEEA5D2` (nodes) | `_0xBD3CA0C8` | `u8` tier | Surface roughness (`>= 3` marks `rough_surface` and classifies non-primary roads `bda ∉ {0, 1, 2, 3}` as `dirt`) |
 | `_0xD6353998` (links) | `_0xA0227AD4` | struct (`_0x9E70E58E`, `_0x3DBCF2F4`) | Source node address `A` `(area_id, node_id)` |
 | `_0xD6353998` (links) | `_0x888306FE` | struct (`_0x9E70E58E`, `_0x3DBCF2F4`) | Target node address `B` `(area_id, node_id)`, forming directed link `(A, B)` |
+| `_0xD6353998` (links) | `_0x4B621302` | `u32` LE (8 hex) | Link `PNLF_*` bitmask (see below) |
 | `_0xD6353998` (links) | `_0x5E323133` | `u8` | `LanesFromOtherNode` — lane count traveling `B -> A` (toward source node `A`) |
 | `_0xD6353998` (links) | `_0xD85153A7` | `u8` | `LanesToOtherNode` — lane count traveling `A -> B` (toward target node `B`); summed with `_0x5E323133` for total lanes (`1..5`) |
 | `_0xD6353998` (links) | `_0x028EA656` | `f32` (meters) | Road/lane width (aggregated as max per node, stored in decimeters; `P10 = 3.0 m`, `P50 = 4.0 m`, `P90 = 5.8 m`, `max = 25.0 m`) |
 
-- **`GTAVIMap` `road-graph.json` polarity inversion quirk:** Upstream `GTAVIMap` emitted strictly one-way directed links from `_0x5E323133` (`LanesFromOtherNode`, `B -> A`) instead of `_0xD85153A7` (`LanesToOtherNode`, `A -> B`), placing opposing divided-highway carriageways on the wrong side (LHD) relative to US RHD driving polarity. `RoadGraph` (`normalize_raw_oneway_polarity` in `crates/physics/src/routes/graph.rs`) checks antiparallel nearby strictly one-way edge pairs (skipping rail nodes when `road-meta.json` is loaded) and transposes directed links in-place when at least 100 pairs are observed and inverted pairs exceed RHD pairs by more than 3× — leaving synthetic fixtures untouched and staying idempotent if upstream fixes its exporter.
+- **`RC_*` road-class enum (`_0xBDA79497`, `391d8bab`, recovered from `holdmysocks/SixNG`):**
+
+| Value | Name | Notes |
+|---:|---|---|
+| `0` | `Highway` | Major interstate / highway |
+| `1` | `Expressway` | Expressway / divided arterial |
+| `2` | `A` | Primary street (`4,630` nodes with `bit 23`) |
+| `3` | `B` | Secondary street |
+| `4` | `C` | Tertiary / local street |
+| `5` | `Offroad` | Dirt / off-road (`1,696` nodes with `bit 23`) |
+| `6` | `Alleyway` | Alley / park / mountain (`478` nodes with `bit 23`) |
+| `7` | `Private` | Private road |
+| `8` | `Restricted` | Restricted road |
+| `9` | `Service` | Service road |
+| `10` | `CarPark` | Parking lot |
+| `11` | `TrainTrack` | Metrorail / rail (`w = 1.50 m`) |
+| `12` | `BikeLane` | Dedicated bike/narrow path (`4,098` total, `w_p50 = 1.67 m`, see §7.5) |
+| `13` | *(unnamed)* | In `road_nodes.rpf`, `bda=13` overlaps `bit 6` (`956 / 958` nodes; e.g. derelict Keys spans, see §7.6) |
+
+- **Verified node `PNF_*` bitmask (`_0x4B621302`, `u64` LE; `SixNG` joaat + local `1.0.2.1` cross-check):**
+
+| Bit | Name / Meaning | Local `1.0.2.1` Count / Notes |
+|---:|---|---|
+| `0` | `no_gps` | `u.bit0 \|\| v.bit0` across `3,215` edges (`1,495` promoted nodes) |
+| `3` | `water` | `4,620` promoted + `19,407` unpromoted |
+| `4` | `junction` | Degree ≥ 3 (`9,928` promoted) |
+| `5` | `tunnel` | `180` promoted |
+| `6` | *(non-standard / derelict span)* | `958` total (`956` have `bda=13`; e.g. Keys spans §7.6, Kalaga Reservoir §8) |
+| `8` | `promoted` | Global road-network inclusion (`63,808` global; `59,186` with `!bit 3`) |
+| `12` | `off_main_network` | `36,578` promoted |
+| `23` | `PNF_HasBikeLane` (`0x80_0000`) | `7,927` total (`2,848` promoted / `5,079` unpromoted; see §7.5) |
+| `24` | `PNF_IsRaceTrack` (`0x100_0000`) | `1,561` total / `129` promoted (Gellhorn / Rusty Town / Kelly County & Ambrosia tracks, `18.45 km`). **Corrects earlier tentative `high_speed_strip` label.** |
+| `31` | `FakeJunction` | — |
+| `34` | `RailwayCrossing` | — |
+| `35` | `Roundabout` | — |
+| `37` | `DrawBridge` | `227` total / `7` promoted (see §7.6) |
+| `40` | `StayInLane` | — |
+| `41` | `Elevated` | `20,406` total / `3,254` promoted (bridges/viaducts) |
+| `43` | `ManualBarrier` | — |
+| `46` | `HideGPS` | — |
+| `47` | `DrawBridgeDeck` | `696` total / `4` promoted (see §7.6) |
+
+- **Verified link `PNLF_*` bitmask (`_0x4B621302`, `u32` LE):**
+  - `bit 5` (`SingleTrack`): `152,042 / 152,042` (`100%`) have `(1, 1)` lanes.
+  - `bit 6`: **NOT** purely no-ambient-traffic — on `bda=0` and `bda=2`, `100%` of `(l1 > 0, l2 == 0)` links have `lbit 6` set and `0` lack it.
+  - `bit 10`: `367,815` links; always set when `lbit 5` is set.
+- **`GTAVIMap` `road-graph.json` polarity inversion (LHD root cause):** Upstream `GTAVIMap` emitted `u -> v` from `_0x5E323133` (`LanesFromOtherNode`, `B -> A`) instead of `_0xD85153A7` (`LanesToOtherNode`, `A -> B`), inverting all **`105,454`** directed edges and placing opposing divided-highway carriageways on the wrong side (LHD) relative to US RHD driving polarity. `RoadGraph` (`normalize_raw_oneway_polarity` in `crates/physics/src/routes/graph.rs`) checks antiparallel nearby strictly one-way edge pairs (skipping rail nodes when `road-meta.json` is loaded) and transposes directed links in-place when at least `100` pairs are observed and inverted pairs exceed RHD pairs by more than `3×` — leaving synthetic fixtures untouched and staying idempotent if upstream fixes its exporter.
 
 ### 7.3 Verified `road-meta.json` Class & Flag Distribution (`59,186` Nodes)
 
@@ -330,17 +391,142 @@ Generated by `scripts/build-road-meta.py` (`version = 1`, `839,955 bytes` / `820
 | `4` | `water` | `0` | `0.00%` | Raw flag bit `3` (excluded by `!bit 3` graph filter) |
 | `5` | `rail` | `350` | `0.59%` | `_0xBDA79497 == 11` (Metrorail / shuttle / rail corridors) |
 
-Key packed `node_flags` counts: `no_gps` (`0x0001`: `1,495`), `junction` (`0x0002`: `9,928`), `tunnel` (`0x0004`: `180`), `elevated` (`0x0008`: `3,254`), `off_main_network` (`0x0020`: `36,578`), `arterial` (`0x0040`: `3,306`), `service_or_alley` (`0x0080`: `15,512`), `narrow_path` (`0x0100`: `732`), `rough_surface` (`0x0200`: `14,131`), `high_speed_strip` (`0x0400`: `129`), `rail` (`0x0800`: `361`), `named_street` (`0x1000`: `21,020`).
+Key packed `node_flags` counts: `no_gps` (`0x0001`: `1,495`), `junction` (`0x0002`: `9,928`), `tunnel` (`0x0004`: `180`), `elevated` (`0x0008`: `3,254`), `off_main_network` (`0x0020`: `36,578`), `arterial` (`0x0040`: `3,306`), `service_or_alley` (`0x0080`: `15,512`), `narrow_path` (`0x0100`: `732`), `rough_surface` (`0x0200`: `14,131`), `high_speed_strip` (`0x0400`: `129` — legacy `v1` label for `PNF_IsRaceTrack` / `bit 24`), `rail` (`0x0800`: `361`), `named_street` (`0x1000`: `21,020`).
 
 ### 7.4 Builder Script & Runtime Integration
 
-- **`scripts/build-road-meta.py`:** Pure Python 3 stdlib CLI. Reads either pre-extracted XML (`--xml-dir`) or invokes `vicerpf` read-only against a GTA VI install (auto-detecting `--game-dir` / `GTAVI_DIR` and `--vicerpf` / `VICERPF` on Windows, with explicit CLI overrides), writes `~/.config/gtbikevi/leonida-map/road-meta.json` atomically with a round-trip length check, and validates all 59,186 nodes + 11 Leonida landmark spot-checks (`--validate` / `--validate-only`).
+- **`scripts/build-road-meta.py`:** Pure Python 3 stdlib CLI. Reads either pre-extracted XML (`--xml-dir`) or invokes `vicerpf` read-only against a GTA VI install (auto-detecting `--game-dir` / `GTAVI_DIR` and `--vicerpf` / `VICERPF` on Windows, with explicit CLI overrides), writes `~/.config/gtbikevi/leonida-map/road-meta.json` atomically with a round-trip length check, and validates all `59,186` nodes + `11` Leonida landmark spot-checks (`--validate` / `--validate-only`).
 - **`RoadGraph` (`crates/physics/src/routes/`) & Bridge (`crates/bridge/src/web/`):** Loads `road-meta.json` alongside `road-graph.json`, derives `edge_class(u, v)` (`rail` > `tunnel` > `dirt` > `highway` > `paved`), applies a `10×` A\* edge penalty on rail corridors so routes stay off Metrorail tracks unless forced, computes `SurfaceBreakdown` + `SurfaceSpan` for every snapped route, and serves the 5-class vector overlay once via cached `GET /api/map/roads`.
+
+### 7.5 Bike Lanes (`bit 23`) vs. Dedicated Paths (`bda=12`)
+
+**Not double-encoded:** only **`241`** nodes carry both `bit 23` (`PNF_HasBikeLane`) and `bda=12` (`RC_BikeLane`).
+
+- **`PNF_HasBikeLane` (`bit 23`, `0x80_0000`):** `7,927` total (`2,848` promoted / `5,079` unpromoted — **`64.1%` dropped** by `road-graph.json`), `72.19 km` across `83` corridors.
+
+| Road Class (`bda`) | Nodes | Notes |
+|---|---:|---|
+| `1..4` (streets) | `5,222` | `bda=2`: `4,630`, `96.3%` named, `40 mph`, `w_p50 = 4.04 m` |
+| `5` (dirt) | `1,696` | `13.2%` named, `p50 = 183 m` from paved |
+| `6` (park / mtn) | `478` | `11.1%` named, `p50 = 369 m` from paved |
+| `12` (`RC_BikeLane`) | `241` | Overlap with dedicated paths |
+| `7, 8, 10, 13` (other) | `290` | Private, restricted, car park, unnamed |
+
+  Top `bit 23` corridors:
+
+| Corridor | Length |
+|---|---:|
+| Ocean Beach ↔ Vice Beach | `8.49 km` |
+| Bobcat Key ↔ Watson Bay | `7.20 km` |
+| Leaf Links ↔ Washington Beach | `6.49 km` |
+| Peacock Bay / Tequesta / Southside | `6.17 km` |
+| Downtown | `4.88 km` |
+| Mt. Kalaga NP | `4.68 km` |
+| Corsair ↔ Catalan Key | `4.63 km` |
+
+- **`RC_BikeLane` (`bda=12`):** `4,098` total (`732` promoted / `3,366` unpromoted — **`82.1%` dropped** by `road-graph.json`), `37.42 km` across `253` components, `93.7%` self-connected, `1.7%` named, `w_p50 = 1.67 m`.
+  - **Strictly bimodal distance to `bda=0..4`:** `2,243` (`54.7%`) `< 10 m` (sidepaths, boardwalks, bridge walkways); `72` (`1.8%`) `10–20 m` trough; `1,783` (`43.5%`) `> 20 m` standalone.
+  - **Strictly bimodal speed limit:** `15 mph` paved (`2,129` nodes, `23.35 km`: Gloriana / Catalan / Vice Beach / Rialto / Port VC / Abismo / Artist Village / Ocean Beach) vs. `8 mph` rough (`1,966` nodes, `13.98 km`, `bd3=3/4`: Waning Sands / Manifest Reservoir / Manifest Canyon / Kalaga Reservoir / Mt. Kalaga NP).
+
+### 7.6 Leonida Keys Bridges & Stunt Jumps (`levels.rpf/a45e03f9f92bed82.zmt`)
+
+- **Integrity:** Road graph and overlay are unbroken (`0` dropped edges/shapes, `0` chords `> 40 m` on Keys `bda=12` / `bda=13`).
+- **Derelict old Keys spans (`bda=13 && bit 6`):** `956` total / `199` promoted / `47` Keys (`b41=0`).
+  - Permit Keys: `1,011.3 m`, `78` nodes, ramps `±15%`, peak `19.9 m`.
+  - Abismo Key: `840.1 m`, `56` nodes, flat `~5.0 m` deck.
+  - Community guides report derelict parallel **Saltrock Bridge East/West** & **Key Lento Bridge East/West** each have 2 stunt-jump gaps beside intact Route 1A bridges. All 3 saved routes (`leo-loop.json`, `leonida-route-6.json`, `round-and-round.json`) traverse both.
+- **Drawbridges (`bda=12 + bit 37 + bit 47`):** Tequesta, Catalan Key, and Gloriana Key (`0` stunt jumps; player-controlled control cabin can raise deck; normally down and crossable).
+- **Abismo Key flanking `bda=12 + bit 41`:** Two one-way `1.23 m` tracks hugging `bda=1` (inverted LHD in `GTAVIMap`, fixed by `LanesToOtherNode`).
+- **Stunt jumps (`levels.rpf/a45e03f9f92bed82.zmt`, `levels/americas/discovery`):**
+  - Container `0x84ED18E1` (`joaat("stunts")`) → `0x07B59C95` (`130` items, single `mapAnchor` point `_0xF6852AB6`); sibling keys include `underthebridge` (`0x0F25B442`, `n = 199`).
+  - `128 / 130` match `GTAVIMap` `native-stunt-jumps.json` within `0.000345 m`: `1` duplicate pair at `(-1914.98, -917.27, 6.59)`, `1` extra (`0x36BB6F3C`), and `2` missing (`f98a5000_3360365542`, `f98c4000_2308532323`).
+  - **`4 / 130` sit directly on `bda=13 + bit 6`:** 2 Permit Keys / Saltrock (`0x7E56E367`, `0xDC573B3E`), 2 Abismo / Key Lento (`0x4166C660`, `0xBA78A15F`), plus **1 Longneck Trail** (`0xBF96C584`, `8.3–12.5 m`).
+  - **Nearest-node distance:** `<= 10 m`: `50`, `10–25 m`: `54`, `25–50 m`: `20`, `> 50 m`: `6`.
 
 ---
 
-## 8. Upstream References
+## 8. NPC Cyclist Spawning Systems & `BIKE_LANE` Location Type (`1.0.2.1`)
+
+- **HUD location type:** `playerInfo.areaName.locationType == 4` → `HUD_AREA_NAME_BACKGROUND_BIKE_LANE` (`data.rpf/7586dd004de05e68.rpf/c85d3373d1cd20f3.zmt`; exact runtime setter from `road_nodes` remains not yet disassembled — see §8.2 for the 4 disassembled bike-lane pathing/spawning subsystems).
+- **3 cyclist spawners + 2 non-cyclist-specific pools:**
+
+| System | Source (`1.0.2.1`) | Scope & Verified Details |
+|---|---|---|
+| `popzonespawnerinfo` | `levels.rpf/4f773976fc1ce6d6.zmt` (`751` zones) | **Only 1** cyclist zone: `0x7F5B59AF` (`americascommon.rpf/28a926c0db863475.zmt`, Vice Beach bbox `[1500.5..1631.7]×[1084.4..1220.7]`, `06:00–22:00`, `cyclists` `0x2DE68B70` weight `20` / `RUNNERS` `40` / `0x9B5CDFA1` `40`, max `5–6`, `0` at night, `21` `bit 23` + `10` `bda=12` nodes; XML carries no flag mask, see §8.2) |
+| `scenarioregions.rpf` | `1815a8b5643aea58.rpf` | **2** explicit `cyclists` points, both on `bit 23`: Vice Beach `(1589.4, 1188.9, 3.5)` `08–12`, Kalaga Reservoir `(-2712.7, 6897.3, 128.9)` `10–14` |
+| `persistentcharacters` + `pedschedules.rpf` | `ce85980f0f25e964.zmt` → `waypointrec.rpf` | **5** `downhill_bike_route_1..5` MTB NPCs on `erode`: R1–3 Mt. Kalaga NP (`-150.5..-151.2 m`), R4–5 Kalaga Reservoir (`-61.4..-61.9 m`, on `bda=13 + bit 6`); full 3D polylines in §8.3 |
+| `CSpawnLink` *(general traffic)* | `road_nodes.rpf` (`60,994` links) | `0` on `bda=12`, `5,109` on `bit 23` streets (`85.4%` unpromoted) |
+| Parked / spawn spots *(general)* | `1.0.2.1` spawn/placement data | `3,118` `_0x80264358` + `291` `_0x12B53255` (`0xC1A161DC`) across all 7 bikes (`lombike`, `scorcher`, `erode`, `cruiser`, `bmx`, `tribike`, `crusher`) |
+
+- **Other related definitions & negative results:**
+  - `DSN_Bicycle` (see §8.1), `3` tire profiles, `PROG_VEHICLES_UNIQUE_CYCLIST_01..06`, `Boardwalk`, and `Southwind` challenge (`Williams Guest House` → `Chicky's Tiki Bar`).
+  - Hashed `popcycle` (`35e313ed3d40b162.zmt`): `0` tested hash hits.
+  - `pavement_nodes.rpf` (`101,630` nodes) and `script.rpf`: `0` bike/cyclist text hits.
+
+### 8.1 `DSN_Bicycle` Driving Style (`common.rpf/77693668ecac6ed9`)
+
+- **Source:** `common:/data/ai/VehicleDrivingStyles` (`82,337 B` UTF-8 XML). Maps **7** models: `bmx`, `cruiser`, `lombike`, `trike`, `erode`, `scorcher`, `tribike` (`crusher` absent).
+- **Behavior:** Pure PID, steering, and lookahead tuning — **zero** road-class or bike-lane filtering:
+  - `BrakeRatio=0.5`, `ThrottleRatio=1.0`, `TurnRatio=0.8`, `MinSteerAngleForMaxThrottle=0.7`
+  - `AcceptableSpeedDiffPctToCoastInsteadOfBraking=0.2`, `AllowLaneDrift=true`
+  - `fMaxLookaheadForStraight=6.0` (vs. `25.0` on `DSN_Cruise`)
+
+### 8.2 Disassembled Bike-Lane Pathing Subsystems (`game_scarlett_master.exe` `1.0.2.1`)
+
+4 proven subsystems (`ImageBase = 0x140000000`) explicitly inspect `PNF_HasBikeLane` (`byte [node+0x0E] & 0x80`, bit 23) and/or `RC_BikeLane` (`byte [node+0x2B] == 12`):
+
+1. **Lateral bike-lane offset (`0x002F86A0`, called by `0x051BE0AF`):** Gates on `VehicleType == 8` (`VEHICLE_TYPE_BICYCLE` at `0x002F8700`); checks bit 23 on current and next `CPathNode*` (`0x002F8869`, `0x002F8A18`) and writes the lateral offset into `[rdi+0x1ca8]` from `0.5 * laneWidth` (`[r12+0x7c]`), vehicle width (`0x144fe3300`), and `0.75 / -2.0` constants.
+2. **Sticky bike-lane link filter (`0x0057EB70`, called by `0x0530A390` & `0x00589290`):** When `[r15+0x260]` bit 13 (`0x2000`) is set and the current node has `RC_BikeLane` or `PNF_HasBikeLane`, rejects candidate next nodes lacking both (`je 0x14057f3da`). *Limit:* the exact write site setting bit 13 is inferred, not yet disassembly-proven.
+3. **Ambient spawner `requireBikeLane` predicate (`0x010F6C20 → 0x03112360`):** `0x010F6F00` checks model hash table `0x14A922F30` (*contents populated at runtime from RPF, not statically verified*); when `ctx->requireBikeLane == 1`, requires `RC_BikeLane (12)` **or** `PNF_HasBikeLane (bit 23)` (`bextr r9d, eax, 0x117`), while rejecting `PNF_BarrierAhead | PNF_IsRaceTrack` (`0x1200000`), `DrawBridge`/`ManualBarrier` (`0x8820` on `+0x10`), and dead ends (`numLinks == 1`). The `popzonespawnerinfo` XML itself carries no flag mask.
+4. **General `CPathFind`/A\* exclusion of `RC_BikeLane` (`0x035E81C0`, `0x0064D710`, `0x0064A150`, `0x01440E90`):** `[rdx+0x8d]` excludes `RC_BikeLane` (`12`) alongside `[rdx+0x8e]` excluding `RC_TrainTrack` (`11`); A\* expanders skip `12` unless the allow flag is set.
+
+### 8.3 Full `downhill_bike_route_1..5` Polylines (`waypointrec.rpf`)
+
+Resolved via `pedschedules.rpf` (`ce85980f0f25e964.zmt`) → `_0xC9C3245E` → `data.rpf/def54bf3d89232a1.rpf` (`waypointrec.rpf`):
+
+| Route | Hash | `.zmt` | Points | Length | Elev Δ / Avg Grade | Speed | Notes |
+|---|---|---|---:|---:|---:|---:|---|
+| `downhill_bike_route_1` | `0x3B1A66D6` | `6f1e4ad18f8ccdba.zmt` | `104` | `520.5 m` | `-150.77 m` (`-29.0%`) | max `22.8 m/s` | Mt. Kalaga NP |
+| `downhill_bike_route_2` | `0x045F791D` | `a808e30042cb88ca.zmt` | `109` | `606.1 m` | `-151.17 m` (`-24.9%`) | — | Mt. Kalaga NP; distinct `~85 m` longer mid-mountain switchback diverging `44.20 m` from R1 |
+| `downhill_bike_route_3` | `0x1EB32E08` | `0b674c9f650e9d07.zmt` | `82` | `506.1 m` | `-150.51 m` (`-29.7%`) | — | Mt. Kalaga NP |
+| `downhill_bike_route_4` | `0xE709BE72` | `4a906ac703487eb7.zmt` | `42` | `150.8 m` | `-61.92 m` (`-41.1%`) | `16.6 m/s` | Kalaga Reservoir |
+| `downhill_bike_route_5` | `0xF5535B05` | `00f3f2dc54215a2c.zmt` | `46` | `155.8 m` | `-61.44 m` (`-39.4%`) | `13.2 m/s` | Kalaga Reservoir; diverges `13.88 m` from R4 |
+
+- **`waypointrec` XML fields:** `_0xC90D1C34` → `_0xF0609B59` → `_0xFC3DBC38` entries with `_0x32302F9A` (position), `_0x3822A63D` (heading), `_0xE63580E5` (speed), and `_0x1560D7B9` / `_0xDF12B8CA` (widths).
+- **Daily schedules:** R1–3 run at `10:00`/`10:01`/`10:02` and `16:00`; R4–5 run at `10:01` and `16:00`, followed by wander ride-away.
+- **Off-graph coverage:** All 5 polylines go `22–80 m` off-graph mid-trail.
+
+---
+
+## 9. Heightmaps / DEMs (`PAMH` & `MHIU`)
+
+| Source | Format / Resolution | Vertical Step / Range | Cycling Grade Suitability |
+|---|---|---|---|
+| Public DEMs | No GeoTIFF / Terrain-RGB (GTADB `403` / pre-release Aug 2026; `MelonHell/leonida_gis` no LICENSE; OpenGTAMap ML vectors) | — | Unavailable |
+| `heightmap.rpf/minmaxheight` (`PAMH`) | `u8` raster, `8 m/cell` | `2.77 m` step, `-302..404 m` | Too coarse |
+| `fallback_heightmap.dat` | `u8` raster, `~128 m/cell` | — | Too coarse |
+| `pause_map_heightmap.dat` (`MHIU`) | `u8` raster, `2048×2048` | `2.16 m` step, `-50..500 m` | Too coarse |
+
+`pos.z` and `road-graph` `f32` Z coordinates remain authoritative for cycling grades.
+
+---
+
+## 10. Map & Graph Export Formats
+
+- **`.pmf`:** EOL Esri ArcReader format (`0` GTA VI usage).
+- **Peer projects:** `PMTiles v3` (`fbritoferreira/gta6`, `davieAd/GTA6`) + JSON/GeoJSON (`SixNG`, `leonida_gis`, `LeonidaPedia`, `gtadb`).
+- **GTBikeVI:** `PMTiles v3` for the raster basemap, cached `/api/map/roads` JSON for MapLibre, and unified JSON (`road-graph.json` + `road-shapes.json` + `road-meta.json` v2 target; currently `version = 1` on disk, see §7.3) for Rust A\*.
+
+---
+
+## 11. Upstream References
 
 - **ViceHook:** https://github.com/0x000NULL/vicehook (`docs/DRIVING.md`, `docs/SPAWNING.md`, `sdk/inc/main.h`, `menu/spawnlist.h`, `menu/menu.cpp`)
 - **GTBikeV:** Decompiled reference `GTBikeV.dll` (`0.8.0.4`) and `BLE_Receiver.dll` (`1.3.0.7`) (`VirtualTrainer.cs`, `GTBikeVScript.cs`, `Utils.cs`, `Config.cs`, `FTMService.cs`)
 - **Bluetooth SIG Specs:** FTMS (`0x1826`), Heart Rate (`0x180D`), GPX 1.1 with Garmin `TrackPointExtension`
+- **`holdmysocks/SixNG`** (`paths.rs`) — `RC_*` enum (`391d8bab`) and `PNF_*` / `PNLF_*` bitmasks
+- **`letilav0/VISE`** (`zones-pathfind-scripts-1.0.2.1.json`)
+- **`GTA6-Asset-Info`** GitLab mirror (`formats/16-roads.md`)
+- **`0x000NULL/vicerpf`** (`src/heightmap.rs`)
+- **Map / GIS peer projects:** `fbritoferreira/gta6`, `davieAd/GTA6`, `wpenistone/leonida_gis`, `mKenfenheuer/opengtamap-db`, `leonidapedia.wiki/downloads/maps`
+- **Leonida Keys bridge & stunt jump references:** `gamebrief.net` (Keys bridge note), `magicgameworld.com` (Saltrock / Key Lento stunt jumps)

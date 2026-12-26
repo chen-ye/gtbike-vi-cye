@@ -4,14 +4,15 @@
 use std::fs;
 use std::io;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gtbikevi_physics::{
     build_profile_samples, compute_path_stats, cumulative_distances_3d, decimate_to_waypoints,
     sample_upcoming_elevation_with_cum_dist, RoadGraph, RouteAnchor, RouteDefinition, RoutePoint,
-    RouteWaypoint, RoutingOptions, SurfaceBreakdown, SurfaceSpan, DEFAULT_PROFILE_SAMPLES,
-    DEFAULT_WP_HEADING_DEG, DEFAULT_WP_MAX_SPACING_M, DEFAULT_WP_MIN_SPACING_M,
+    RouteWarning, RouteWarningKind, RouteWaypoint, RoutingOptions, SurfaceBreakdown, SurfaceSpan,
+    DEFAULT_PROFILE_SAMPLES, DEFAULT_WP_HEADING_DEG, DEFAULT_WP_MAX_SPACING_M,
+    DEFAULT_WP_MIN_SPACING_M,
 };
 use gtbikevi_protocol::RouteTarget;
 use serde::{Deserialize, Serialize};
@@ -211,11 +212,22 @@ pub struct RouteSummary {
     pub surface: SurfaceBreakdown,
     /// Normalized 2D silhouette `[px, py]` in `0..=255` (west->east, north=0->south=255).
     pub shape_preview: Vec<[u8; 2]>,
+    #[serde(default)]
+    pub warning_count: usize,
+    #[serde(default)]
+    pub has_derelict_warning: bool,
     pub updated_at_unix_s: u64,
 }
 
-impl From<&RouteDefinition> for RouteSummary {
-    fn from(r: &RouteDefinition) -> Self {
+impl RouteSummary {
+    pub fn from_with_graph(r: &RouteDefinition, graph: Option<&RoadGraph>) -> Self {
+        let warnings = graph
+            .map(|g| g.compute_route_warnings(&r.geometry))
+            .unwrap_or_default();
+        let warning_count = warnings.len();
+        let has_derelict_warning = warnings
+            .iter()
+            .any(|w| w.kind == RouteWarningKind::DerelictBridgeGap);
         let anchor_pts: Vec<RoutePoint>;
         let preview_src = if r.geometry.len() >= 2 {
             r.geometry.as_slice()
@@ -245,9 +257,26 @@ impl From<&RouteDefinition> for RouteSummary {
             profile_samples: r.profile_samples.clone(),
             surface: r.surface,
             shape_preview,
+            warning_count,
+            has_derelict_warning,
             updated_at_unix_s: r.updated_at_unix_s,
         }
     }
+}
+
+impl From<&RouteDefinition> for RouteSummary {
+    fn from(r: &RouteDefinition) -> Self {
+        Self::from_with_graph(r, None)
+    }
+}
+
+/// Full route payload returned by `GET /api/routes/{id}` with computed warnings (never persisted).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteDetailResponse {
+    #[serde(flatten)]
+    pub route: RouteDefinition,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<RouteWarning>,
 }
 
 /// Where a newly activated route should begin tracking from.
@@ -297,6 +326,8 @@ pub struct SnappedRouteResponse {
     pub snapped_to_graph: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsnapped_legs: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<RouteWarning>,
     #[serde(default)]
     pub routing: RoutingOptions,
 }
@@ -879,7 +910,8 @@ pub struct RouteManager {
     pub map_dir: PathBuf,
     pub out_dir: PathBuf,
     pub graph_state: MapGraphState,
-    pub roads_json_cache: Arc<OnceLock<String>>,
+    pub graph_generation: u64,
+    pub roads_json_cache: Arc<StdRwLock<Option<(u64, Arc<String>)>>>,
     pub active: Option<ActiveRouteRunner>,
     pub in_memory_routes: Vec<RouteDefinition>,
     pub live_track: Vec<RoutePoint>,
@@ -894,7 +926,8 @@ impl RouteManager {
             map_dir,
             out_dir,
             graph_state: MapGraphState::Missing,
-            roads_json_cache: Arc::new(OnceLock::new()),
+            graph_generation: 0,
+            roads_json_cache: Arc::new(StdRwLock::new(None)),
             active: None,
             in_memory_routes: Vec::new(),
             live_track: Vec::new(),
@@ -909,7 +942,27 @@ impl RouteManager {
 
     pub fn set_graph_ready(&mut self, graph: Arc<RoadGraph>) {
         self.graph_state = MapGraphState::Ready(graph);
-        self.roads_json_cache = Arc::new(OnceLock::new());
+        self.graph_generation = self.graph_generation.wrapping_add(1);
+        if let Ok(mut guard) = self.roads_json_cache.write() {
+            *guard = None;
+        }
+    }
+
+    pub fn graph_source(&self) -> &'static str {
+        match &self.graph_state {
+            MapGraphState::Ready(g) => match g.source_kind() {
+                Some("local") | Some("local_rpf") => "local_rpf",
+                _ => "gtavimap",
+            },
+            _ => "none",
+        }
+    }
+
+    pub fn graph_has_bike_meta(&self) -> bool {
+        match &self.graph_state {
+            MapGraphState::Ready(g) => g.has_bike_meta(),
+            _ => false,
+        }
     }
 
     pub fn graph_loaded(&self) -> bool {
@@ -1222,6 +1275,7 @@ pub fn snap_route_with_graph_and_options(
             leg_geom_offsets: snapped.leg_geom_offsets,
             snapped_to_graph: snapped.snapped_to_graph,
             unsnapped_legs: snapped.unsnapped_legs,
+            warnings: snapped.warnings,
             routing: snapped.routing,
         });
     }
@@ -1280,6 +1334,7 @@ pub fn snap_route_with_graph_and_options(
         leg_geom_offsets,
         snapped_to_graph: false,
         unsnapped_legs,
+        warnings: Vec::new(),
         routing: options,
     })
 }

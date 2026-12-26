@@ -4,16 +4,19 @@
 use std::collections::{HashMap, HashSet};
 
 use super::geometry::{
-    build_profile_samples, compute_path_stats, decimate_to_waypoints_with_anchors, dist_2d_coords,
-    dist_3d, edge_length_m, polyline_len_3d, push_dedup, push_surface_span, slice_endpoints_dir,
+    build_profile_samples, compute_path_stats, cumulative_distances_3d,
+    decimate_to_waypoints_with_anchors, dist_2d_coords, dist_3d, edge_length_m,
+    point_to_segment_dist_t_2d, polyline_len_3d, push_dedup, push_surface_span,
+    slice_endpoints_dir,
 };
 use super::graph::RoadGraph;
 use super::types::{
-    undirected_edge_key, AStarScratch, AStarState, EdgeSnapCandidate, EndpointOption, LegRoute,
-    RoadClass, RouteAnchor, RoutePoint, RoutingOptions, SnappedRoute, SurfaceBreakdown,
-    SurfacePreference, SurfaceSpan, DEFAULT_PROFILE_SAMPLES, DEFAULT_WP_HEADING_DEG,
-    DEFAULT_WP_MAX_SPACING_M, DEFAULT_WP_MIN_SPACING_M, ENDPOINT_EPS_M, PREFER_DIRT_PAVED_PENALTY,
-    PREFER_PAVED_DIRT_PENALTY, RAIL_EDGE_PENALTY, SNAP_MAX_DIST_M, UTURN_DOT_THRESHOLD,
+    grid_cell, undirected_edge_key, AStarScratch, AStarState, EdgeSnapCandidate, EndpointOption,
+    LegRoute, RoadClass, RouteAnchor, RoutePoint, RouteWarning, RouteWarningKind, RoutingOptions,
+    SnappedRoute, SurfaceBreakdown, SurfacePreference, SurfaceSpan, DEFAULT_PROFILE_SAMPLES,
+    DEFAULT_WP_HEADING_DEG, DEFAULT_WP_MAX_SPACING_M, DEFAULT_WP_MIN_SPACING_M, DERELICT_SPAN_PENALTY, ENDPOINT_EPS_M, PREFER_DIRT_PAVED_PENALTY,
+    PREFER_PAVED_DIRT_PENALTY, RAIL_EDGE_PENALTY, SNAP_MAX_DIST_M,
+    STUNT_JUMP_DERELICT_SUPPRESS_M, STUNT_JUMP_WARN_RADIUS_M, UTURN_DOT_THRESHOLD,
     VITERBI_K_LONG, VITERBI_K_SHORT, VITERBI_LONG_ROUTE_ANCHORS,
 };
 
@@ -26,6 +29,7 @@ struct EdgeCostModel<'a> {
     backtrack_penalty: f32,
     earlier_leg_backtrack_penalty: f32,
     uturn_penalty_m: f32,
+    avoid_stunt_jumps: bool,
     prev_leg_edges: Option<&'a HashSet<u64>>,
     earlier_leg_edges: Option<&'a HashSet<u64>>,
     start_node: Option<usize>,
@@ -55,6 +59,7 @@ impl<'a> EdgeCostModel<'a> {
             backtrack_penalty,
             earlier_leg_backtrack_penalty,
             uturn_penalty_m: opts.uturn_penalty_m as f32,
+            avoid_stunt_jumps: opts.avoid_stunt_jumps,
             prev_leg_edges,
             earlier_leg_edges,
             start_node,
@@ -71,6 +76,7 @@ impl<'a> EdgeCostModel<'a> {
             backtrack_penalty: self.backtrack_penalty,
             earlier_leg_backtrack_penalty: self.earlier_leg_backtrack_penalty,
             uturn_penalty_m: self.uturn_penalty_m,
+            avoid_stunt_jumps: self.avoid_stunt_jumps,
             prev_leg_edges: self.prev_leg_edges,
             earlier_leg_edges: self.earlier_leg_edges,
             start_node,
@@ -83,6 +89,9 @@ impl<'a> EdgeCostModel<'a> {
         let mut mult = 1.0f32;
         if is_reverse_oneway {
             mult *= self.oneway_penalty;
+        }
+        if self.avoid_stunt_jumps && graph.is_derelict_span(u, v) {
+            mult *= DERELICT_SPAN_PENALTY;
         }
         match graph.edge_class_typed(u, v) {
             RoadClass::Rail => {
@@ -161,14 +170,142 @@ impl<'a> EdgeCostModel<'a> {
     }
 }
 
-/// Accumulates deduplicated geometry points, surface spans, traversed edges, and arrival heading
-/// across Direct, Exit, and Entry sub-edge slices within a leg.
+#[derive(Debug, Clone, Copy)]
+struct OpenWarningSpan {
+    idx: usize,
+    sum_wx: f64,
+    sum_wy: f64,
+    total_w: f64,
+}
+
+#[derive(Debug, Default)]
+struct WarningTracker {
+    open_derelict: Option<OpenWarningSpan>,
+    open_drawbridge: Option<OpenWarningSpan>,
+}
+
+impl WarningTracker {
+    fn reset(&mut self) {
+        self.open_derelict = None;
+        self.open_drawbridge = None;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_segment(
+        &mut self,
+        warnings: &mut Vec<RouteWarning>,
+        is_derelict: bool,
+        is_drawbridge: bool,
+        start_m: f64,
+        end_m: f64,
+        mx: f32,
+        my: f32,
+    ) {
+        update_warning_span(
+            warnings,
+            &mut self.open_derelict,
+            RouteWarningKind::DerelictBridgeGap,
+            is_derelict,
+            start_m,
+            end_m,
+            mx,
+            my,
+        );
+        update_warning_span(
+            warnings,
+            &mut self.open_drawbridge,
+            RouteWarningKind::Drawbridge,
+            is_drawbridge,
+            start_m,
+            end_m,
+            mx,
+            my,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_warning_span(
+    warnings: &mut Vec<RouteWarning>,
+    slot: &mut Option<OpenWarningSpan>,
+    kind: RouteWarningKind,
+    active: bool,
+    start_m: f64,
+    end_m: f64,
+    mx: f32,
+    my: f32,
+) {
+    if !active || !end_m.is_finite() || !start_m.is_finite() || end_m <= start_m {
+        *slot = None;
+        return;
+    }
+    let seg_len = (end_m - start_m).max(1e-3);
+    if let Some(span) = slot.as_mut() {
+        if (start_m - warnings[span.idx].end_m).abs() <= 1.0 {
+            warnings[span.idx].end_m = end_m;
+            span.sum_wx += (mx as f64) * seg_len;
+            span.sum_wy += (my as f64) * seg_len;
+            span.total_w += seg_len;
+            warnings[span.idx].x = (span.sum_wx / span.total_w) as f32;
+            warnings[span.idx].y = (span.sum_wy / span.total_w) as f32;
+            return;
+        }
+    }
+    let idx = warnings.len();
+    warnings.push(RouteWarning {
+        kind,
+        start_m,
+        end_m,
+        x: mx,
+        y: my,
+        label: kind.label().to_string(),
+    });
+    *slot = Some(OpenWarningSpan {
+        idx,
+        sum_wx: (mx as f64) * seg_len,
+        sum_wy: (my as f64) * seg_len,
+        total_w: seg_len,
+    });
+}
+
+fn warning_kind_rank(kind: RouteWarningKind) -> u8 {
+    match kind {
+        RouteWarningKind::DerelictBridgeGap => 0,
+        RouteWarningKind::Drawbridge => 1,
+        RouteWarningKind::StuntJump => 2,
+    }
+}
+
+fn sort_warnings(warnings: &mut [RouteWarning]) {
+    warnings.sort_by(|a, b| {
+        a.start_m
+            .total_cmp(&b.start_m)
+            .then_with(|| warning_kind_rank(a.kind).cmp(&warning_kind_rank(b.kind)))
+    });
+}
+
+fn midpoint_xy_slice(slice: &[[f32; 3]]) -> (f32, f32) {
+    if slice.is_empty() {
+        return (0.0, 0.0);
+    }
+    if slice.len() == 1 {
+        return (slice[0][0], slice[0][1]);
+    }
+    let first = slice[0];
+    let last = slice[slice.len() - 1];
+    ((first[0] + last[0]) * 0.5, (first[1] + last[1]) * 0.5)
+}
+
+/// Accumulates deduplicated geometry points, surface spans, traversed edges, warnings, and
+/// arrival heading across Direct, Exit, and Entry sub-edge slices within a leg.
 struct LegEmitter<'a> {
     graph: &'a RoadGraph,
     geometry: &'a mut Vec<RoutePoint>,
     surface: &'a mut SurfaceBreakdown,
     surface_spans: &'a mut Vec<SurfaceSpan>,
     surface_cursor_m: &'a mut f64,
+    warnings: &'a mut Vec<RouteWarning>,
+    warning_tracker: &'a mut WarningTracker,
     leg_edges: HashSet<u64>,
     arrival_dir: Option<(f32, f32)>,
 }
@@ -195,6 +332,7 @@ impl<'a> LegEmitter<'a> {
             self.leg_edges.insert(undirected_edge_key(edge_u, edge_v));
             let seg_len = polyline_len_3d(slice);
             let class = self.graph.edge_class(edge_u, edge_v);
+            let seg_start = *self.surface_cursor_m;
             push_surface_span(
                 self.surface,
                 self.surface_spans,
@@ -202,6 +340,19 @@ impl<'a> LegEmitter<'a> {
                 class,
                 seg_len,
             );
+            let seg_end = *self.surface_cursor_m;
+            if seg_end > seg_start {
+                let (mx, my) = midpoint_xy_slice(slice);
+                self.warning_tracker.push_segment(
+                    self.warnings,
+                    self.graph.is_derelict_span(edge_u, edge_v),
+                    self.graph.is_drawbridge(edge_u, edge_v),
+                    seg_start,
+                    seg_end,
+                    mx,
+                    my,
+                );
+            }
             let (_, arr_dir) = slice_endpoints_dir(slice);
             if arr_dir.is_some() {
                 self.arrival_dir = arr_dir;
@@ -219,6 +370,7 @@ impl<'a> LegEmitter<'a> {
             self.leg_edges.insert(undirected_edge_key(eu, ev));
             let seg_len = edge_length_m(&self.graph.nodes, &self.graph.shapes, eu, ev) as f64;
             let class = self.graph.edge_class(eu, ev);
+            let seg_start = *self.surface_cursor_m;
             push_surface_span(
                 self.surface,
                 self.surface_spans,
@@ -226,6 +378,20 @@ impl<'a> LegEmitter<'a> {
                 class,
                 seg_len,
             );
+            let seg_end = *self.surface_cursor_m;
+            if seg_end > seg_start {
+                let nu = self.graph.nodes[eu as usize];
+                let nv = self.graph.nodes[ev as usize];
+                self.warning_tracker.push_segment(
+                    self.warnings,
+                    self.graph.is_derelict_span(eu, ev),
+                    self.graph.is_drawbridge(eu, ev),
+                    seg_start,
+                    seg_end,
+                    (nu.x + nv.x) * 0.5,
+                    (nu.y + nv.y) * 0.5,
+                );
+            }
         }
         let prev = mid_path[mid_path.len() - 2] as u32;
         let last = mid_path[mid_path.len() - 1] as u32;
@@ -336,6 +502,8 @@ impl RoadGraph {
         let mut surface = SurfaceBreakdown::default();
         let mut surface_spans: Vec<SurfaceSpan> = Vec::new();
         let mut surface_cursor_m = 0.0f64;
+        let mut warnings: Vec<RouteWarning> = Vec::new();
+        let mut warning_tracker = WarningTracker::default();
 
         if anchors.len() == 1 {
             let a = &snapped_anchors[0];
@@ -381,6 +549,8 @@ impl RoadGraph {
                             surface: &mut surface,
                             surface_spans: &mut surface_spans,
                             surface_cursor_m: &mut surface_cursor_m,
+                            warnings: &mut warnings,
+                            warning_tracker: &mut warning_tracker,
                             leg_edges: HashSet::new(),
                             arrival_dir: prev_arrival_dir,
                         };
@@ -524,6 +694,7 @@ impl RoadGraph {
                 if !routed {
                     unsnapped_legs.push(leg_idx);
                     prev_arrival_dir = None;
+                    warning_tracker.reset();
                     earlier_leg_edges.extend(prev_leg_edges.drain());
 
                     let a = &snapped_anchors[i];
@@ -580,6 +751,10 @@ impl RoadGraph {
         );
         let (total_distance_m, elev_gain_m) = compute_path_stats(&geometry);
         let profile_samples = build_profile_samples(&geometry, DEFAULT_PROFILE_SAMPLES);
+        let geom_pts: Vec<[f32; 3]> = geometry.iter().map(|p| [p.x, p.y, p.z]).collect();
+        let cum_dist = cumulative_distances_3d(&geom_pts);
+        self.append_stunt_jump_warnings(&geometry, &cum_dist, &mut warnings);
+        sort_warnings(&mut warnings);
 
         Ok(SnappedRoute {
             anchors: snapped_anchors,
@@ -593,8 +768,166 @@ impl RoadGraph {
             leg_geom_offsets,
             snapped_to_graph,
             unsnapped_legs,
+            warnings,
             routing: options,
         })
+    }
+
+    /// Audit an arbitrary saved route geometry against the loaded graph for derelict bridge gaps,
+    /// drawbridges, and nearby stunt jumps without modifying the route on disk.
+    pub fn compute_route_warnings(&self, geometry: &[RoutePoint]) -> Vec<RouteWarning> {
+        if geometry.len() < 2 {
+            return Vec::new();
+        }
+        let geom_pts: Vec<[f32; 3]> = geometry.iter().map(|p| [p.x, p.y, p.z]).collect();
+        let cum_dist = cumulative_distances_3d(&geom_pts);
+        let mut warnings = Vec::new();
+        let mut tracker = WarningTracker::default();
+
+        if self.has_node_flags() && !self.valid_edges.is_empty() {
+            const MAX_MATCH_XY_M: f64 = 15.0;
+            const MAX_MATCH_Z_M: f32 = 8.0;
+            const CHUNK_LEN_M: f64 = 15.0;
+            let mut seen_edges = HashSet::new();
+
+            for seg in 0..(geometry.len() - 1) {
+                let a = geometry[seg];
+                let b = geometry[seg + 1];
+                let s0 = cum_dist[seg];
+                let s1 = cum_dist[seg + 1];
+                let seg_len = s1 - s0;
+                if !seg_len.is_finite() || seg_len <= 1e-3 {
+                    continue;
+                }
+                let steps = ((seg_len / CHUNK_LEN_M).ceil() as usize).max(1);
+                for k in 0..steps {
+                    let t0 = k as f64 / steps as f64;
+                    let t1 = (k + 1) as f64 / steps as f64;
+                    let tm = ((t0 + t1) * 0.5) as f32;
+                    let mx = a.x + (b.x - a.x) * tm;
+                    let my = a.y + (b.y - a.y) * tm;
+                    let mz = a.z + (b.z - a.z) * tm;
+                    if !mx.is_finite() || !my.is_finite() || !mz.is_finite() {
+                        tracker.reset();
+                        continue;
+                    }
+                    let (cx, cy) = grid_cell(mx, my);
+                    seen_edges.clear();
+                    let mut best: Option<(u32, u32, f64)> = None;
+                    for dy in -1..=1 {
+                        for dx in -1..=1 {
+                            let Some(bucket) = self.edge_grid.get(&(cx + dx, cy + dy)) else {
+                                continue;
+                            };
+                            for &edge_idx in bucket {
+                                if !seen_edges.insert(edge_idx) {
+                                    continue;
+                                }
+                                let edge = self.valid_edges[edge_idx as usize];
+                                let proj = self.edge_project_point(edge, mx, my);
+                                if proj.d_2d <= MAX_MATCH_XY_M
+                                    && (proj.proj_pos[2] - mz).abs() <= MAX_MATCH_Z_M
+                                    && best.is_none_or(|(_, _, bd)| proj.d_2d < bd)
+                                {
+                                    best = Some((edge.u, edge.v, proj.d_2d));
+                                }
+                            }
+                        }
+                    }
+                    let sub_start = s0 + t0 * seg_len;
+                    let sub_end = s0 + t1 * seg_len;
+                    if let Some((u, v, _)) = best {
+                        tracker.push_segment(
+                            &mut warnings,
+                            self.is_derelict_span(u, v),
+                            self.is_drawbridge(u, v),
+                            sub_start,
+                            sub_end,
+                            mx,
+                            my,
+                        );
+                    } else {
+                        tracker.reset();
+                    }
+                }
+            }
+        }
+
+        self.append_stunt_jump_warnings(geometry, &cum_dist, &mut warnings);
+        sort_warnings(&mut warnings);
+        warnings
+    }
+
+    fn append_stunt_jump_warnings(
+        &self,
+        geometry: &[RoutePoint],
+        cum_dist: &[f64],
+        warnings: &mut Vec<RouteWarning>,
+    ) {
+        if self.stunt_jumps.is_empty() || geometry.len() < 2 || cum_dist.len() != geometry.len() {
+            return;
+        }
+        let derelict_spans: Vec<(f64, f64, f32, f32)> = warnings
+            .iter()
+            .filter(|w| w.kind == RouteWarningKind::DerelictBridgeGap)
+            .map(|w| (w.start_m, w.end_m, w.x, w.y))
+            .collect();
+
+        let warn_r = STUNT_JUMP_WARN_RADIUS_M as f32;
+        let suppress_r = STUNT_JUMP_DERELICT_SUPPRESS_M;
+
+        for &[jx, jy, _jz] in &self.stunt_jumps {
+            if !jx.is_finite() || !jy.is_finite() {
+                continue;
+            }
+            let mut active_pass: Option<(f32, f64, f32, f32)> = None;
+            let flush_pass = |pass: Option<(f32, f64, f32, f32)>, out: &mut Vec<RouteWarning>| {
+                let Some((_, arc_m, px, py)) = pass else {
+                    return;
+                };
+                let suppressed = derelict_spans.iter().any(|&(ds, de, dx, dy)| {
+                    (arc_m >= ds - suppress_r && arc_m <= de + suppress_r)
+                        || (dist_2d_coords(jx, jy, dx, dy) as f64) <= suppress_r
+                        || (dist_2d_coords(px, py, dx, dy) as f64) <= suppress_r
+                });
+                if !suppressed {
+                    out.push(RouteWarning {
+                        kind: RouteWarningKind::StuntJump,
+                        start_m: arc_m,
+                        end_m: arc_m,
+                        x: jx,
+                        y: jy,
+                        label: RouteWarningKind::StuntJump.label().to_string(),
+                    });
+                }
+            };
+
+            for seg in 0..(geometry.len() - 1) {
+                let a = geometry[seg];
+                let b = geometry[seg + 1];
+                let min_x = a.x.min(b.x) - warn_r;
+                let max_x = a.x.max(b.x) + warn_r;
+                let min_y = a.y.min(b.y) - warn_r;
+                let max_y = a.y.max(b.y) + warn_r;
+                if jx < min_x || jx > max_x || jy < min_y || jy > max_y {
+                    flush_pass(active_pass.take(), warnings);
+                    continue;
+                }
+                let (d, t) = point_to_segment_dist_t_2d(jx, jy, a.x, a.y, b.x, b.y);
+                if d <= warn_r {
+                    let arc = cum_dist[seg] + (t as f64) * (cum_dist[seg + 1] - cum_dist[seg]);
+                    let px = a.x + (b.x - a.x) * t;
+                    let py = a.y + (b.y - a.y) * t;
+                    match active_pass {
+                        Some((best_d, _, _, _)) if d >= best_d => {}
+                        _ => active_pass = Some((d, arc, px, py)),
+                    }
+                } else {
+                    flush_pass(active_pass.take(), warnings);
+                }
+            }
+            flush_pass(active_pass.take(), warnings);
+        }
     }
 
     fn direct_edge_cost(
@@ -1875,6 +2208,7 @@ mod tests {
         assert_eq!(def.alley_penalty, 2.2);
         assert_eq!(def.backtrack_penalty, 2.2);
         assert_eq!(def.uturn_penalty_m, 80.0);
+        assert!(def.avoid_stunt_jumps);
 
         let dirty = RoutingOptions {
             surface_preference: SurfacePreference::PreferDirt,
@@ -1883,6 +2217,7 @@ mod tests {
             alley_penalty: -3.0,
             backtrack_penalty: 99.0,
             uturn_penalty_m: -15.0,
+            avoid_stunt_jumps: false,
         }
         .sanitized();
         assert!(!dirty.is_default());
@@ -1892,6 +2227,7 @@ mod tests {
         assert_eq!(dirty.alley_penalty, 1.0);
         assert_eq!(dirty.backtrack_penalty, 10.0);
         assert_eq!(dirty.uturn_penalty_m, 0.0);
+        assert!(!dirty.avoid_stunt_jumps);
 
         let high = RoutingOptions {
             surface_preference: SurfacePreference::Balanced,
@@ -1900,6 +2236,7 @@ mod tests {
             alley_penalty: 0.99,
             backtrack_penalty: 0.5,
             uturn_penalty_m: 999.0,
+            avoid_stunt_jumps: true,
         }
         .sanitized();
         assert_eq!(high.highway_penalty, 1.0);
@@ -1907,6 +2244,7 @@ mod tests {
         assert_eq!(high.alley_penalty, 1.0);
         assert_eq!(high.backtrack_penalty, 1.0);
         assert_eq!(high.uturn_penalty_m, 500.0);
+        assert!(high.avoid_stunt_jumps);
     }
 
     #[test]
@@ -2147,5 +2485,131 @@ mod tests {
             "expected ~600 m legal detour, got {:.2} m",
             strict_legal.total_distance_m
         );
+    }
+
+    #[test]
+    fn derelict_span_avoidance_warnings_drawbridge_and_stunt_jump_dedup() {
+        use super::super::types::{FLAG_DERELICT_SPAN, FLAG_DRAWBRIDGE};
+
+        // Direct bridge 0(0,0) -> 1(100,0) [derelict] -> 2(200,0) [derelict] -> 3(300,0)
+        // Intact detour 0 -> 4(100,200) -> 5(200,200) [drawbridge] -> 3 (~547 m << 50x derelict!)
+        // Stunt jump #1 at (150, 5): overlaps derelict span -> suppressed when crossing derelict bridge!
+        // Stunt jump #2 at (150, 210): near intact drawbridge detour -> emitted!
+        let graph_json = r#"{"regions":{"main":{"nodes":[
+            [0,0,0,[2,8]],
+            [100,0,0,[0,4]],
+            [200,0,0,[2,6]],
+            [300,0,0,[4,10]],
+            [100,200,0,[0,10]],
+            [200,200,0,[8,6]]
+        ]}}}"#;
+        let meta = serde_json::json!({
+            "version": 2,
+            "node_count": 6,
+            "node_class": [0, 0, 0, 0, 0, 0],
+            "node_flags": [0, FLAG_DERELICT_SPAN, FLAG_DERELICT_SPAN, 0, 0, FLAG_DRAWBRIDGE],
+            "stunt_jumps": [[150.0, 5.0, 0.0], [150.0, 210.0, 0.0]]
+        })
+        .to_string();
+        let g = RoadGraph::load_from_json_with_meta(graph_json, None, Some(&meta)).unwrap();
+        let anchors = [
+            RouteAnchor { x: 0.0, y: 0.0, z: None, name: None },
+            RouteAnchor { x: 300.0, y: 0.0, z: None, name: None },
+        ];
+
+        // Default (avoid_stunt_jumps = true): detours via intact drawbridge, 0 derelict warnings,
+        // 1 Drawbridge warning, and 1 StuntJump warning on the detour.
+        let safe = g
+            .snap_route_with_options(&anchors, false, RoutingOptions::default())
+            .unwrap();
+        assert!(safe.geometry.iter().any(|p| p.y > 150.0));
+        assert!(
+            !safe.warnings.iter().any(|w| w.kind == RouteWarningKind::DerelictBridgeGap),
+            "safe route must avoid derelict spans: {:?}",
+            safe.warnings
+        );
+        assert_eq!(
+            safe.warnings.iter().filter(|w| w.kind == RouteWarningKind::Drawbridge).count(),
+            1,
+            "expected 1 merged drawbridge warning: {:?}",
+            safe.warnings
+        );
+        assert_eq!(
+            safe.warnings.iter().filter(|w| w.kind == RouteWarningKind::StuntJump).count(),
+            1,
+            "expected 1 stunt jump warning on detour: {:?}",
+            safe.warnings
+        );
+
+        // avoid_stunt_jumps = false: crosses direct derelict bridge, merges 3 contiguous edges into
+        // 1 DerelictBridgeGap warning, and suppresses overlapping StuntJump at (150, 5).
+        let direct = g
+            .snap_route_with_options(
+                &anchors,
+                false,
+                RoutingOptions {
+                    avoid_stunt_jumps: false,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!((direct.total_distance_m - 300.0).abs() < 1e-2);
+        assert_eq!(direct.warnings.len(), 1, "warnings: {:?}", direct.warnings);
+        assert_eq!(direct.warnings[0].kind, RouteWarningKind::DerelictBridgeGap);
+        assert!(direct.warnings[0].start_m.abs() < 1e-2);
+        assert!((direct.warnings[0].end_m - 300.0).abs() < 1e-2);
+
+        // Saved-route audit helper finds the same derelict gap and suppresses the overlapping stunt jump.
+        let audited = g.compute_route_warnings(&direct.geometry);
+        assert_eq!(
+            audited.iter().filter(|w| w.kind == RouteWarningKind::DerelictBridgeGap).count(),
+            1,
+            "audited warnings: {audited:?}"
+        );
+        assert!(
+            !audited.iter().any(|w| w.kind == RouteWarningKind::StuntJump),
+            "overlapping stunt jump should be suppressed in audit: {audited:?}"
+        );
+    }
+
+    #[test]
+    fn derelict_snap_bias_prefers_intact_edge_within_40m() {
+        use super::super::types::FLAG_DERELICT_SPAN;
+
+        // Derelict bridge along y=0, intact bridge along y=20 (within 40 m).
+        let graph_json = r#"{"regions":{"main":{"nodes":[
+            [0,0,0,[2,4]],
+            [200,0,0,[0,6]],
+            [0,20,0,[0,6]],
+            [200,20,0,[2,4]]
+        ]}}}"#;
+        let meta = serde_json::json!({
+            "version": 2,
+            "node_count": 4,
+            "node_class": [0, 0, 0, 0],
+            "node_flags": [FLAG_DERELICT_SPAN, FLAG_DERELICT_SPAN, 0, 0]
+        })
+        .to_string();
+        let g = RoadGraph::load_from_json_with_meta(graph_json, None, Some(&meta)).unwrap();
+
+        let cands = g.snap_edge_candidates_with_options(100.0, 2.0, 100.0, 4, &RoutingOptions::default());
+        assert_eq!(cands[0].u, 2);
+        assert_eq!(cands[0].v, 3);
+        let derelict = cands.iter().find(|c| c.u == 0 && c.v == 1).unwrap();
+        assert!((derelict.bias_m - 25.0).abs() < 1e-3);
+
+        let allow = g.snap_edge_candidates_with_options(
+            100.0,
+            2.0,
+            100.0,
+            4,
+            &RoutingOptions {
+                avoid_stunt_jumps: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(allow[0].u, 0);
+        assert_eq!(allow[0].v, 1);
+        assert_eq!(allow[0].bias_m, 0.0);
     }
 }

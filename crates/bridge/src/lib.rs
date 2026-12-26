@@ -6,6 +6,7 @@ mod ble_sterzo;
 pub mod config;
 mod map_sync;
 mod plugin_deploy;
+pub mod road_builder;
 mod routes;
 mod sensors;
 pub mod storage;
@@ -366,15 +367,19 @@ fn run_subcommand(
 ) -> anyhow::Result<()> {
     match command {
         BridgeCommand::Map { action } => match action {
-            map_sync::MapAction::Sync { dir, force } => {
+            map_sync::MapAction::Sync {
+                dir,
+                force,
+                remote_only,
+            } => {
                 let target_dir = dir
                     .as_deref()
                     .map(|p| storage::expand_tilde(&p.to_string_lossy()))
                     .or_else(storage::default_map_dir)
                     .unwrap_or_else(|| PathBuf::from("leonida-map"));
-                let report = map_sync::sync_map_cache(&target_dir, force)?;
+                let report = map_sync::sync_map_cache_with_options(&target_dir, force, remote_only)?;
                 eprintln!(
-                    "[MAP] Sync complete at {} (downloaded: {}, skipped: {})",
+                    "[MAP] Sync complete at {} (downloaded/built: {}, skipped: {})",
                     storage::contract_tilde(&target_dir),
                     if report.downloaded.is_empty() {
                         "none".to_string()
@@ -386,6 +391,50 @@ fn run_subcommand(
                     } else {
                         report.skipped.join(", ")
                     },
+                );
+                Ok(())
+            }
+            map_sync::MapAction::Build {
+                dir,
+                game_dir,
+                vicerpf,
+                xml_dir,
+                stunt_jumps_xml,
+                downhill_xml_dir,
+            } => {
+                let target_dir = dir
+                    .as_deref()
+                    .map(|p| storage::expand_tilde(&p.to_string_lossy()))
+                    .or_else(storage::default_map_dir)
+                    .unwrap_or_else(|| PathBuf::from("leonida-map"));
+                let opts = road_builder::RoadBuildOptions {
+                    out_dir: target_dir.clone(),
+                    game_dir: game_dir
+                        .as_deref()
+                        .map(|p| storage::expand_tilde(&p.to_string_lossy())),
+                    vicerpf: vicerpf
+                        .as_deref()
+                        .map(|p| storage::expand_tilde(&p.to_string_lossy())),
+                    xml_dir: xml_dir
+                        .as_deref()
+                        .map(|p| storage::expand_tilde(&p.to_string_lossy())),
+                    stunt_jumps_xml: stunt_jumps_xml
+                        .as_deref()
+                        .map(|p| storage::expand_tilde(&p.to_string_lossy())),
+                    downhill_xml_dir: downhill_xml_dir
+                        .as_deref()
+                        .map(|p| storage::expand_tilde(&p.to_string_lossy())),
+                };
+                let report = road_builder::build_road_network(&opts)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+                eprintln!(
+                    "[MAP] Built road network at {} ({} nodes, {} undirected edges, {} shapes, {} stunt jumps, {} downhill routes)",
+                    storage::contract_tilde(&target_dir),
+                    report.output_nodes,
+                    report.output_undirected_edges,
+                    report.output_shapes,
+                    report.stunt_jumps,
+                    report.downhill_routes,
                 );
                 Ok(())
             }

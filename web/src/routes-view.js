@@ -14,6 +14,7 @@ import { formatRoutesHash, parseRoutesHashParams } from './map-url-state.js';
 import { resolveRiderMarkerPos } from './ride-store.js';
 import { IDLE, canSyncMarkers, cancelInteraction, isInteractiveDrag } from './route-interaction.js';
 import {
+  BIKE_COLORS,
   DEFAULT_ROUTING_OPTIONS,
   DRAFT_STORAGE_KEY,
   EMPTY_DRAFT,
@@ -42,6 +43,7 @@ import {
   redoDraft,
   removeControlPoint,
   reorderControlPoint,
+  resolveBikeLayerDefault,
   sampleRouteAtDistance,
   serializeDraft,
   setDraftLoop,
@@ -74,6 +76,8 @@ import {
   renderArrowUpIcon,
   renderChevronIcon,
   renderCloseIcon,
+  renderLayersIcon,
+  renderWarningIcon,
 } from './ui/icons.js';
 
 export { gameToLngLat, lngLatToGame };
@@ -84,7 +88,10 @@ export { gameToLngLat, lngLatToGame };
  * @typedef {import('./client.js').RoutePoint} RoutePoint
  * @typedef {import('./client.js').RouteSummary} RouteSummary
  * @typedef {import('./client.js').RouteDefinition} RouteDefinition
+ * @typedef {import('./client.js').RouteDetailResponse} RouteDetailResponse
+ * @typedef {import('./client.js').RouteWarning} RouteWarning
  * @typedef {import('./client.js').MapConfig} MapConfig
+ * @typedef {import('./client.js').MapSyncMode} MapSyncMode
  * @typedef {import('./client.js').MapHighwayShield} MapHighwayShield
  * @typedef {import('./client.js').MapLandmark} MapLandmark
  * @typedef {import('./client.js').MapRegionGroup} MapRegionGroup
@@ -100,6 +107,7 @@ export { gameToLngLat, lngLatToGame };
  * @typedef {import('./route-model.js').RouteView} RouteView
  * @typedef {import('./route-model.js').RouteViewMode} RouteViewMode
  * @typedef {import('./client.js').RoutingOptions} RoutingOptions
+ * @typedef {import('./routes-maplibre.js').HazardTooltipInfo} HazardTooltipInfo
  * @typedef {import('./routes-maplibre.js').MapEngineState} MapEngineState
  * @typedef {import('./routes-maplibre.js').RoadsOverlayState} RoadsOverlayState
  * @typedef {import('./ui/gtb-segmented.js').SegmentOption} SegmentOption
@@ -111,39 +119,14 @@ const ROUTE_POINTS_COLLAPSE_THRESHOLD = 10;
 const ROUTE_POINT_HIGHLIGHT_TIMEOUT_MS = 950;
 const URL_STATE_DEBOUNCE_MS = 200;
 const ROUTING_SNAP_DEBOUNCE_MS = 180;
+const MAX_VISIBLE_WARNING_PILLS = 5;
 
 /**
  * Crisp 18×18 Lucide-style stroke icons for the `#routes` map tools bar.
- * @param {'sun' | 'moon' | 'roads' | 'landmarks' | 'center' | 'zoom-in' | 'zoom-out'} icon
+ * @param {'center' | 'zoom-in' | 'zoom-out'} icon
  */
 function renderMapToolIcon(icon) {
   switch (icon) {
-    case 'sun':
-      return svg`
-        <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <circle cx="12" cy="12" r="4" />
-          <path d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6" />
-        </svg>
-      `;
-    case 'moon':
-      return svg`
-        <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M20.2 14.3A8.2 8.2 0 1 1 9.7 3.8a6.4 6.4 0 0 0 10.5 10.5Z" />
-        </svg>
-      `;
-    case 'roads':
-      return svg`
-        <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M7.5 3.5 3.5 20.5M16.5 3.5l4 17M12 4.5v2.5M12 10.5v3M12 17v2.5" />
-        </svg>
-      `;
-    case 'landmarks':
-      return svg`
-        <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-          <path d="M12 21s-6.5-5.6-6.5-10.7a6.5 6.5 0 1 1 13 0C18.5 15.4 12 21 12 21Z" />
-          <circle cx="12" cy="10.2" r="2.3" />
-        </svg>
-      `;
     case 'center':
       return svg`
         <svg class="routes-tool-icon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -221,7 +204,12 @@ export class GtbRoutesView extends LitElement {
     active: { type: Boolean },
     mapTheme: { state: true },
     engineState: { state: true },
-    roadsState: { state: true },
+    roadsEnabled: { state: true },
+    bikeEnabled: { state: true },
+    roadsFetchState: { state: true },
+    layersPopoverOpen: { state: true },
+    hazardTooltip: { state: true },
+    showAllWarnings: { state: true },
     mapConfig: { state: true },
     savedRoutes: { state: true },
     activeRouteDef: { state: true },
@@ -311,6 +299,13 @@ export class GtbRoutesView extends LitElement {
   #lastCamera = null;
   #urlStateHydrated = false;
   #initialWantRoads = false;
+  #initialWantBike = false;
+  /** @type {boolean | undefined} */
+  #urlBikeOverride = undefined;
+  #roadsFetchSeq = 0;
+  #awaitingLocalRebuild = false;
+  /** @type {Set<string>} */
+  #resnappedAroundGapsIds = new Set();
   #landmarksFetchInFlight = false;
   /** @type {() => void} */
   #onHashChange;
@@ -346,8 +341,14 @@ export class GtbRoutesView extends LitElement {
     this.mapTheme = 'night';
     /** @type {MapEngineState} */
     this.engineState = isWebGLAvailable() ? 'maplibre' : 'webgl-error';
-    /** @type {RoadsOverlayState} */
-    this.roadsState = 'hidden';
+    this.roadsEnabled = false;
+    this.bikeEnabled = false;
+    /** @type {'idle' | 'loading' | 'ready' | 'error'} */
+    this.roadsFetchState = 'idle';
+    this.layersPopoverOpen = false;
+    /** @type {HazardTooltipInfo | null} */
+    this.hazardTooltip = null;
+    this.showAllWarnings = false;
     /** @type {MapConfig | null} */
     this.mapConfig = null;
     /** @type {RouteSummary[]} */
@@ -431,6 +432,7 @@ export class GtbRoutesView extends LitElement {
       getFocusedAnchorIdx: () => this.focusedAnchorIdx,
       getHoveredAnchorIdx: () => this.hoveredAnchorIdx,
       getLandmarksVisible: () => this.#landmarksVisible(),
+      getBikeVisible: () => this.bikeEnabled,
       getInteraction: () => this.#interaction,
       setInteraction: (next) => {
         this.#interaction = next;
@@ -460,6 +462,18 @@ export class GtbRoutesView extends LitElement {
           this.selectedLandmark = null;
         }
       },
+      onHoverHazard: (info) => {
+        if (info === null) {
+          if (this.hazardTooltip && !this.hazardTooltip.pinned) {
+            this.hazardTooltip = null;
+          }
+          return;
+        }
+        this.hazardTooltip = info;
+      },
+      onSelectHazard: (info) => {
+        this.hazardTooltip = info;
+      },
       onClearMarkersDirty: () => {
         this.#markersDirty = false;
       },
@@ -482,7 +496,9 @@ export class GtbRoutesView extends LitElement {
         this.#setHoverFromWorld(gx, gy);
       },
       onStyleLoaded: () => {
-        this.#mapCtrl.syncRoadsOverlay(this.#roadsVisible(), this.roadsData, this.mapTheme);
+        this.#mapCtrl.syncRoadsOverlay(this.roadsEnabled, this.roadsData, this.mapTheme);
+        this.#mapCtrl.syncBikeOverlay(this.bikeEnabled, this.roadsData, this.mapTheme);
+        this.#mapCtrl.syncRouteWarningHazards(this.#displayedRouteWarnings());
         this.#mapCtrl.syncRegionsOverlay(this.regionsData);
         this.#mapCtrl.syncShieldsOverlay(this.shieldsData);
         this.#mapCtrl.syncLandmarksOverlay(this.#landmarksVisible(), this.landmarksData);
@@ -538,18 +554,28 @@ export class GtbRoutesView extends LitElement {
       if (ev.key === 'Escape') {
         this.#cancelInteraction();
         this.#disarmDelete();
-        if (this.startChoice) {
-          this.startChoice = null;
-        }
-        if (this.selectedLandmark) {
-          this.selectedLandmark = null;
-        }
-        if (this.recordingsOpen) {
-          this.recordingsOpen = false;
+        if (this.layersPopoverOpen) {
+          this.layersPopoverOpen = false;
+          return;
         }
         if (this.gradeLegendOpen) {
           this.#gradeLegendPinned = false;
           this.gradeLegendOpen = false;
+          return;
+        }
+        if (this.hazardTooltip) {
+          this.hazardTooltip = null;
+          return;
+        }
+        if (this.selectedLandmark) {
+          this.selectedLandmark = null;
+          return;
+        }
+        if (this.startChoice) {
+          this.startChoice = null;
+        }
+        if (this.recordingsOpen) {
+          this.recordingsOpen = false;
         }
         if (this.feedback) {
           this.feedback = null;
@@ -560,16 +586,29 @@ export class GtbRoutesView extends LitElement {
       this.#cancelInteraction();
     };
     this.#onWindowPointerDown = (ev) => {
-      if (!this.gradeLegendOpen) return;
       const target = ev.target instanceof Element ? ev.target : null;
-      if (
-        target?.closest('[data-testid="btn-grade-legend"]') ||
-        target?.closest('[data-testid="grade-legend-popover"]')
-      ) {
-        return;
+      if (this.gradeLegendOpen) {
+        if (
+          !target?.closest('[data-testid="btn-grade-legend"]') &&
+          !target?.closest('[data-testid="grade-legend-popover"]')
+        ) {
+          this.#gradeLegendPinned = false;
+          this.gradeLegendOpen = false;
+        }
       }
-      this.#gradeLegendPinned = false;
-      this.gradeLegendOpen = false;
+      if (this.layersPopoverOpen) {
+        if (
+          !target?.closest('[data-testid="btn-map-layers"]') &&
+          !target?.closest('[data-testid="map-layers-popover"]')
+        ) {
+          this.layersPopoverOpen = false;
+        }
+      }
+      if (this.hazardTooltip?.pinned) {
+        if (!target?.closest('[data-testid="hazard-tooltip"]')) {
+          this.hazardTooltip = null;
+        }
+      }
     };
   }
 
@@ -634,15 +673,30 @@ export class GtbRoutesView extends LitElement {
     }
 
     if (parsed.roads) {
-      if (this.roadsData) {
-        this.roadsState = 'ready';
-      } else if (isInitial) {
-        this.#initialWantRoads = true;
-      } else {
-        void this.#loadRoads();
+      this.roadsEnabled = true;
+      if (!this.roadsData) {
+        if (isInitial) {
+          this.#initialWantRoads = true;
+        } else {
+          void this.#loadRoads();
+        }
       }
-    } else if (!isInitial && this.#roadsVisible()) {
-      this.roadsState = 'hidden';
+    } else if (!isInitial && this.roadsEnabled) {
+      this.roadsEnabled = false;
+    }
+
+    if (typeof parsed.bike === 'boolean') {
+      this.#urlBikeOverride = parsed.bike;
+      this.bikeEnabled = parsed.bike;
+      if (parsed.bike && !this.roadsData) {
+        if (isInitial) {
+          this.#initialWantBike = true;
+        } else {
+          void this.#loadRoads();
+        }
+      }
+    } else if (isInitial) {
+      this.#urlBikeOverride = undefined;
     }
 
     if (parsed.landmarks) {
@@ -793,8 +847,9 @@ export class GtbRoutesView extends LitElement {
     const nextHash = formatRoutesHash({
       ...(cam ? { x: cam.x, y: cam.y, z: cam.z } : {}),
       theme: this.mapTheme,
-      roads: this.#roadsVisible() || this.#initialWantRoads,
+      roads: this.roadsEnabled || this.#initialWantRoads,
       landmarks: this.#landmarksVisible(),
+      ...(typeof this.#urlBikeOverride === 'boolean' ? { bike: this.#urlBikeOverride } : {}),
     });
     if (window.location.hash !== nextHash) {
       window.history.replaceState(
@@ -889,11 +944,46 @@ export class GtbRoutesView extends LitElement {
   }
 
   #roadsVisible() {
-    return this.roadsState !== 'hidden';
+    return this.roadsEnabled;
   }
 
   #landmarksVisible() {
     return this.landmarksState !== 'hidden';
+  }
+
+  /** @returns {RouteWarning[]} */
+  #displayedRouteWarnings() {
+    if (this.viewMode === 'edit' && this.#routeView.displayPoints.length >= 2) {
+      return this.#routeView.warnings;
+    }
+    const def = /** @type {RouteDetailResponse | null} */ (this.activeRouteDef);
+    return Array.isArray(def?.warnings) ? def.warnings : [];
+  }
+
+  #activeRouteHasDerelictWarning() {
+    const activeRoute = this.snapshot?.active_route;
+    if (!activeRoute) return false;
+    const def = /** @type {RouteDetailResponse | null} */ (this.activeRouteDef);
+    if (
+      Array.isArray(def?.warnings) &&
+      def.warnings.some((w) => w.kind === 'derelict_bridge_gap')
+    ) {
+      return true;
+    }
+    const summary = this.savedRoutes.find((r) => r.id === activeRoute.id);
+    return Boolean(summary?.has_derelict_warning);
+  }
+
+  #draftHasDerelictWarning() {
+    if (this.#routeView.warnings.some((w) => w.kind === 'derelict_bridge_gap')) {
+      return true;
+    }
+    const editingId = this.draft.editingRouteId;
+    if (!editingId || this.#resnappedAroundGapsIds.has(editingId)) {
+      return false;
+    }
+    const summary = this.savedRoutes.find((r) => r.id === editingId);
+    return Boolean(summary?.has_derelict_warning);
   }
 
   /** @param {Map<string, unknown>} changed */
@@ -1105,8 +1195,19 @@ export class GtbRoutesView extends LitElement {
         this.#mapCtrl.syncTrailOverlay(this.trail);
         this.#maybeAutoFrame();
       }
-      if (changed.has('roadsState') || changed.has('roadsData') || changed.has('mapTheme')) {
-        this.#mapCtrl.syncRoadsOverlay(this.#roadsVisible(), this.roadsData, this.mapTheme);
+      if (changed.has('roadsEnabled') || changed.has('roadsData') || changed.has('mapTheme')) {
+        this.#mapCtrl.syncRoadsOverlay(this.roadsEnabled, this.roadsData, this.mapTheme);
+      }
+      if (changed.has('bikeEnabled') || changed.has('roadsData') || changed.has('mapTheme')) {
+        this.#mapCtrl.syncBikeOverlay(this.bikeEnabled, this.roadsData, this.mapTheme);
+      }
+      if (
+        changed.has('draft') ||
+        changed.has('derivedSnap') ||
+        changed.has('viewMode') ||
+        changed.has('activeRouteDef')
+      ) {
+        this.#mapCtrl.syncRouteWarningHazards(this.#displayedRouteWarnings());
       }
       if (changed.has('regionsData')) {
         this.#mapCtrl.syncRegionsOverlay(this.regionsData);
@@ -1125,7 +1226,12 @@ export class GtbRoutesView extends LitElement {
     } else if (changed.has('activeRouteDef') || changed.has('trail')) {
       this.#maybeAutoFrame();
     }
-    if (changed.has('mapTheme') || changed.has('roadsState') || changed.has('landmarksState')) {
+    if (
+      changed.has('mapTheme') ||
+      changed.has('roadsEnabled') ||
+      changed.has('bikeEnabled') ||
+      changed.has('landmarksState')
+    ) {
       this.#scheduleUrlStateSync(true);
     }
     this.#syncElevationResizeObserver();
@@ -1139,6 +1245,8 @@ export class GtbRoutesView extends LitElement {
     ]);
     if (cfgRes.status === 'fulfilled') {
       this.mapConfig = cfgRes.value;
+      const wantBike = resolveBikeLayerDefault(this.mapConfig, this.#urlBikeOverride);
+      this.bikeEnabled = wantBike;
       if (cfgRes.value.map_sync_status === 'syncing') {
         this.mapSyncing = true;
         this.#startMapSyncPoll();
@@ -1154,8 +1262,13 @@ export class GtbRoutesView extends LitElement {
     if (listRes.status === 'fulfilled') {
       this.savedRoutes = listRes.value.routes ?? [];
     }
-    if (this.#initialWantRoads && !this.#roadsVisible()) {
-      this.#initialWantRoads = false;
+    const needRoadsPayload =
+      this.#initialWantRoads ||
+      this.#initialWantBike ||
+      (this.bikeEnabled && Boolean(this.mapConfig?.graph_loaded));
+    this.#initialWantRoads = false;
+    this.#initialWantBike = false;
+    if (needRoadsPayload && !this.roadsData) {
       void this.#loadRoads();
     }
     void this.#loadMapMetadataOverlays();
@@ -1222,29 +1335,41 @@ export class GtbRoutesView extends LitElement {
       const cfg = await this.client.getMapConfig();
       const prevLoaded = Boolean(this.mapConfig?.graph_loaded);
       this.mapConfig = cfg;
-      if (cfg.graph_loaded) {
-        this.mapSyncing = false;
-        this.mapSyncError = null;
-        this.#stopMapSyncPoll();
-        if (!prevLoaded && this.#roadsVisible()) {
-          this.roadsData = null;
-          void this.#loadRoads();
-        }
-        if (!prevLoaded) {
-          void this.#loadMapMetadataOverlays();
-        }
-        return;
-      }
       if (cfg.map_sync_status === 'syncing' || cfg.graph_loading) {
         this.mapSyncing = true;
         return;
       }
       if (cfg.map_sync_status === 'error') {
+        this.#awaitingLocalRebuild = false;
         this.mapSyncing = false;
         this.mapSyncError = cfg.map_sync_error ?? 'Road graph download failed.';
         this.#stopMapSyncPoll();
         return;
       }
+      if (cfg.graph_loaded) {
+        const finishedRebuild = this.#awaitingLocalRebuild;
+        this.#awaitingLocalRebuild = false;
+        this.mapSyncing = false;
+        this.mapSyncError = null;
+        this.#stopMapSyncPoll();
+        const wantBike = resolveBikeLayerDefault(cfg, this.#urlBikeOverride);
+        if (this.#urlBikeOverride === undefined && wantBike !== this.bikeEnabled) {
+          this.bikeEnabled = wantBike;
+        }
+        if (finishedRebuild || (!prevLoaded && (this.roadsEnabled || this.bikeEnabled))) {
+          this.roadsData = null;
+          void this.#loadRoads(finishedRebuild);
+        }
+        if (!prevLoaded || finishedRebuild) {
+          void this.#loadMapMetadataOverlays();
+          void this.#refreshRoutes();
+        }
+        if (finishedRebuild) {
+          this.feedback = { tone: 'ok', text: 'Local road graph rebuilt.' };
+        }
+        return;
+      }
+      this.#awaitingLocalRebuild = false;
       this.mapSyncing = false;
       this.#stopMapSyncPoll();
     } catch {
@@ -1252,22 +1377,29 @@ export class GtbRoutesView extends LitElement {
     }
   }
 
-  async #triggerMapSync() {
+  /**
+   * @param {boolean} [force]
+   * @param {MapSyncMode} [mode]
+   */
+  async #triggerMapSync(force = false, mode = undefined) {
     if (!this.client || this.mapSyncing) return;
     this.mapSyncing = true;
     this.mapSyncError = null;
+    this.#awaitingLocalRebuild = mode === 'local';
     try {
-      const res = await this.client.syncMapData(false);
+      const res = await this.client.syncMapData(force, mode);
       if (res?.map_sync_status === 'error') {
+        this.#awaitingLocalRebuild = false;
         this.mapSyncing = false;
-        this.mapSyncError = res.error ?? 'Road graph download failed.';
+        this.mapSyncError = res.error ?? 'Road graph sync failed.';
         return;
       }
       this.#startMapSyncPoll();
       void this.#pollMapConfigOnce();
     } catch (err) {
+      this.#awaitingLocalRebuild = false;
       this.mapSyncing = false;
-      this.mapSyncError = err instanceof Error ? err.message : 'Road graph download failed.';
+      this.mapSyncError = err instanceof Error ? err.message : 'Road graph sync failed.';
     }
   }
 
@@ -1708,15 +1840,24 @@ export class GtbRoutesView extends LitElement {
   }
 
   #toggleRoads() {
-    if (this.#roadsVisible()) {
-      this.roadsState = 'hidden';
-      return;
+    const next = !this.roadsEnabled;
+    this.roadsEnabled = next;
+    if (next && !this.roadsData) {
+      void this.#loadRoads();
     }
-    if (this.roadsData) {
-      this.roadsState = 'ready';
-      return;
+  }
+
+  #toggleBike() {
+    const next = !this.bikeEnabled;
+    this.#urlBikeOverride = next;
+    this.bikeEnabled = next;
+    if (next && !this.roadsData) {
+      void this.#loadRoads();
     }
-    void this.#loadRoads();
+  }
+
+  #toggleLayersPopover() {
+    this.layersPopoverOpen = !this.layersPopoverOpen;
   }
 
   #toggleLandmarks() {
@@ -1756,6 +1897,7 @@ export class GtbRoutesView extends LitElement {
    */
   #selectLandmark(landmark, point) {
     this.landmarkImgFailedId = null;
+    this.hazardTooltip = null;
     this.selectedLandmark = { landmark, x: point.x, y: point.y };
   }
 
@@ -1768,22 +1910,64 @@ export class GtbRoutesView extends LitElement {
     this.selectedLandmark = null;
   }
 
-  async #loadRoads() {
-    if (!this.client || this.roadsState === 'loading') return;
-    this.roadsState = 'loading';
+  /** @param {boolean} [forceRefresh] */
+  async #loadRoads(forceRefresh = false) {
+    if (!this.client) return;
+    if (!forceRefresh && this.roadsFetchState === 'loading') return;
+    const seq = ++this.#roadsFetchSeq;
+    this.roadsFetchState = 'loading';
     this.roadsError = null;
     try {
-      const payload = await this.client.getMapRoads();
+      /** @type {MapRoadsPayload} */
+      const payload = forceRefresh
+        ? await fetch('/api/map/roads', { cache: 'no-store' }).then(async (res) => {
+            if (!res.ok) throw new Error(`Request failed (${res.status})`);
+            return /** @type {MapRoadsPayload} */ (await res.json());
+          })
+        : await this.client.getMapRoads();
+      if (seq !== this.#roadsFetchSeq) return;
       this.roadsData = payload;
-      if (this.roadsState === 'loading') {
-        this.roadsState = 'ready';
-      }
+      this.roadsFetchState = 'ready';
     } catch (err) {
+      if (seq !== this.#roadsFetchSeq) return;
       this.roadsError = err instanceof Error ? err.message : 'Failed to load roads';
-      if (this.roadsState === 'loading') {
-        this.roadsState = 'error';
+      this.roadsFetchState = 'error';
+    }
+  }
+
+  /** @param {string | null} routeId */
+  async #resnapAroundGaps(routeId) {
+    if (!this.client) return;
+    if (routeId && (this.viewMode !== 'edit' || this.draft.editingRouteId !== routeId)) {
+      const seq = ++this.#loadSeq;
+      this.feedback = null;
+      try {
+        const route = await this.client.getRoute(routeId);
+        if (seq !== this.#loadSeq) return;
+        this.#loadRouteIntoBuilder(route);
+      } catch (err) {
+        if (seq !== this.#loadSeq) return;
+        const msg = err instanceof Error ? err.message : 'Failed to load route';
+        this.feedback = { tone: 'err', text: msg };
+        return;
       }
     }
+    if (this.draft.controlPoints.length < 2) return;
+    if (this.draft.editingRouteId) {
+      this.#resnappedAroundGapsIds.add(this.draft.editingRouteId);
+    }
+    const nextDraft = setDraftRouting(this.draft, { avoid_stunt_jumps: true });
+    this.#clearRoutingSnapTimer();
+    this.#failedSnapKey = null;
+    const key = draftSnapKey(nextDraft);
+    this.#lastSnapKey = key;
+    this.snapping = true;
+    this.draft = nextDraft;
+    this.feedback = {
+      tone: 'info',
+      text: 'Re-snapped draft around gaps. Review and click Save to update.',
+    };
+    void this.#syncDerivedSnap(key, nextDraft);
   }
 
   /** @param {'night' | 'day'} theme */
@@ -1992,6 +2176,7 @@ export class GtbRoutesView extends LitElement {
     this.hoveredAnchorIdx = null;
     this.hoverRouteSample = null;
     this.showAllRoutePoints = false;
+    this.showAllWarnings = false;
   }
 
   /** @param {boolean} loop */
@@ -2110,6 +2295,7 @@ export class GtbRoutesView extends LitElement {
     }
     this.snapping = false;
     this.showAllRoutePoints = false;
+    this.showAllWarnings = false;
     this.focusedAnchorIdx = null;
     this.#clearHighlightTimer();
     this.highlightedAnchorIdx = null;
@@ -2317,6 +2503,7 @@ export class GtbRoutesView extends LitElement {
       return null;
     }
     const busy = this.mapSyncing || this.mapConfig.map_sync_status === 'syncing';
+    const canLocal = Boolean(this.mapConfig.can_build_local_graph);
     const errText =
       this.mapSyncError ??
       (this.mapConfig.map_sync_status === 'error'
@@ -2331,15 +2518,32 @@ export class GtbRoutesView extends LitElement {
           <span class="routes-map-download-text">
             Road graph not downloaded (straight-line routing).
           </span>
-          <button
-            type="button"
-            class="keycap compact"
-            data-testid="btn-download-road-graph"
-            ?disabled=${busy}
-            @click=${() => this.#triggerMapSync()}
-          >
-            ${busy ? 'Downloading…' : 'Download (~8 MB)'}
-          </button>
+          <div class="routes-map-download-actions">
+            ${
+              canLocal
+                ? html`
+                    <button
+                      type="button"
+                      class="keycap compact primary"
+                      data-testid="btn-banner-build-local-graph"
+                      ?disabled=${busy}
+                      @click=${() => this.#triggerMapSync(true, 'local')}
+                    >
+                      ${busy ? 'Building…' : 'Build Local Graph'}
+                    </button>
+                  `
+                : null
+            }
+            <button
+              type="button"
+              class="keycap compact"
+              data-testid="btn-download-road-graph"
+              ?disabled=${busy}
+              @click=${() => this.#triggerMapSync(false)}
+            >
+              ${busy ? 'Downloading…' : 'Download (~8 MB)'}
+            </button>
+          </div>
         </div>
         ${errText ? html`<p class="routes-map-download-err" role="alert">${errText}</p>` : null}
       </div>
@@ -2470,6 +2674,24 @@ export class GtbRoutesView extends LitElement {
             }}
           ></gtb-segmented>
         </div>
+
+        <button
+          type="button"
+          class="routing-switch-row"
+          role="switch"
+          aria-checked=${String(r.avoid_stunt_jumps !== false)}
+          data-testid="toggle-avoid-stunt-jumps"
+          @click=${() =>
+            this.#setRoutingOptions({ avoid_stunt_jumps: r.avoid_stunt_jumps === false })}
+        >
+          <span class="routing-switch-label">Avoid stunt jumps / broken bridges</span>
+          <span
+            class="routing-switch-track ${r.avoid_stunt_jumps !== false ? 'is-on' : ''}"
+            aria-hidden="true"
+          >
+            <span class="routing-switch-thumb"></span>
+          </span>
+        </button>
 
         <div class="routing-sliders">
           ${sliders.map((s) => {
@@ -2778,11 +3000,346 @@ export class GtbRoutesView extends LitElement {
     `;
   }
 
+  /** @param {RouteView} view */
+  #renderRouteWarningPills(view) {
+    const warnings = view.warnings;
+    if (!Array.isArray(warnings) || warnings.length === 0) return null;
+    const isImperial = this.isImperial;
+    const ordered = this.draft.reverseRoute
+      ? warnings
+          .map((w) => ({
+            ...w,
+            displayStartM: Math.max(0, view.totalDistanceM - w.end_m),
+          }))
+          .sort((a, b) => a.displayStartM - b.displayStartM)
+      : warnings
+          .map((w) => ({
+            ...w,
+            displayStartM: Math.max(0, w.start_m),
+          }))
+          .sort((a, b) => a.displayStartM - b.displayStartM);
+    const hasExtra = ordered.length > MAX_VISIBLE_WARNING_PILLS;
+    const visible = this.showAllWarnings ? ordered : ordered.slice(0, MAX_VISIBLE_WARNING_PILLS);
+
+    /** @param {RouteWarning['kind']} kind */
+    const shortLabel = (kind) => {
+      if (kind === 'derelict_bridge_gap') return 'Derelict gap';
+      if (kind === 'drawbridge') return 'Drawbridge';
+      return 'Stunt jump';
+    };
+
+    return html`
+      <div class="route-warning-pills" data-testid="route-warning-pills" role="list">
+        ${visible.map(
+          (w) => html`
+            <button
+              type="button"
+              class="route-warning-pill is-${w.kind}"
+              role="listitem"
+              data-testid="route-warning-pill"
+              data-warning-kind=${w.kind}
+              title=${`${w.label} — click to inspect on map`}
+              @click=${() => {
+                this.#stopFollowingRider();
+                this.#mapCtrl.flyToAnchor(w.x, w.y);
+              }}
+            >
+              ${renderWarningIcon()}
+              <span class="route-warning-pill-text">
+                ${shortLabel(w.kind)} · ${formatDistance(w.displayStartM, isImperial)}
+              </span>
+            </button>
+          `,
+        )}
+        ${
+          hasExtra
+            ? html`
+                <button
+                  type="button"
+                  class="route-warning-more-btn"
+                  data-testid="btn-toggle-all-warnings"
+                  @click=${() => {
+                    this.showAllWarnings = !this.showAllWarnings;
+                  }}
+                >
+                  ${
+                    this.showAllWarnings
+                      ? 'Show fewer'
+                      : `+${ordered.length - MAX_VISIBLE_WARNING_PILLS} more`
+                  }
+                </button>
+              `
+            : null
+        }
+      </div>
+    `;
+  }
+
+  /** @param {string | null} routeId @param {boolean} floating */
+  #renderDerelictWarningBanner(routeId, floating) {
+    const busy = this.snapping;
+    return html`
+      <div
+        class="derelict-warning-banner ${floating ? 'routes-card is-floating' : ''}"
+        data-testid="derelict-warning-banner"
+        role="status"
+      >
+        <div class="derelict-warning-copy">
+          ${renderWarningIcon()}
+          <span>This route crosses a derelict or broken bridge span.</span>
+        </div>
+        <button
+          type="button"
+          class="keycap compact derelict-resnap-btn"
+          data-testid="btn-resnap-around-gaps"
+          ?disabled=${busy}
+          @click=${() => this.#resnapAroundGaps(routeId)}
+        >
+          ${busy ? 'Re-snapping…' : 'Re-snap around gaps'}
+        </button>
+      </div>
+    `;
+  }
+
+  #renderHazardTooltip() {
+    const tip = this.hazardTooltip;
+    if (!tip) return null;
+    const frame = this.querySelector('.routes-map-frame');
+    const fw = frame ? frame.clientWidth : 960;
+    const left = Math.max(12, Math.min(fw - 180, Math.round(tip.x)));
+    const top = Math.max(36, Math.round(tip.y - 16));
+    return html`
+      <div
+        class="hazard-tooltip ${tip.pinned ? 'is-pinned' : ''}"
+        data-testid="hazard-tooltip"
+        data-map-theme=${this.mapTheme}
+        style="--hz-x: ${left}px; --hz-y: ${top}px;"
+        role="tooltip"
+      >
+        ${tip.label}
+      </div>
+    `;
+  }
+
+  #renderBikeLegend() {
+    if (!this.bikeEnabled) return null;
+    const primary = BIKE_COLORS[this.mapTheme].primary;
+    const downhill = BIKE_COLORS[this.mapTheme].downhill;
+    const bike = this.roadsData?.bike;
+    const hazards = this.roadsData?.hazards;
+    const hasBikeData = Boolean(
+      bike &&
+        ((bike.bike_lane?.length ?? 0) > 0 ||
+          (bike.paved_path?.length ?? 0) > 0 ||
+          (bike.unpaved_trail?.length ?? 0) > 0 ||
+          (bike.downhill_routes?.length ?? 0) > 0),
+    );
+    const hasHazards = Boolean(
+      hazards &&
+        ((hazards.stunt_jumps?.length ?? 0) > 0 ||
+          (hazards.drawbridges?.length ?? 0) > 0 ||
+          (hazards.derelict_spans?.length ?? 0) > 0),
+    );
+
+    return html`
+      <div
+        class="roads-legend bike-legend-in-popover is-in-popover"
+        aria-label="Bike and hazard legend"
+        data-testid="bike-legend"
+        data-map-theme=${this.mapTheme}
+      >
+        <div class="roads-legend-item" data-bike-legend="bike_lane">
+          <svg class="roads-legend-swatch" viewBox="0 0 20 8" width="20" height="8" aria-hidden="true">
+            <line x1="0" y1="1.6" x2="20" y2="1.6" stroke=${primary} stroke-width="1.6" stroke-linecap="round" />
+            <line x1="0" y1="6.4" x2="20" y2="6.4" stroke=${primary} stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+          <span class="roads-legend-label">Bike lane</span>
+        </div>
+        <div class="roads-legend-item" data-bike-legend="paved_path">
+          <svg class="roads-legend-swatch" viewBox="0 0 20 6" width="20" height="6" aria-hidden="true">
+            <line x1="0" y1="3" x2="20" y2="3" stroke=${primary} stroke-width="2.6" stroke-linecap="round" />
+          </svg>
+          <span class="roads-legend-label">Paved path</span>
+        </div>
+        <div class="roads-legend-item" data-bike-legend="unpaved_trail">
+          <svg class="roads-legend-swatch" viewBox="0 0 20 6" width="20" height="6" aria-hidden="true">
+            <line x1="0" y1="3" x2="20" y2="3" stroke=${primary} stroke-width="2.4" stroke-dasharray="4 3" />
+          </svg>
+          <span class="roads-legend-label">Unpaved trail</span>
+        </div>
+        <div class="roads-legend-item" data-bike-legend="downhill">
+          <svg class="roads-legend-swatch" viewBox="0 0 20 8" width="20" height="8" aria-hidden="true">
+            <line x1="0" y1="4" x2="18.5" y2="4" stroke=${downhill} stroke-width="3.2" stroke-linecap="round" />
+            <path d="M8.4 1.7 12.6 4 8.4 6.3" fill="none" stroke=${this.mapTheme === 'day' ? '#ecfdf5' : '#052e16'} stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span class="roads-legend-label">Downhill MTB</span>
+        </div>
+        <div class="bike-hazard-legend-row">
+          <span class="bike-hazard-chip" title="Stunt jump">
+            <svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
+              <polygon points="7,1 13,7 7,13 1,7" fill="#1c1409" stroke="#f97316" stroke-width="1.3" />
+              <polygon points="3.5,9 7.2,9 7.2,6.8" fill="#fb923c" />
+              <path d="M7.5 6.4Q9.3 4.4 10.6 7.5" fill="none" stroke="#fef3c7" stroke-width="1" stroke-linecap="round" />
+            </svg>
+            Jump
+          </span>
+          <span class="bike-hazard-chip" title="Drawbridge">
+            <svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
+              <rect x="1.2" y="1.2" width="11.6" height="11.6" rx="2.6" fill="#17140d" stroke="#f59e0b" stroke-width="1.3" />
+              <path d="M2.8 8.7h1.7l1.8-3.6M11.2 8.7H9.5L7.7 5.1" fill="none" stroke="#f8fafc" stroke-width="1.2" stroke-linecap="round" />
+              <line x1="3.8" y1="10.6" x2="10.2" y2="10.6" stroke="#f59e0b" stroke-width="1.1" />
+            </svg>
+            Bridge
+          </span>
+          <span class="bike-hazard-chip" title="Derelict bridge span">
+            <svg viewBox="0 0 14 14" width="13" height="13" aria-hidden="true">
+              <polygon points="7,1.4 12.8,12 1.2,12" fill="#1b1012" stroke="#ef4444" stroke-width="1.3" stroke-linejoin="round" />
+              <path d="M3.6 8.8h2.2M8.2 8.8h2.2" stroke="#f8fafc" stroke-width="1.3" stroke-linecap="round" />
+              <path d="M5.9 9.2l.5 1.3M8.1 9.2l-.5 1.3" stroke="#f59e0b" stroke-width="1" />
+            </svg>
+            Derelict
+          </span>
+        </div>
+        ${
+          this.roadsFetchState === 'loading'
+            ? html`<span class="roads-legend-note">Loading…</span>`
+            : this.roadsFetchState === 'error' && this.roadsError
+              ? html`<span class="roads-legend-note is-err">${this.roadsError}</span>`
+              : this.mapConfig && !this.mapConfig.graph_loaded
+                ? html`<span class="roads-legend-note is-wrap">Download or build road graph first</span>`
+                : this.mapConfig?.graph_loaded &&
+                    !this.mapConfig.has_bike_meta &&
+                    !hasBikeData &&
+                    !hasHazards
+                  ? html`<span class="roads-legend-note is-wrap">No local bike/hazard metadata</span>`
+                  : null
+        }
+      </div>
+    `;
+  }
+
+  #renderLayersPopover() {
+    if (!this.layersPopoverOpen) return null;
+    const cfg = this.mapConfig;
+    const busy = this.mapSyncing || cfg?.map_sync_status === 'syncing';
+    const isLocalRpf = cfg?.graph_source === 'local_rpf';
+    const sourceLabel = isLocalRpf
+      ? 'Local RPF'
+      : cfg?.graph_source === 'gtavimap'
+        ? 'GTAVIMap fallback'
+        : 'Not loaded';
+    const nodeText =
+      cfg?.graph_loaded && cfg.graph_nodes > 0
+        ? ` · ${cfg.graph_nodes.toLocaleString()} nodes`
+        : '';
+
+    return html`
+      <aside
+        id="map-layers-popover"
+        class="map-layers-popover"
+        data-testid="map-layers-popover"
+        data-map-theme=${this.mapTheme}
+        role="dialog"
+        aria-label="Map layers and legend"
+        @pointerdown=${(/** @type {PointerEvent} */ e) => e.stopPropagation()}
+        @click=${(/** @type {MouseEvent} */ e) => e.stopPropagation()}
+      >
+        <div class="layers-pop-section">
+          <span class="layers-pop-kicker">Basemap</span>
+          <gtb-segmented
+            full
+            size="compact"
+            label="Map tile theme"
+            data-testid="seg-map-theme"
+            .value=${this.mapTheme}
+            .options=${[{ value: 'night', label: 'Night' }, { value: 'day', label: 'Day' }]}
+            @gtb-change=${(/** @type {CustomEvent<{ value: string }>} */ ev) => {
+              const next = ev.detail.value === 'day' ? 'day' : 'night';
+              this.#setMapTheme(next);
+            }}
+          ></gtb-segmented>
+        </div>
+
+        <div class="layers-pop-section">
+          <span class="layers-pop-kicker">Overlays</span>
+
+          <div class="layers-pop-group">
+            <button
+              type="button"
+              class="layers-toggle-row ${this.bikeEnabled ? 'is-on' : ''}"
+              data-testid="toggle-bike-layer"
+              aria-pressed=${String(this.bikeEnabled)}
+              @click=${() => this.#toggleBike()}
+            >
+              <span class="layers-toggle-name">Bike &amp; Hazards</span>
+              <span class="layers-toggle-state">${this.bikeEnabled ? 'ON' : 'OFF'}</span>
+            </button>
+            ${this.#renderBikeLegend()}
+          </div>
+
+          <div class="layers-pop-group">
+            <button
+              type="button"
+              class="layers-toggle-row ${this.roadsEnabled ? 'is-on' : ''}"
+              data-testid="toggle-roads-layer"
+              aria-pressed=${String(this.roadsEnabled)}
+              @click=${() => this.#toggleRoads()}
+            >
+              <span class="layers-toggle-name">Roads</span>
+              <span class="layers-toggle-state">${this.roadsEnabled ? 'ON' : 'OFF'}</span>
+            </button>
+            ${this.#renderRoadsLegend()}
+          </div>
+
+          <div class="layers-pop-group">
+            <button
+              type="button"
+              class="layers-toggle-row ${this.#landmarksVisible() ? 'is-on' : ''}"
+              data-testid="toggle-landmarks-layer"
+              aria-pressed=${String(this.#landmarksVisible())}
+              @click=${() => this.#toggleLandmarks()}
+            >
+              <span class="layers-toggle-name">Landmarks</span>
+              <span class="layers-toggle-state">${this.#landmarksVisible() ? 'ON' : 'OFF'}</span>
+            </button>
+            ${this.#renderLandmarksLegend()}
+          </div>
+        </div>
+
+        <div class="layers-pop-footer">
+          <div class="layers-source-meta" data-testid="map-graph-source">
+            <span>Graph: <strong>${sourceLabel}</strong>${nodeText}</span>
+          </div>
+          ${
+            cfg?.can_build_local_graph
+              ? html`
+                  <button
+                    type="button"
+                    class="keycap compact layers-build-btn"
+                    data-testid="btn-build-local-graph"
+                    ?disabled=${busy}
+                    @click=${() => this.#triggerMapSync(true, 'local')}
+                  >
+                    ${busy ? 'Building…' : isLocalRpf ? 'Rebuild Local Graph' : 'Build Local Graph'}
+                  </button>
+                `
+              : null
+          }
+          ${
+            this.mapSyncError
+              ? html`<p class="layers-sync-err" role="alert">${this.mapSyncError}</p>`
+              : null
+          }
+        </div>
+      </aside>
+    `;
+  }
+
   #renderLandmarksLegend() {
     if (!this.#landmarksVisible()) return null;
     return html`
-      <aside
-        class="roads-legend landmarks-legend"
+      <div
+        class="roads-legend landmarks-legend is-in-popover"
         aria-label="Landmark categories"
         data-testid="landmarks-legend"
         data-map-theme=${this.mapTheme}
@@ -2804,7 +3361,7 @@ export class GtbRoutesView extends LitElement {
                 ? html`<span class="roads-legend-note is-wrap">No landmarks cached</span>`
                 : null
         }
-      </aside>
+      </div>
     `;
   }
 
@@ -2826,7 +3383,7 @@ export class GtbRoutesView extends LitElement {
   }
 
   #renderRoadsLegend() {
-    if (!this.#roadsVisible()) return null;
+    if (!this.roadsEnabled) return null;
     const lines = this.roadsData?.lines;
     const hasLines = Boolean(
       lines &&
@@ -2835,8 +3392,8 @@ export class GtbRoutesView extends LitElement {
         ),
     );
     return html`
-      <aside
-        class="roads-legend"
+      <div
+        class="roads-legend is-in-popover"
         aria-label="Road surface legend"
         data-testid="roads-legend"
         data-map-theme=${this.mapTheme}
@@ -2861,9 +3418,9 @@ export class GtbRoutesView extends LitElement {
           `,
         )}
         ${
-          this.roadsState === 'loading'
+          this.roadsFetchState === 'loading'
             ? html`<span class="roads-legend-note">Loading…</span>`
-            : this.roadsState === 'error' && this.roadsError
+            : this.roadsFetchState === 'error' && this.roadsError
               ? html`<span class="roads-legend-note is-err">${this.roadsError}</span>`
               : this.mapConfig && !this.mapConfig.graph_loaded
                 ? html`<span class="roads-legend-note is-wrap" data-testid="roads-meta-note">
@@ -2877,7 +3434,7 @@ export class GtbRoutesView extends LitElement {
                       </span>`
                     : null
         }
-      </aside>
+      </div>
     `;
   }
 
@@ -2961,58 +3518,19 @@ export class GtbRoutesView extends LitElement {
               data-testid="routes-map-tools"
               data-map-theme=${this.mapTheme}
             >
-              <div
-                class="routes-tool-group"
-                role="group"
-                aria-label="Map tile theme"
-                data-testid="seg-map-theme"
+              <button
+                type="button"
+                class="routes-tool-btn ${this.layersPopoverOpen ? 'is-selected' : ''} ${this.roadsFetchState === 'loading' || this.landmarksState === 'loading' ? 'is-loading' : ''}"
+                data-testid="btn-map-layers"
+                aria-label="Map layers"
+                aria-expanded=${String(this.layersPopoverOpen)}
+                aria-controls="map-layers-popover"
+                title="Map layers and legend"
+                @click=${() => this.#toggleLayersPopover()}
               >
-                <button
-                  type="button"
-                  class="routes-tool-btn ${this.mapTheme === 'day' ? 'is-selected' : ''}"
-                  aria-label=${this.mapTheme === 'night' ? 'Day map' : 'Night map'}
-                  aria-pressed=${String(this.mapTheme === 'day')}
-                  title=${this.mapTheme === 'night' ? 'Switch to Day map' : 'Switch to Night map'}
-                  @click=${() => this.#setMapTheme(this.mapTheme === 'night' ? 'day' : 'night')}
-                >
-                  ${renderMapToolIcon(this.mapTheme === 'night' ? 'sun' : 'moon')}
-                </button>
-              </div>
+                ${renderLayersIcon()}
+              </button>
               <span class="routes-tool-sep" aria-hidden="true"></span>
-              <button
-                type="button"
-                class="routes-tool-btn routes-roads-toggle ${this.#roadsVisible() ? 'is-selected' : ''} ${this.roadsState === 'loading' ? 'is-loading' : ''}"
-                data-testid="toggle-roads-layer"
-                aria-label="Roads"
-                aria-pressed=${String(this.#roadsVisible())}
-                title=${
-                  this.roadsState === 'error' && this.roadsError
-                    ? `Roads overlay error: ${this.roadsError}`
-                    : this.roadsState === 'loading'
-                      ? 'Loading road surface overlay…'
-                      : 'Toggle vector road-graph surface overlay'
-                }
-                @click=${() => this.#toggleRoads()}
-              >
-                ${renderMapToolIcon('roads')}
-              </button>
-              <button
-                type="button"
-                class="routes-tool-btn routes-roads-toggle ${this.#landmarksVisible() ? 'is-selected' : ''} ${this.landmarksState === 'loading' ? 'is-loading' : ''}"
-                data-testid="toggle-landmarks-layer"
-                aria-label="Landmarks"
-                aria-pressed=${String(this.#landmarksVisible())}
-                title=${
-                  this.landmarksState === 'error' && this.landmarksError
-                    ? `Landmarks error: ${this.landmarksError}`
-                    : this.landmarksState === 'loading'
-                      ? 'Loading scenic landmarks…'
-                      : 'Toggle curated scenic landmarks'
-                }
-                @click=${() => this.#toggleLandmarks()}
-              >
-                ${renderMapToolIcon('landmarks')}
-              </button>
               <button
                 type="button"
                 class="routes-tool-btn routes-center-btn ${this.followingRider ? 'is-active is-selected' : ''} ${riderPos && !riderPos.isLive ? 'is-last-known' : ''}"
@@ -3067,16 +3585,7 @@ export class GtbRoutesView extends LitElement {
               </div>
             </div>
 
-            ${
-              this.#roadsVisible() || this.#landmarksVisible()
-                ? html`
-                    <div class="routes-legends-stack" data-testid="routes-legends-stack">
-                      ${this.#renderRoadsLegend()}
-                      ${this.#renderLandmarksLegend()}
-                    </div>
-                  `
-                : null
-            }
+            ${this.#renderLayersPopover()}
           </div>
 
           ${renderElevationProfile({
@@ -3086,6 +3595,7 @@ export class GtbRoutesView extends LitElement {
             activeRoute,
             activeRouteDef: this.activeRouteDef,
             activeGeom,
+            warnings: this.#displayedRouteWarnings(),
             graphLoaded: Boolean(this.mapConfig?.graph_loaded),
             isImperial,
             chartWidth: this.elevChartWidth,
@@ -3112,6 +3622,7 @@ export class GtbRoutesView extends LitElement {
             onGradeLegendHover: (open) => this.#hoverGradeLegend(open),
           })}
           ${this.#renderFeedbackToast()}
+          ${this.#renderHazardTooltip()}
           ${this.#renderLandmarkPopover()}
           ${this.#renderMapAttribution()}
         </div>
@@ -3219,6 +3730,11 @@ export class GtbRoutesView extends LitElement {
                     </button>
                   </div>
                   ${this.#renderMapDownloadBanner(true)}
+                  ${
+                    activeRoute && this.#activeRouteHasDerelictWarning()
+                      ? this.#renderDerelictWarningBanner(activeRoute.id, true)
+                      : null
+                  }
                 `
           }
 
@@ -3417,6 +3933,14 @@ export class GtbRoutesView extends LitElement {
 
                       ${this.#renderRoutingControls()}
 
+                      ${
+                        this.#draftHasDerelictWarning()
+                          ? this.#renderDerelictWarningBanner(this.draft.editingRouteId, false)
+                          : null
+                      }
+
+                      ${this.#renderRouteWarningPills(view)}
+
                       ${this.#renderRoutePointsList(view)}
 
                       ${
@@ -3481,6 +4005,18 @@ export class GtbRoutesView extends LitElement {
                                     <span>${formatDistance(r.total_distance_m, isImperial)} · +${formatElevation(r.elev_gain_m, isImperial)}</span>
                                     ${r.loop_route ? html`<span class="route-card-tag">LOOP</span>` : null}
                                     ${r.reverse ? html`<span class="route-card-tag">REV</span>` : null}
+                                    ${
+                                      r.has_derelict_warning
+                                        ? html`<span
+                                            class="route-card-warn-tag"
+                                            data-testid="route-derelict-badge-${r.id}"
+                                            title="Crosses a derelict or broken bridge span"
+                                          >
+                                            ${renderWarningIcon()}
+                                            Gap
+                                          </span>`
+                                        : null
+                                    }
                                   </span>
                                   ${
                                     isActive && activeRoute

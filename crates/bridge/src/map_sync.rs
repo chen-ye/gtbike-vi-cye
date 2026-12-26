@@ -15,6 +15,7 @@ pub const GTAVIMAP_BASE_URL: &str = "https://jeanropke.github.io/GTAVIMap";
 pub const OPEN_GTA6_ROUTES_URL: &str = "https://gta6.fbritoferreira.com/data/routes.json";
 pub const ROAD_GRAPH_FILE: &str = "road-graph.json";
 pub const ROAD_SHAPES_FILE: &str = "road-shapes.json";
+pub const ROAD_META_FILE: &str = "road-meta.json";
 pub const REGIONS_FILE: &str = "regions.json";
 pub const TILE_VERSIONS_FILE: &str = "tile-versions.json";
 pub const LANDMARKS_FILE: &str = "landmarks.json";
@@ -65,14 +66,38 @@ pub struct HighwayShield {
 
 #[derive(Subcommand, Debug)]
 pub enum MapAction {
-    /// Download Leonida road graph and map metadata JSON files into the local cache directory
+    /// Build Leonida road graph locally from GTA VI files (when available) or download from GTAVIMap
     Sync {
         /// Target cache directory (defaults to ~/.config/gtbikevi/leonida-map)
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Re-download all files even if already present
+        /// Rebuild/re-download all files even if already present
         #[arg(long)]
         force: bool,
+        /// Skip local GTA VI extraction and always download road graph from GTAVIMap
+        #[arg(long)]
+        remote_only: bool,
+    },
+    /// Build road-graph.json, road-shapes.json, and road-meta.json v2 locally from GTA VI road_nodes.rpf
+    Build {
+        /// Target cache directory (defaults to ~/.config/gtbikevi/leonida-map)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// GTA VI install directory (or its game/ subfolder) containing levels.rpf
+        #[arg(long)]
+        game_dir: Option<PathBuf>,
+        /// Path to vicerpf executable
+        #[arg(long)]
+        vicerpf: Option<PathBuf>,
+        /// Directory containing pre-extracted road_nodes.rpf *.zmt.xml files (skips vicerpf)
+        #[arg(long)]
+        xml_dir: Option<PathBuf>,
+        /// Optional pre-extracted a45e03f9f92bed82.zmt.xml file for stunt jumps
+        #[arg(long)]
+        stunt_jumps_xml: Option<PathBuf>,
+        /// Optional pre-extracted directory containing waypointrec.rpf downhill route *.zmt.xml files
+        #[arg(long)]
+        downhill_xml_dir: Option<PathBuf>,
     },
 }
 
@@ -404,18 +429,67 @@ fn sync_shields_best_effort(dir: &Path, report: &mut SyncReport) {
     }
 }
 
-/// Download missing (or all, if `force` is true) Leonida map JSON assets into `dir`.
-pub fn sync_map_cache(dir: &Path, force: bool) -> anyhow::Result<SyncReport> {
+fn has_road_meta_v2(path: &Path) -> bool {
+    #[derive(Deserialize)]
+    struct MetaVersionOnly {
+        version: u32,
+    }
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    serde_json::from_reader::<_, MetaVersionOnly>(std::io::BufReader::new(file))
+        .is_ok_and(|m| m.version == gtbikevi_physics::ROAD_META_VERSION)
+}
+
+/// Sync Leonida map assets into `dir`, optionally forcing remote GTAVIMap downloads only.
+pub fn sync_map_cache_with_options(
+    dir: &Path,
+    force: bool,
+    remote_only: bool,
+) -> anyhow::Result<SyncReport> {
     fs::create_dir_all(dir)
         .with_context(|| format!("failed to create map directory {}", dir.display()))?;
 
     let mut report = SyncReport::default();
-    let need_graph = force || !dir.join(ROAD_GRAPH_FILE).is_file();
-    let need_shapes = force || !dir.join(ROAD_SHAPES_FILE).is_file();
+    let mut need_graph = force || !dir.join(ROAD_GRAPH_FILE).is_file();
+    let mut need_shapes = force || !dir.join(ROAD_SHAPES_FILE).is_file();
+    let need_meta_v2 = force || !has_road_meta_v2(&dir.join(ROAD_META_FILE));
     let need_regions = force || !dir.join(REGIONS_FILE).is_file();
     let need_tile_versions = force || !dir.join(TILE_VERSIONS_FILE).is_file();
 
     let mut downloads: Vec<(&'static str, String)> = Vec::new();
+
+    if !remote_only && (need_graph || need_shapes || need_meta_v2) {
+        let sources = crate::road_builder::detect_local_build_sources(None, None);
+        if sources.available {
+            eprintln!("[MAP] Local GTA VI files and vicerpf detected; building road network...");
+            let opts = crate::road_builder::RoadBuildOptions {
+                out_dir: dir.to_path_buf(),
+                ..Default::default()
+            };
+            match crate::road_builder::build_road_network(&opts) {
+                Ok(build) => {
+                    eprintln!(
+                        "[MAP] Built local road network ({} nodes, {} undirected edges, {} shapes, {} stunt jumps)",
+                        build.output_nodes,
+                        build.output_undirected_edges,
+                        build.output_shapes,
+                        build.stunt_jumps
+                    );
+                    report.downloaded.push(ROAD_GRAPH_FILE.to_string());
+                    report.downloaded.push(ROAD_SHAPES_FILE.to_string());
+                    report.downloaded.push(ROAD_META_FILE.to_string());
+                    need_graph = false;
+                    need_shapes = false;
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[MAP] Warning: local road network build failed ({err}); falling back to GTAVIMap where needed."
+                    );
+                }
+            }
+        }
+    }
 
     if need_graph || need_shapes {
         let index_url = format!("{GTAVIMAP_BASE_URL}/");
@@ -430,19 +504,23 @@ pub fn sync_map_cache(dir: &Path, force: bool) -> anyhow::Result<SyncReport> {
             let file = extract_road_graph_filename(&js)
                 .context("could not locate road-graph-*.json in GTAVIMap JS bundle")?;
             downloads.push((ROAD_GRAPH_FILE, format!("{GTAVIMAP_BASE_URL}/assets/{file}")));
-        } else {
+        } else if !report.downloaded.iter().any(|s| s == ROAD_GRAPH_FILE) {
             report.skipped.push(ROAD_GRAPH_FILE.to_string());
         }
         if need_shapes {
             let file = extract_road_shapes_filename(&js)
                 .context("could not locate road-shapes-*.json in GTAVIMap JS bundle")?;
             downloads.push((ROAD_SHAPES_FILE, format!("{GTAVIMAP_BASE_URL}/assets/{file}")));
-        } else {
+        } else if !report.downloaded.iter().any(|s| s == ROAD_SHAPES_FILE) {
             report.skipped.push(ROAD_SHAPES_FILE.to_string());
         }
     } else {
-        report.skipped.push(ROAD_GRAPH_FILE.to_string());
-        report.skipped.push(ROAD_SHAPES_FILE.to_string());
+        if !report.downloaded.iter().any(|s| s == ROAD_GRAPH_FILE) {
+            report.skipped.push(ROAD_GRAPH_FILE.to_string());
+        }
+        if !report.downloaded.iter().any(|s| s == ROAD_SHAPES_FILE) {
+            report.skipped.push(ROAD_SHAPES_FILE.to_string());
+        }
     }
 
     if need_regions {

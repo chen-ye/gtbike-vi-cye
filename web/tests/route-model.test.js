@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { formatRoutesHash, parseRoutesHashParams } from '../src/map-url-state.js';
 import {
+  BIKE_COLORS,
   DEFAULT_ROUTING_OPTIONS,
   DRAFT_COALESCE_WINDOW_MS,
   DRAFT_HISTORY_LIMIT,
@@ -9,6 +11,8 @@ import {
   SURFACE_CLASSES,
   anchorGeomIndices,
   appendControlPoint,
+  buildBikeGeoJson,
+  buildHazardsGeoJson,
   buildRoadsGeoJson,
   clampZoomWindow,
   deriveRouteView,
@@ -32,6 +36,8 @@ import {
   redoDraft,
   removeControlPoint,
   reorderControlPoint,
+  resolveBikeLayerDefault,
+  routingSnapKey,
   sampleRouteAtDistance,
   serializeDraft,
   setDraftLoop,
@@ -732,6 +738,7 @@ test('normalizeRoutingOptions, summarizeRoutingOptions, setDraftRouting, and sna
     alley_penalty: DEFAULT_ROUTING_OPTIONS.alley_penalty,
     backtrack_penalty: 2.2,
     uturn_penalty_m: 0,
+    avoid_stunt_jumps: true,
   });
 
   // Preset summaries stay concise.
@@ -971,4 +978,286 @@ test('recordDraftEdit, undoDraft, and redoDraft support full immutable history, 
   assert.equal(capHist.undoStack.length, DRAFT_HISTORY_LIMIT);
   assert.equal(undoDraft(EMPTY_DRAFT_HISTORY, EMPTY_DRAFT), null);
   assert.equal(redoDraft(EMPTY_DRAFT_HISTORY, EMPTY_DRAFT), null);
+});
+
+test('BIKE_COLORS, buildBikeGeoJson, buildHazardsGeoJson, and resolveBikeLayerDefault handle Wave 2A overlays', () => {
+  assert.deepEqual(BIKE_COLORS, {
+    night: { primary: '#22c55e', downhill: '#4ade80' },
+    day: { primary: '#15803d', downhill: '#047857' },
+  });
+
+  // Missing / null overlay returns clean empty FeatureCollections.
+  const emptyBike = buildBikeGeoJson(null);
+  assert.equal(emptyBike.lines.type, 'FeatureCollection');
+  assert.deepEqual(emptyBike.lines.features, []);
+  assert.equal(emptyBike.downhill.type, 'FeatureCollection');
+  assert.deepEqual(emptyBike.downhill.features, []);
+
+  const emptyHaz = buildHazardsGeoJson(undefined);
+  assert.equal(emptyHaz.type, 'FeatureCollection');
+  assert.deepEqual(emptyHaz.features, []);
+
+  /** @param {number} x @param {number} y @returns {[number, number]} */
+  const proj = (x, y) => [x / 10, y / 10];
+
+  /** @type {import('../src/client.js').MapRoadsPayload} */
+  const payload = {
+    has_meta: true,
+    classes: ['paved', 'highway', 'dirt', 'tunnel', 'rail'],
+    lines: {},
+    bike: {
+      bike_lane: [
+        [
+          [0, 0],
+          [10, 20],
+        ],
+        [[5, 5]], // too short -> skipped
+      ],
+      paved_path: [
+        [
+          [20, 0],
+          [Number.NaN, 10],
+          [40, 0],
+        ],
+      ],
+      unpaved_trail: [
+        [
+          [100, 100],
+          [150, 120],
+        ],
+      ],
+      downhill_routes: [
+        {
+          id: 'dh-kalaga',
+          label: 'Kalaga Descent',
+          drop_m: -140,
+          length_m: 1200,
+          avg_grade_pct: -11.7,
+          points: [
+            [10, 20, 200],
+            [30, 40, 60],
+          ],
+        },
+      ],
+    },
+    hazards: {
+      derelict_spans: [
+        { x: 100, y: 0, z: 5, length_m: 8 },
+        { x: 200, y: 0, z: 5, length_m: 49.9 },
+        { x: 300, y: 0, z: 5, length_m: 50 },
+        { x: 400, y: 0, z: 5, length_m: 120 },
+      ],
+      drawbridges: [
+        { x: 50, y: 50, z: 4, length_m: 14.9 },
+        { x: 60, y: 60, z: 4, length_m: 15 },
+      ],
+      stunt_jumps: [
+        [70, 80, 12],
+        [Number.NaN, 80, 12],
+      ],
+    },
+  };
+
+  // Default 1-arg form projects into MapLibre lng/lat bounds cleanly.
+  const projectedBike = buildBikeGeoJson(payload);
+  assert.equal(projectedBike.lines.features.length, 3);
+  const firstLngLat = projectedBike.lines.features[0].geometry.coordinates[0];
+  assert.ok(firstLngLat[0] >= -1.40625 && firstLngLat[0] <= 0);
+  assert.ok(firstLngLat[1] >= 0 && firstLngLat[1] <= 1.4061088);
+
+  const bikeFc = buildBikeGeoJson(payload, proj);
+  assert.deepEqual(
+    bikeFc.lines.features.map((f) => ({
+      kind: f.properties?.kind,
+      coords: f.geometry.coordinates,
+    })),
+    [
+      {
+        kind: 'bike_lane',
+        coords: [
+          [0, 0],
+          [1, 2],
+        ],
+      },
+      {
+        kind: 'paved_path',
+        coords: [
+          [2, 0],
+          [4, 0],
+        ],
+      },
+      {
+        kind: 'unpaved_trail',
+        coords: [
+          [10, 10],
+          [15, 12],
+        ],
+      },
+    ],
+  );
+  assert.equal(bikeFc.downhill.features.length, 1);
+  assert.deepEqual(bikeFc.downhill.features[0].properties, {
+    id: 'dh-kalaga',
+    label: 'Kalaga Descent',
+    drop_m: -140,
+    length_m: 1200,
+    avg_grade_pct: -11.7,
+  });
+  assert.deepEqual(bikeFc.downhill.features[0].geometry.coordinates, [
+    [1, 2],
+    [3, 4],
+  ]);
+
+  const hazFc = buildHazardsGeoJson(payload, proj);
+  assert.equal(hazFc.features.length, 7);
+  const derelicts = hazFc.features.filter((f) => f.properties?.kind === 'derelict_span');
+  assert.deepEqual(
+    derelicts.map((f) => ({ len: f.properties?.length_m, major: f.properties?.major })),
+    [
+      { len: 8, major: false },
+      { len: 49.9, major: false },
+      { len: 50, major: true },
+      { len: 120, major: true },
+    ],
+  );
+  const drawbridges = hazFc.features.filter((f) => f.properties?.kind === 'drawbridge');
+  assert.deepEqual(
+    drawbridges.map((f) => ({ len: f.properties?.length_m, major: f.properties?.major })),
+    [
+      { len: 14.9, major: false },
+      { len: 15, major: true },
+    ],
+  );
+  const jumps = hazFc.features.filter((f) => f.properties?.kind === 'stunt_jump');
+  assert.equal(jumps.length, 1);
+  assert.equal(jumps[0].properties?.major, true);
+  assert.equal(jumps[0].properties?.label, 'Stunt jump');
+  assert.deepEqual(jumps[0].geometry.coordinates, [7, 8]);
+
+  // resolveBikeLayerDefault prioritizes explicit URL override, otherwise follows has_bike_meta.
+  const withBikeMeta = {
+    graph_loaded: true,
+    graph_nodes: 100,
+    has_basemap: true,
+    has_bike_meta: true,
+  };
+  const withoutBikeMeta = {
+    graph_loaded: true,
+    graph_nodes: 100,
+    has_basemap: true,
+    has_bike_meta: false,
+  };
+  assert.equal(resolveBikeLayerDefault(withBikeMeta, undefined), true);
+  assert.equal(resolveBikeLayerDefault(withoutBikeMeta, undefined), false);
+  assert.equal(resolveBikeLayerDefault(null, undefined), false);
+  assert.equal(resolveBikeLayerDefault(withBikeMeta, false), false);
+  assert.equal(resolveBikeLayerDefault(withoutBikeMeta, true), true);
+});
+
+test('avoid_stunt_jumps normalizes, affects snapKey/summary, round-trips draft, and derives route warnings', () => {
+  assert.equal(DEFAULT_ROUTING_OPTIONS.avoid_stunt_jumps, true);
+  assert.equal(normalizeRoutingOptions(null).avoid_stunt_jumps, true);
+  assert.equal(normalizeRoutingOptions({ avoid_stunt_jumps: false }).avoid_stunt_jumps, false);
+  assert.equal(
+    normalizeRoutingOptions({
+      avoid_stunt_jumps: /** @type {boolean} */ (/** @type {unknown} */ ('no')),
+    }).avoid_stunt_jumps,
+    true,
+  );
+  assert.ok(
+    routingSnapKey({ avoid_stunt_jumps: true }) !== routingSnapKey({ avoid_stunt_jumps: false }),
+  );
+  assert.equal(isDefaultRoutingOptions({ avoid_stunt_jumps: false }), false);
+  assert.equal(summarizeRoutingOptions({ avoid_stunt_jumps: false }), 'Allow Jumps');
+  assert.equal(
+    summarizeRoutingOptions({ surface_preference: 'prefer_dirt', avoid_stunt_jumps: false }),
+    'Dirt · Allow Jumps',
+  );
+
+  let draft = appendControlPoint(EMPTY_DRAFT, 0, 0, 'p1');
+  draft = appendControlPoint(draft, 100, 0, 'p2');
+  const allowJumps = setDraftRouting(draft, { avoid_stunt_jumps: false });
+  assert.ok(allowJumps !== draft);
+  assert.ok(draftSnapKey(allowJumps) !== draftSnapKey(draft));
+  const json = serializeDraft(allowJumps);
+  assert.ok(json);
+  assert.equal(deserializeDraft(json).routing.avoid_stunt_jumps, false);
+
+  /** @type {import('../src/client.js').RouteWarning[]} */
+  const warnings = [
+    {
+      kind: 'derelict_bridge_gap',
+      start_m: 10,
+      end_m: 60,
+      x: 50,
+      y: 5,
+      label: 'Derelict bridge gap',
+    },
+    {
+      kind: 'stunt_jump',
+      start_m: 80,
+      end_m: 80,
+      x: 80,
+      y: 5,
+      label: 'Stunt jump nearby',
+    },
+  ];
+  const snap = makeSnapFor(draft, { warnings });
+  assert.deepEqual(deriveRouteView(draft, snap).warnings, warnings);
+  assert.deepEqual(deriveRouteView(draft, makeSnapFor(draft)).warnings, []);
+  assert.deepEqual(deriveRouteView(moveControlPoint(draft, 1, 200, 0), snap).warnings, []);
+  assert.deepEqual(
+    deriveRouteView(moveControlPoint(draft, 1, 200, 0), snap, { snapping: true }).warnings,
+    [],
+  );
+
+  /** @type {import('../src/client.js').RouteDetailResponse} */
+  const detail = {
+    id: 'rt-warn',
+    name: 'Bridge Route',
+    description: '',
+    loop_route: false,
+    reverse: false,
+    anchors: [
+      { x: 0, y: 0, z: 0 },
+      { x: 100, y: 0, z: 0 },
+    ],
+    waypoints: [],
+    geometry: [
+      { x: 0, y: 0, z: 0 },
+      { x: 100, y: 0, z: 0 },
+    ],
+    total_distance_m: 100,
+    elev_gain_m: 0,
+    profile_samples: [0, 0],
+    warnings,
+    created_at_unix_s: 1000,
+    updated_at_unix_s: 2000,
+  };
+  const seeded = derivedSnapFromSavedRoute(draftFromSavedRoute(detail), detail);
+  assert.ok(seeded);
+  assert.deepEqual(seeded.data.warnings, warnings);
+});
+
+test('map-url-state bike=1|0 round-trips symmetrically while preserving other params', () => {
+  assert.equal(parseRoutesHashParams('#routes')?.bike, undefined);
+  assert.equal(parseRoutesHashParams('#routes?bike=1')?.bike, true);
+  assert.equal(parseRoutesHashParams('#routes?bike=true')?.bike, true);
+  assert.equal(parseRoutesHashParams('#routes?bike=0')?.bike, false);
+  assert.equal(parseRoutesHashParams('#routes?bike=false')?.bike, false);
+  assert.equal(parseRoutesHashParams('#routes?bike=maybe')?.bike, undefined);
+
+  const onHash = '#routes?x=120&y=-40&z=12.5&theme=day&roads=1&landmarks=0&bike=1';
+  const parsedOn = parseRoutesHashParams(onHash);
+  assert.ok(parsedOn);
+  assert.equal(parsedOn.bike, true);
+  assert.equal(formatRoutesHash(parsedOn), onHash);
+
+  const offHash = '#routes?bike=0';
+  const parsedOff = parseRoutesHashParams(offHash);
+  assert.ok(parsedOff);
+  assert.equal(parsedOff.bike, false);
+  assert.equal(formatRoutesHash(parsedOff), offHash);
+
+  assert.equal(formatRoutesHash({ theme: 'night', roads: false, landmarks: true }), '#routes');
 });

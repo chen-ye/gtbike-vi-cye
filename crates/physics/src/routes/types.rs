@@ -40,6 +40,11 @@ pub(super) const TURN_LOOK_DIST_M: f32 = 15.0;
 pub(super) const ANCHOR_WP_DEDUP_M: f32 = 2.0;
 pub const DEFAULT_PROFILE_SAMPLES: usize = 24;
 pub(super) const RAIL_EDGE_PENALTY: f32 = 10.0;
+pub(super) const DERELICT_SPAN_PENALTY: f32 = 50.0;
+pub(super) const DERELICT_SNAP_BIAS_M: f64 = 25.0;
+pub(super) const DERELICT_NEARBY_INTACT_M: f64 = 40.0;
+pub(super) const STUNT_JUMP_WARN_RADIUS_M: f64 = 25.0;
+pub(super) const STUNT_JUMP_DERELICT_SUPPRESS_M: f64 = 25.0;
 pub(super) const ENDPOINT_EPS_M: f64 = 1e-4;
 
 pub const ROAD_CLASS_PAVED: u8 = 0;
@@ -50,19 +55,61 @@ pub const ROAD_CLASS_WATER: u8 = 4;
 pub const ROAD_CLASS_RAIL: u8 = 5;
 
 /// Raw node flag bit 0 (`b[0]&0x01`): off-GPS / non-routable shortcut.
-pub const FLAG_NO_GPS: u16 = 0x0001;
+pub const FLAG_NO_GPS: u32 = 0x0001;
+/// Raw node flag bit 4 (`b[0]&0x10`): junction node (degree >= 3).
+pub const FLAG_JUNCTION: u32 = 0x0002;
 /// Raw node flag bit 5 (`b[0]&0x20`): road tunnel / covered structure.
-pub const FLAG_TUNNEL: u16 = 0x0004;
+pub const FLAG_TUNNEL: u32 = 0x0004;
 /// Raw node flag bit 41 (`b[5]&0x02`): elevated bridge / viaduct / upper deck.
-pub const FLAG_ELEVATED: u16 = 0x0008;
+pub const FLAG_ELEVATED: u32 = 0x0008;
+/// Raw node flag bit 3 (`b[0]&0x08`): water / boat path (dropped from road graph).
+pub const FLAG_WATER: u32 = 0x0010;
 /// Raw node flag bit 12 (`b[1]&0x10`): secondary / non-primary network.
-pub const FLAG_OFF_MAIN: u16 = 0x0020;
+pub const FLAG_OFF_MAIN: u32 = 0x0020;
+/// Raw `_0xBDA79497 == 1`: major arterial road.
+pub const FLAG_ARTERIAL: u32 = 0x0040;
 /// Raw `_0xBDA79497 in {9, 10}`: parking lot / garage / alley / yard.
-pub const FLAG_SERVICE_OR_ALLEY: u16 = 0x0080;
+pub const FLAG_SERVICE_OR_ALLEY: u32 = 0x0080;
+/// Raw `_0xBDA79497 == 12`: dedicated bike / foot / boardwalk / trail path.
+pub const FLAG_BIKE_PATH: u32 = 0x0100;
+/// Raw `_0xBD3CA0C8 >= 3`: rough / dirt / mud / swamp surface.
+pub const FLAG_ROUGH_SURFACE: u32 = 0x0200;
+/// Raw node flag bit 24 (`b[3]&0x01`, `PNF_IsRaceTrack`): race track / speedway strip.
+pub const FLAG_RACE_TRACK: u32 = 0x0400;
 /// Raw `_0xBDA79497 == 11`: rail / Metrorail / shuttle.
-pub const FLAG_RAIL: u16 = 0x0800;
+pub const FLAG_RAIL: u32 = 0x0800;
+/// Raw `_0xD2CFA3BC != 0`: node carries a non-zero street name hash.
+pub const FLAG_NAMED_STREET: u32 = 0x1000;
+/// Raw node flag bit 23 (`b[2]&0x80`, `PNF_HasBikeLane`).
+pub const FLAG_HAS_BIKE_LANE: u32 = 0x2000;
+/// Raw node flag bit 37 or bit 47 (`DrawBridge` / `DrawBridgeDeck`).
+pub const FLAG_DRAWBRIDGE: u32 = 0x4000;
+/// Raw `_0xBDA79497 == 13 && bit 6`: derelict / collapsed bridge span gap.
+pub const FLAG_DERELICT_SPAN: u32 = 0x8000;
+/// Raw node flag `!bit 8`: unpromoted node retained for cycling, hazard, or attribute transitions.
+pub const FLAG_UNPROMOTED: u32 = 0x0001_0000;
+/// Raw `_0xBDA79497 in 1..=4`: street / arterial class (pairs with `FLAG_HAS_BIKE_LANE` -> `BikeLane`).
+pub const FLAG_ROAD_STREET: u32 = 0x0002_0000;
+/// Raw `_0xBDA79497 in 5..=6`: dirt / trail class (pairs with `FLAG_HAS_BIKE_LANE` -> `UnpavedTrail`).
+pub const FLAG_ROAD_TRAIL: u32 = 0x0004_0000;
+
+/// Raw link flag bit 5 (`0x20`): single-track link.
+pub const EDGE_FLAG_SINGLE_TRACK: u8 = 0x01;
+/// Raw link flag bit 6 (`0x40`).
+pub const EDGE_FLAG_BIT6: u8 = 0x02;
+/// Raw link flag bit 10 (`0x400`).
+pub const EDGE_FLAG_BIT10: u8 = 0x04;
 
 pub const ROAD_OVERLAY_CLASS_NAMES: [&str; 5] = ["paved", "highway", "dirt", "tunnel", "rail"];
+
+/// Pure game-coded cycling infrastructure category (no sidepath heuristic).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BikeKind {
+    BikeLane,
+    PavedPath,
+    UnpavedTrail,
+}
 
 /// Typed road surface/class tier stored in `road-meta.json`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -93,21 +140,25 @@ impl RoadClass {
     }
 }
 
-/// Bitflag wrapper for packed per-node road flags from `road-meta.json`.
+/// Bitflag wrapper for packed per-node road flags from `road-meta.json` v2.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct NodeFlags(pub u16);
+pub struct NodeFlags(pub u32);
 
 impl NodeFlags {
-    pub const fn raw(self) -> u16 {
+    pub const fn raw(self) -> u32 {
         self.0
     }
 
-    pub const fn contains(self, mask: u16) -> bool {
+    pub const fn contains(self, mask: u32) -> bool {
         (self.0 & mask) != 0
     }
 
     pub const fn is_no_gps(self) -> bool {
         self.contains(FLAG_NO_GPS)
+    }
+
+    pub const fn is_junction(self) -> bool {
+        self.contains(FLAG_JUNCTION)
     }
 
     pub const fn is_tunnel(self) -> bool {
@@ -118,16 +169,76 @@ impl NodeFlags {
         self.contains(FLAG_ELEVATED)
     }
 
+    pub const fn is_water(self) -> bool {
+        self.contains(FLAG_WATER)
+    }
+
     pub const fn is_off_main(self) -> bool {
         self.contains(FLAG_OFF_MAIN)
+    }
+
+    pub const fn is_arterial(self) -> bool {
+        self.contains(FLAG_ARTERIAL)
     }
 
     pub const fn is_service_or_alley(self) -> bool {
         self.contains(FLAG_SERVICE_OR_ALLEY)
     }
 
+    pub const fn is_bike_path(self) -> bool {
+        self.contains(FLAG_BIKE_PATH)
+    }
+
+    pub const fn is_rough_surface(self) -> bool {
+        self.contains(FLAG_ROUGH_SURFACE)
+    }
+
+    pub const fn is_race_track(self) -> bool {
+        self.contains(FLAG_RACE_TRACK)
+    }
+
     pub const fn is_rail(self) -> bool {
         self.contains(FLAG_RAIL)
+    }
+
+    pub const fn is_named_street(self) -> bool {
+        self.contains(FLAG_NAMED_STREET)
+    }
+
+    pub const fn has_bike_lane(self) -> bool {
+        self.contains(FLAG_HAS_BIKE_LANE)
+    }
+
+    pub const fn is_drawbridge(self) -> bool {
+        self.contains(FLAG_DRAWBRIDGE)
+    }
+
+    pub const fn is_derelict_span(self) -> bool {
+        self.contains(FLAG_DERELICT_SPAN)
+    }
+
+    pub const fn is_unpromoted(self) -> bool {
+        self.contains(FLAG_UNPROMOTED)
+    }
+
+    /// Derive the pure game-coded cycling category for a single node.
+    pub const fn bike_kind(self) -> Option<BikeKind> {
+        if self.contains(FLAG_BIKE_PATH) {
+            return Some(if self.contains(FLAG_ROUGH_SURFACE) {
+                BikeKind::UnpavedTrail
+            } else {
+                BikeKind::PavedPath
+            });
+        }
+        if self.contains(FLAG_HAS_BIKE_LANE) {
+            if self.contains(FLAG_ROAD_TRAIL) {
+                return Some(BikeKind::UnpavedTrail);
+            }
+            if self.contains(FLAG_ROAD_STREET) {
+                return Some(BikeKind::BikeLane);
+            }
+        }
+        None
     }
 }
 
@@ -235,12 +346,34 @@ pub struct RoadOverlayByClass {
     pub rail: Vec<Vec<i32>>,
 }
 
-/// Compact vector road-graph overlay payload grouped by class.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// Real 3D downhill mountain bike polyline extracted from `waypointrec.rpf`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DownhillRoute {
+    pub id: String,
+    pub label: String,
+    pub drop_m: f32,
+    pub length_m: f32,
+    pub avg_grade_pct: f32,
+    pub points: Vec<[f32; 3]>,
+}
+
+/// Single badge anchor summarizing a contiguous bridge hazard span.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct HazardPoint {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub length_m: f32,
+}
+
+/// Compact vector road-graph overlay payload grouped by class, cycling infrastructure, and hazards.
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct RoadOverlayLines {
     pub has_meta: bool,
     pub classes: Vec<&'static str>,
     pub lines: RoadOverlayByClass,
+    pub bike: BikeOverlayLines,
+    pub hazards: HazardOverlayLines,
 }
 
 impl RoadOverlayLines {
@@ -249,8 +382,57 @@ impl RoadOverlayLines {
             has_meta,
             classes: ROAD_OVERLAY_CLASS_NAMES.to_vec(),
             lines: RoadOverlayByClass::default(),
+            bike: BikeOverlayLines::default(),
+            hazards: HazardOverlayLines::default(),
         }
     }
+}
+
+/// Cycling infrastructure polylines (2D world meters) and 3D downhill MTB routes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BikeOverlayLines {
+    pub bike_lane: Vec<Vec<[f32; 2]>>,
+    pub paved_path: Vec<Vec<[f32; 2]>>,
+    pub unpaved_trail: Vec<Vec<[f32; 2]>>,
+    pub downhill_routes: Vec<DownhillRoute>,
+}
+
+/// Badge-only hazard overlay payload (clustered bridge spans + stunt jumps).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HazardOverlayLines {
+    pub derelict_spans: Vec<HazardPoint>,
+    pub drawbridges: Vec<HazardPoint>,
+    pub stunt_jumps: Vec<[f32; 3]>,
+}
+
+/// Hazard / alert classification encountered along a planned route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteWarningKind {
+    DerelictBridgeGap,
+    Drawbridge,
+    StuntJump,
+}
+
+impl RouteWarningKind {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::DerelictBridgeGap => "Derelict bridge gap",
+            Self::Drawbridge => "Drawbridge",
+            Self::StuntJump => "Stunt jump nearby",
+        }
+    }
+}
+
+/// Contiguous distance-anchored route warning entry emitted by routing or route auditing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RouteWarning {
+    pub kind: RouteWarningKind,
+    pub start_m: f64,
+    pub end_m: f64,
+    pub x: f32,
+    pub y: f32,
+    pub label: String,
 }
 
 /// User-clicked control point on the map.
@@ -289,6 +471,10 @@ pub enum SurfacePreference {
     PreferDirt,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Configurable, admissible pathfinder penalties stored on routes and accepted by `/api/routes/snap`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -299,6 +485,8 @@ pub struct RoutingOptions {
     pub alley_penalty: f64,
     pub backtrack_penalty: f64,
     pub uturn_penalty_m: f64,
+    #[serde(default = "default_true")]
+    pub avoid_stunt_jumps: bool,
 }
 
 impl Default for RoutingOptions {
@@ -310,6 +498,7 @@ impl Default for RoutingOptions {
             alley_penalty: DEFAULT_ALLEY_PENALTY,
             backtrack_penalty: DEFAULT_BACKTRACK_PENALTY,
             uturn_penalty_m: DEFAULT_UTURN_PENALTY_M,
+            avoid_stunt_jumps: true,
         }
     }
 }
@@ -344,6 +533,7 @@ impl RoutingOptions {
                 0.0,
                 500.0,
             ),
+            avoid_stunt_jumps: self.avoid_stunt_jumps,
         }
     }
 
@@ -397,6 +587,8 @@ pub struct SnappedRoute {
     pub snapped_to_graph: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsnapped_legs: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<RouteWarning>,
     #[serde(default)]
     pub routing: RoutingOptions,
 }

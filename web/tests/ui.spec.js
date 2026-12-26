@@ -1748,7 +1748,9 @@ test('Routes road-graph overlay toggle caches payload, shows legend, and renders
     '72% Paved · 28% Dirt',
   );
 
-  // Toggle Roads overlay on -> legend and MapLibre road layers appear; fetched once.
+  // Open Layers popover -> toggle Roads overlay on -> legend and MapLibre road layers appear; fetched once.
+  await page.getByTestId('btn-map-layers').click();
+  await expect(page.getByTestId('map-layers-popover')).toBeVisible();
   const toggleBtn = page.getByTestId('toggle-roads-layer');
   await expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
   await expect(page.getByTestId('roads-legend')).toBeHidden();
@@ -1782,11 +1784,11 @@ test('Routes road-graph overlay toggle caches payload, shows legend, and renders
   await expect(page.locator('[data-road-legend="dirt"] line')).toHaveAttribute('stroke', '#c48b6c');
   expect(roadsFetches).toBe(1);
 
-  // Switch to Day theme -> dirt surface and legend swatch deepen to high-contrast sienna #8f4a2a on frosted daylight card.
+  // Switch to Day theme -> dirt surface and legend swatch deepen to high-contrast sienna #8f4a2a on frosted daylight popover.
   await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Day' }).click();
   await expect(page.getByTestId('roads-legend')).toHaveAttribute('data-map-theme', 'day');
   const dayLegendBg = await page
-    .getByTestId('roads-legend')
+    .getByTestId('map-layers-popover')
     .evaluate((el) => getComputedStyle(el).backgroundColor);
   expect(dayLegendBg).toContain('244, 241, 234');
   await expect.poll(readRoadLayerState).toMatchObject({
@@ -1812,6 +1814,8 @@ test('Routes road-graph overlay toggle caches payload, shows legend, and renders
   await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
   await expect.poll(readRoadLayerState).toMatchObject({ dirtVis: 'visible' });
   expect(roadsFetches).toBe(1);
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('map-layers-popover')).toBeHidden();
 
   // Plot two points -> Elevation profile card displays surface strip and summary breakdown.
   await page.getByTestId('btn-new-route').click();
@@ -2264,14 +2268,17 @@ test('routes shows inline download banner when road graph is missing and road-me
   await expect(page.getByTestId('routes-map-download-banner')).toBeVisible();
   await expect(page.getByTestId('btn-download-road-graph')).toContainText('Download (~8 MB)');
 
+  await page.getByTestId('btn-map-layers').click();
   await page.getByTestId('toggle-roads-layer').click();
   await expect(page.getByTestId('roads-meta-note')).toContainText(
     'Download road graph to view roads',
   );
+  await page.keyboard.press('Escape');
 
   await page.getByTestId('btn-download-road-graph').click();
   await expect.poll(() => syncPosts).toBe(1);
   await expect(page.getByTestId('routes-map-download-banner')).toBeHidden();
+  await page.getByTestId('btn-map-layers').click();
   await expect(page.getByTestId('roads-meta-note')).toContainText(
     'Surface types unavailable (showing all as paved).',
   );
@@ -2674,6 +2681,7 @@ test('Routes regions, shields attribution, Landmarks default ON, ?landmarks=0 op
   );
 
   // Landmarks are ON by default and eagerly fetched alongside regions/shields.
+  await page.getByTestId('btn-map-layers').click();
   const toggleBtn = page.getByTestId('toggle-landmarks-layer');
   await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
   await expect.poll(() => landmarksFetches).toBe(1);
@@ -2739,6 +2747,7 @@ test('Routes regions, shields attribution, Landmarks default ON, ?landmarks=0 op
   await page.goto('about:blank');
   await page.goto('/#routes?landmarks=0');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await page.getByTestId('btn-map-layers').click();
   await expect(toggleBtn).toHaveAttribute('aria-pressed', 'false');
   await expect(page.getByTestId('landmarks-legend')).toBeHidden();
   expect(landmarksFetches).toBe(0);
@@ -3122,8 +3131,10 @@ test('Routes URL hash state persists camera, theme, and overlays across reload w
   await page.goto('/#routes?x=-1200&y=450&z=12.5&theme=day&roads=1&landmarks=1');
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
   await expect(page.getByTestId('routes-map-frame')).toHaveAttribute('data-map-theme', 'day');
+  await page.getByTestId('btn-map-layers').click();
   await expect(page.getByTestId('toggle-roads-layer')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByTestId('toggle-landmarks-layer')).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('Escape');
   const readVis = () =>
     page.evaluate(() => {
       const rv = /** @type {any} */ (document.querySelector('gtb-routes-view'));
@@ -3155,8 +3166,10 @@ test('Routes URL hash state persists camera, theme, and overlays across reload w
   await page.reload();
   await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
   await expect(page.getByTestId('routes-map-frame')).toHaveAttribute('data-map-theme', 'day');
+  await page.getByTestId('btn-map-layers').click();
   await expect(page.getByTestId('toggle-roads-layer')).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByTestId('toggle-landmarks-layer')).toHaveAttribute('aria-pressed', 'true');
+  await page.keyboard.press('Escape');
 
   // Verify P2-1 mapLabel suppression on >36-char walkthrough landmark names while preserving full popover name.
   const mapLabels = await page.evaluate(async () => {
@@ -3374,14 +3387,18 @@ test('Routes collapsible Routing controls snap/save options and Elevation Profil
     path: `${SCREENSHOT_DIR}/gtbikevi-routes-builder-routing-night.png`,
     fullPage: true,
   });
+  await page.getByTestId('btn-map-layers').click();
   await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Day' }).click();
+  await page.keyboard.press('Escape');
   await expect(page.getByTestId('routes-map-frame')).toHaveAttribute('data-map-theme', 'day');
   await page.waitForTimeout(100);
   await page.screenshot({
     path: `${SCREENSHOT_DIR}/gtbikevi-routes-builder-routing-day.png`,
     fullPage: true,
   });
+  await page.getByTestId('btn-map-layers').click();
   await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Night' }).click();
+  await page.keyboard.press('Escape');
   await expect(page.getByTestId('routes-map-frame')).toHaveAttribute('data-map-theme', 'night');
   await page.setViewportSize({ width: 390, height: 844 });
   await page.waitForTimeout(150);
@@ -3598,11 +3615,13 @@ test('Zero-CLS audit for #routes floating toast, overlays, and #ride telemetry/S
   expect(Math.abs(savedTopDuring - savedTopBefore)).toBeLessThanOrEqual(0.5);
 
   // Switch Day/Night while toast is open, verify frosted Day toast glass.
+  await page.getByTestId('btn-map-layers').click();
   await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Day' }).click();
   await expect(toast).toHaveAttribute('data-map-theme', 'day');
   const dayToastBg = await toast.evaluate((el) => getComputedStyle(el).backgroundColor);
   expect(dayToastBg).toContain('220, 252, 231');
   await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Night' }).click();
+  await page.keyboard.press('Escape');
 
   // Dismiss toast and verify Saved Routes card never moved.
   await toast.getByRole('button', { name: 'Dismiss message' }).click();
@@ -3610,7 +3629,8 @@ test('Zero-CLS audit for #routes floating toast, overlays, and #ride telemetry/S
   const savedTopAfter = await savedHeading.evaluate((el) => el.getBoundingClientRect().top);
   expect(Math.abs(savedTopAfter - savedTopBefore)).toBeLessThanOrEqual(0.5);
 
-  // Toggle Roads (default OFF -> ON -> OFF) and Landmarks (default ON -> OFF -> ON) overlays.
+  // Open Layers popover -> toggle Roads (default OFF -> ON -> OFF) and Landmarks (default ON -> OFF -> ON) overlays.
+  await page.getByTestId('btn-map-layers').click();
   await page.getByTestId('toggle-roads-layer').click();
   await expect(page.getByTestId('roads-legend')).toBeVisible();
   await expect(page.getByTestId('landmarks-legend')).toBeVisible();
@@ -3619,6 +3639,7 @@ test('Zero-CLS audit for #routes floating toast, overlays, and #ride telemetry/S
   await page.getByTestId('toggle-roads-layer').click();
   await page.getByTestId('toggle-landmarks-layer').click();
   await expect(page.getByTestId('landmarks-legend')).toBeVisible();
+  await page.keyboard.press('Escape');
 
   const routesCls = await page.evaluate(() => {
     // @ts-ignore
@@ -3692,7 +3713,7 @@ test('#routes map tools bar uses non-wrapping SVG icon buttons on desktop and mo
       };
     });
 
-    expect(metrics.rects.length).toBeGreaterThanOrEqual(5);
+    expect(metrics.rects.length).toBe(4);
     const firstTop = metrics.rects[0].top;
     for (const btn of metrics.rects) {
       expect(btn.top).toBe(firstTop);
@@ -3711,16 +3732,19 @@ test('#routes map tools bar uses non-wrapping SVG icon buttons on desktop and mo
   await assertSingleRowIconToolbar(390, 844, 44);
   await assertSingleRowIconToolbar(360, 800, 44);
 
-  // Verify theme icon toggle flips aria-label & theme state cleanly on mobile too.
-  const themeBtn = page.getByTestId('seg-map-theme').getByRole('button', { name: 'Day' });
-  await expect(themeBtn).toHaveAttribute('aria-label', 'Day map');
-  await expect(themeBtn).toHaveAttribute('aria-pressed', 'false');
-  await themeBtn.click();
+  // Verify Layers popover opens cleanly on mobile, switches theme Night <-> Day, and closes on Escape.
+  await page.getByTestId('btn-map-layers').click();
+  await expect(page.getByTestId('map-layers-popover')).toBeVisible();
+  const dayBtn = page.getByTestId('seg-map-theme').getByRole('button', { name: 'Day' });
+  await expect(dayBtn).toHaveAttribute('aria-pressed', 'false');
+  await dayBtn.click();
   await expect(page.getByTestId('routes-map-frame')).toHaveAttribute('data-map-theme', 'day');
   const nightBtn = page.getByTestId('seg-map-theme').getByRole('button', { name: 'Night' });
-  await expect(nightBtn).toHaveAttribute('aria-label', 'Night map');
-  await expect(nightBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect(nightBtn).toHaveAttribute('aria-pressed', 'false');
+  await expect(dayBtn).toHaveAttribute('aria-pressed', 'true');
   await expect(page.getByTestId('routes-map-tools')).toHaveAttribute('data-map-theme', 'day');
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('map-layers-popover')).toBeHidden();
 });
 
 test('#routes mobile center control & distilled route-card layout', async ({ page }) => {
@@ -4392,10 +4416,12 @@ test('#routes grade-colored Edit draft (Night/Day), direct intermediate dot drag
   expect(elevStroke).not.toBe('#f8fafc');
 
   // Switch to Day map -> dark casing #0f172a stays crisp behind grade colors
-  await page.getByTestId('seg-map-theme').getByRole('button').click();
+  await page.getByTestId('btn-map-layers').click();
+  await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Day' }).click();
   await expect.poll(async () => (await readDraftStyle())?.casing).toBe('#0f172a');
   // Switch back to Night map
-  await page.getByTestId('seg-map-theme').getByRole('button').click();
+  await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Night' }).click();
+  await page.keyboard.press('Escape');
   await expect.poll(async () => (await readDraftStyle())?.casing).toBe('#0b0f16');
 
   // 2. Direct drag on an intermediate anchor dot (>12 anchors) without clicking to promote first
@@ -5353,6 +5379,402 @@ test('#routes desktop Route Points list expands to stage height and map clicks s
       }),
     )
     .toBe(150);
+
+  expect(errors).toEqual([]);
+});
+
+test('#routes Wave 3B-1: green bike/downhill/hazard layers, Layers popover, warnings, local build, and overflow checks', async ({
+  page,
+}) => {
+  /** @type {string[]} */
+  const errors = [];
+  page.on('pageerror', (err) => errors.push(err.message));
+  page.on('console', (msg) => {
+    if (msg.type() === 'error') {
+      errors.push(msg.text());
+    }
+  });
+
+  let roadsFetches = 0;
+  /** @type {Array<Record<string, unknown>>} */
+  const syncBodies = [];
+  /** @type {Array<Record<string, unknown>>} */
+  const snapBodies = [];
+  let rebuildPhase = 'idle';
+
+  const mockRoads = {
+    has_meta: true,
+    classes: ['paved', 'highway', 'dirt', 'tunnel', 'rail'],
+    lines: {
+      paved: [[3000, -4000, 3400, -3600]],
+      highway: [[2500, -3500, 3500, -3500]],
+      dirt: [[3100, -4100, 3500, -3700]],
+      tunnel: [],
+      rail: [],
+    },
+    bike: {
+      bike_lane: [
+        [
+          [3200, -3900],
+          [3600, -3900],
+          [3600, -3500],
+        ],
+      ],
+      paved_path: [
+        [
+          [3200, -4100],
+          [3700, -4100],
+        ],
+      ],
+      unpaved_trail: [
+        [
+          [3200, -4300],
+          [3700, -4300],
+        ],
+      ],
+      downhill_routes: [
+        {
+          id: 'dh-1',
+          label: 'Mt. Kalaga DH 1',
+          drop_m: -151,
+          length_m: 1200,
+          avg_grade_pct: -12.6,
+          points: [
+            [3300, -3300, 220],
+            [3700, -3450, 140],
+            [4050, -3650, 69],
+          ],
+        },
+      ],
+    },
+    hazards: {
+      derelict_spans: [{ x: 3450, y: -3800, z: 12, length_m: 1000 }],
+      drawbridges: [{ x: 3550, y: -4000, z: 8, length_m: 60 }],
+      stunt_jumps: [[3350, -4000, 10]],
+    },
+  };
+
+  await page.route('**/api/map/config', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        graph_loaded: true,
+        graph_loading: false,
+        graph_nodes: 61890,
+        graph_source: rebuildPhase === 'rebuilt' ? 'local_rpf' : 'gtavimap',
+        has_basemap: false,
+        has_road_meta: true,
+        has_bike_meta: true,
+        can_build_local_graph: true,
+        map_sync_status: rebuildPhase === 'syncing' ? 'syncing' : 'idle',
+        map_sync_error: null,
+      }),
+    });
+  });
+
+  await page.route('**/api/map/roads', async (route) => {
+    roadsFetches += 1;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(mockRoads),
+    });
+  });
+
+  await page.route('**/api/map/sync', async (route) => {
+    const body = JSON.parse(route.request().postData() ?? '{}');
+    syncBodies.push(body);
+    rebuildPhase = 'rebuilt';
+    await route.fulfill({
+      status: 202,
+      contentType: 'application/json',
+      body: JSON.stringify({ ok: true, status: 'syncing' }),
+    });
+  });
+
+  const legacyWarnings = [
+    {
+      kind: 'derelict_bridge_gap',
+      start_m: 400,
+      end_m: 1400,
+      x: 3450,
+      y: -3800,
+      label: 'Derelict bridge span (1000 m)',
+    },
+    {
+      kind: 'stunt_jump',
+      start_m: 1700,
+      end_m: 1720,
+      x: 3350,
+      y: -4000,
+      label: 'Stunt jump',
+    },
+  ];
+
+  const legacyRouteDef = {
+    id: 'rt-legacy-gap',
+    name: 'Legacy Bridge Run',
+    description: '',
+    loop_route: false,
+    reverse: false,
+    anchors: [
+      { x: 3200, y: -3800, z: 10 },
+      { x: 3800, y: -3800, z: 12 },
+    ],
+    waypoints: [
+      { x: 3200, y: -3800, z: 10, radius_m: 12 },
+      { x: 3450, y: -3800, z: 12, radius_m: 12 },
+      { x: 3800, y: -3800, z: 12, radius_m: 12 },
+    ],
+    geometry: [
+      { x: 3200, y: -3800, z: 10 },
+      { x: 3350, y: -3800, z: 11 },
+      { x: 3450, y: -3800, z: 12 },
+      { x: 3650, y: -3800, z: 12 },
+      { x: 3800, y: -3800, z: 12 },
+    ],
+    total_distance_m: 2000,
+    elev_gain_m: 12,
+    profile_samples: [20, 40, 80, 60, 50],
+    warnings: legacyWarnings,
+    created_at_unix_s: 1700000000,
+    updated_at_unix_s: 1700000000,
+  };
+
+  await page.route('**/api/routes', async (route) => {
+    if (route.request().method() !== 'GET') {
+      await route.continue();
+      return;
+    }
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        routes: [
+          {
+            id: 'rt-legacy-gap',
+            name: 'Legacy Bridge Run',
+            description: '',
+            loop_route: false,
+            reverse: false,
+            waypoint_count: 3,
+            anchor_count: 2,
+            total_distance_m: 2000,
+            elev_gain_m: 12,
+            profile_samples: [20, 40, 80, 60, 50],
+            warning_count: 2,
+            has_derelict_warning: true,
+            updated_at_unix_s: 1700000000,
+          },
+        ],
+        active_id: null,
+        graph_loaded: true,
+      }),
+    });
+  });
+
+  await page.route('**/api/routes/rt-legacy-gap', async (route) => {
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify(legacyRouteDef),
+    });
+  });
+
+  await page.route('**/api/routes/snap', async (route) => {
+    const body = JSON.parse(route.request().postData() ?? '{}');
+    snapBodies.push(body);
+    const avoid = body?.routing?.avoid_stunt_jumps !== false;
+    await route.fulfill({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({
+        anchors: body.anchors ?? [],
+        waypoints: legacyRouteDef.waypoints,
+        geometry: legacyRouteDef.geometry,
+        total_distance_m: 2000,
+        elev_gain_m: 12,
+        profile_samples: legacyRouteDef.profile_samples,
+        warnings: avoid ? [] : legacyWarnings,
+        snapped_to_graph: true,
+        routing: body.routing,
+      }),
+    });
+  });
+
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/#routes?x=3450&y=-3800&z=12.5');
+  await expect(page.getByTestId('ws-status')).toHaveText('CONNECTED');
+  await expect(page.getByTestId('routes-maplibre')).toBeVisible();
+
+  // (a) Toolbar shrunk strictly to 4 buttons & old floating legends stack removed.
+  await expect(page.getByTestId('routes-map-tools').locator('button')).toHaveCount(4);
+  await expect(page.getByTestId('routes-legends-stack')).toHaveCount(0);
+
+  // (b) Bike defaults ON when has_bike_meta is true while Roads remains OFF.
+  const readBikeState = () =>
+    page.evaluate(() => {
+      const rv = /** @type {any} */ (document.querySelector('gtb-routes-view'));
+      const map = rv?.mapInstance;
+      if (!map) return null;
+      const ids = map.getStyle()?.layers?.map((/** @type {any} */ l) => l.id) ?? [];
+      return {
+        bikeLaneVis: map.getLayoutProperty('bike-lane-casing-left', 'visibility'),
+        roadVis: map.getLayoutProperty('road-graph-paved', 'visibility'),
+        laneColor: map.getPaintProperty('bike-lane-casing-left', 'line-color'),
+        dhColor: map.getPaintProperty('bike-downhill-line', 'line-color'),
+        trailDash: map.getPaintProperty('bike-unpaved-trail', 'line-dasharray'),
+        arrowImage: map.getLayoutProperty('bike-downhill-arrows', 'icon-image'),
+        arrowPlacement: map.getLayoutProperty('bike-downhill-arrows', 'symbol-placement'),
+        arrowSpacing: map.getLayoutProperty('bike-downhill-arrows', 'symbol-spacing'),
+        arrowAlign: map.getLayoutProperty('bike-downhill-arrows', 'icon-rotation-alignment'),
+        arrowUpright: map.getLayoutProperty('bike-downhill-arrows', 'icon-keep-upright'),
+        hasArrowImg: map.hasImage('downhill-arrow'),
+        hasDerelictImg: map.hasImage('hazard-derelict-span'),
+        hasDrawbridgeImg: map.hasImage('hazard-drawbridge'),
+        hasJumpImg: map.hasImage('hazard-stunt-jump'),
+        dhIdx: ids.indexOf('bike-downhill-line'),
+        activeIdx: ids.indexOf('active-route-stroke'),
+        routeIdx: ids.indexOf('route-stroke'),
+        warnIdx: ids.indexOf('route-warning-hazards-layer'),
+      };
+    });
+
+  await expect.poll(readBikeState).toMatchObject({
+    bikeLaneVis: 'visible',
+    roadVis: 'none',
+    laneColor: '#22c55e',
+    dhColor: '#4ade80',
+    trailDash: [2, 2],
+    arrowImage: 'downhill-arrow',
+    arrowPlacement: 'line',
+    arrowSpacing: 56,
+    arrowAlign: 'map',
+    arrowUpright: false,
+    hasArrowImg: true,
+    hasDerelictImg: true,
+    hasDrawbridgeImg: true,
+    hasJumpImg: true,
+  });
+  const nightState = await readBikeState();
+  expect(nightState).not.toBeNull();
+  if (nightState) {
+    expect(nightState.dhIdx).toBeGreaterThan(-1);
+    expect(nightState.dhIdx).toBeLessThan(nightState.activeIdx);
+    expect(nightState.dhIdx).toBeLessThan(nightState.routeIdx);
+    expect(nightState.warnIdx).toBeGreaterThan(nightState.routeIdx);
+  }
+  expect(roadsFetches).toBe(1);
+
+  // Layers popover opens, shows Bike legend + graph source + Build Local Graph button, closes on outside click & Escape.
+  await page.getByTestId('btn-map-layers').click();
+  const pop = page.getByTestId('map-layers-popover');
+  await expect(pop).toBeVisible();
+  await expect(page.getByTestId('toggle-bike-layer')).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByTestId('bike-legend')).toBeVisible();
+  await expect(page.getByTestId('map-graph-source')).toContainText('GTAVIMap fallback');
+  await expect(page.getByTestId('btn-build-local-graph')).toContainText('Build Local Graph');
+
+  // Switch Day theme inside popover -> green palette updates cleanly.
+  await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Day' }).click();
+  await expect.poll(readBikeState).toMatchObject({
+    laneColor: '#15803d',
+    dhColor: '#047857',
+  });
+  await page.getByTestId('seg-map-theme').getByRole('button', { name: 'Night' }).click();
+
+  // Trigger local graph rebuild -> posts { force: true, mode: "local" } and refreshes /api/map/roads bypassing client cache.
+  await page.getByTestId('btn-build-local-graph').click();
+  await expect.poll(() => syncBodies.length).toBe(1);
+  expect(syncBodies[0]).toMatchObject({ force: true, mode: 'local' });
+  await expect.poll(() => roadsFetches).toBe(2);
+  await expect(page.getByTestId('map-graph-source')).toContainText('Local RPF');
+  await expect(page.getByTestId('btn-build-local-graph')).toContainText('Rebuild Local Graph');
+
+  // Toggle Bike OFF -> bike=0 in hash; toggle back ON -> bike=1 in hash, no duplicate fetch.
+  await page.getByTestId('toggle-bike-layer').click();
+  await expect.poll(() => page.evaluate(() => window.location.hash)).toContain('bike=0');
+  await expect.poll(readBikeState).toMatchObject({ bikeLaneVis: 'none' });
+  await page.getByTestId('toggle-bike-layer').click();
+  await expect.poll(() => page.evaluate(() => window.location.hash)).toContain('bike=1');
+  await expect.poll(readBikeState).toMatchObject({ bikeLaneVis: 'visible' });
+  expect(roadsFetches).toBe(2);
+
+  // Close on outside click, reopen and close on Escape.
+  await page.mouse.click(240, 500);
+  await expect(pop).toBeHidden();
+  await page.getByTestId('btn-map-layers').click();
+  await expect(pop).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(pop).toBeHidden();
+
+  // (c) Clicking a derelict hazard badge displays the lightweight tooltip.
+  const hazardScreen = await page.evaluate(async () => {
+    const { gameToLngLat } = /** @type {typeof import('../src/map-common.js')} */ (
+      await import(new URL('/src/map-common.js', window.location.origin).href)
+    );
+    const rv = /** @type {any} */ (document.querySelector('gtb-routes-view'));
+    const map = rv?.mapInstance;
+    if (!map) return null;
+    const pt = map.project(gameToLngLat(3450, -3800));
+    const rect = map.getCanvas().getBoundingClientRect();
+    return { x: rect.left + pt.x, y: rect.top + pt.y };
+  });
+  expect(hazardScreen).not.toBeNull();
+  if (hazardScreen) {
+    await page.mouse.click(hazardScreen.x, hazardScreen.y);
+    await expect(page.getByTestId('hazard-tooltip')).toContainText('Derelict Span · 1.0 km');
+    await page.keyboard.press('Escape');
+  }
+
+  // (d) Legacy saved route badge, warning pills, elevation markers, Avoid stunt jumps toggle, & Re-snap around gaps.
+  await expect(page.getByTestId('route-derelict-badge-rt-legacy-gap')).toBeVisible();
+  await page.getByTestId('btn-route-load-rt-legacy-gap').click();
+  await expect(page.getByTestId('derelict-warning-banner')).toBeVisible();
+  await expect(page.getByTestId('route-warning-pill')).toHaveCount(2);
+  await expect(page.getByTestId('elev-warning-marker')).toHaveCount(2);
+
+  await page.getByTestId('btn-toggle-routing').click();
+  const avoidSwitch = page.getByTestId('toggle-avoid-stunt-jumps');
+  await expect(avoidSwitch).toBeVisible();
+  await expect(avoidSwitch).toHaveAttribute('aria-checked', 'true');
+  await avoidSwitch.click();
+  await expect(avoidSwitch).toHaveAttribute('aria-checked', 'false');
+  await expect
+    .poll(() =>
+      snapBodies.some((b) => /** @type {any} */ (b)?.routing?.avoid_stunt_jumps === false),
+    )
+    .toBe(true);
+
+  const snapsBeforeResnap = snapBodies.length;
+  await page.getByTestId('btn-resnap-around-gaps').click();
+  await expect.poll(() => snapBodies.length).toBeGreaterThan(snapsBeforeResnap);
+  expect(/** @type {any} */ (snapBodies[snapBodies.length - 1])?.routing?.avoid_stunt_jumps).toBe(
+    true,
+  );
+  await expect(avoidSwitch).toHaveAttribute('aria-checked', 'true');
+  await expect(page.getByTestId('derelict-warning-banner')).toBeHidden();
+  await expect(page.getByTestId('route-warning-pill')).toHaveCount(0);
+
+  // (e) Zero horizontal overflow across 1440×900, 1280×800, 390×844, 360×800 with popover open.
+  await page.getByTestId('btn-map-layers').click();
+  for (const vp of [
+    { width: 1440, height: 900 },
+    { width: 1280, height: 800 },
+    { width: 390, height: 844 },
+    { width: 360, height: 800 },
+  ]) {
+    await page.setViewportSize(vp);
+    await expect
+      .poll(() =>
+        page.evaluate(() => ({
+          scrollW: document.documentElement.scrollWidth,
+          innerW: window.innerWidth,
+        })),
+      )
+      .toMatchObject({ scrollW: vp.width, innerW: vp.width });
+  }
 
   expect(errors).toEqual([]);
 });
