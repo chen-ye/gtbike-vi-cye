@@ -468,6 +468,7 @@ fn tabular_advance_width_with(
         .sum()
 }
 
+#[allow(dead_code)]
 fn tabular_advance_width(text: &str, size: f32, font: i32, aspect: f32, digit_w: f32) -> f32 {
     let mut buf = [0u8; 4];
     tabular_advance_width_with(text, digit_w, |ch| {
@@ -1109,12 +1110,6 @@ impl HudRenderer {
         let pwr_badge = power_status_badge(cmd.flags);
         let hr_badge = hr_status_badge(cmd.flags, has_hr);
 
-        let hero_digit_w = tabular_digit_slot_w(T_HERO, FONT_COND_BOLD, layout.aspect);
-        let val_digit_w = tabular_digit_slot_w(T_VAL, FONT_COND_BOLD, layout.aspect);
-        let val_dot_w = measure_text(".", T_VAL, FONT_COND_BOLD, layout.aspect);
-        let sub_digit_w = tabular_digit_slot_w(T_SUB, FONT_COND_SEMI, layout.aspect);
-        let sub_dot_w = measure_text(".", T_SUB, FONT_COND_SEMI, layout.aspect);
-
         if full {
             // === Band 1: POWER / HEART (sole T_HERO focal row) + 5 min chart ===
             let b1_lbl_cap_y = layout.lcd_y + FULL_B1_LBL_CAP_Y;
@@ -1136,63 +1131,27 @@ impl HudRenderer {
                 hr_badge,
             );
 
-            // POWER hero right-aligned inside a 3-digit slot (grows left/outward at >= 1000)
-            // so `W` and right-stacked `W/kg` / `% FTP` stay locked in place.
+            // POWER hero flows naturally from content_x with fixed-width tabular digits
+            // so `W` and right-stacked `W/kg` / `% FTP` hug the actual rendered number.
             let watts_str = format!("{safe_power:.0}");
-            let watts_w = tabular_advance_width(
+            let mut lx = draw_tabular_value_and_unit(
                 &watts_str,
-                T_HERO,
-                FONT_COND_BOLD,
-                layout.aspect,
-                hero_digit_w,
-            );
-            let watts_slot_w = (hero_digit_w * 3.0).max(watts_w);
-            let mut lx = layout.content_x;
-            draw_tabular_text(
-                &watts_str,
-                lx + watts_slot_w,
-                text_y_for_cap_top(b1_hero_cap_y, T_HERO),
-                T_HERO,
-                C_PRIMARY,
-                ALIGN_RIGHT,
-                FONT_COND_BOLD,
-                layout.aspect,
-            );
-            lx += watts_slot_w + hu_to_x(UNIT_GAP_HU, layout.aspect);
-            draw_text_font(
                 "W",
-                lx,
-                text_y_for_baseline(b1_hero_base_y, T_UNIT),
-                T_UNIT,
-                C_MUTED,
-                ALIGN_LEFT,
-                FONT_COND_SEMI,
+                layout.content_x,
+                b1_hero_base_y,
+                T_HERO,
+                FONT_COND_BOLD,
+                layout.aspect,
+                C_PRIMARY,
+                UNIT_GAP_HU,
             );
-            lx += measure_text("W", T_UNIT, FONT_COND_SEMI, layout.aspect)
-                + hu_to_x(0.0065, layout.aspect);
+            lx += hu_to_x(0.0065, layout.aspect);
 
             let pct_str = format!("{pct_ftp}");
-            let sub_base_slot_w = sub_digit_w * 3.0 + sub_dot_w;
-            let wkg_w = tabular_advance_width(
-                &wkg_str,
-                T_SUB,
-                FONT_COND_SEMI,
-                layout.aspect,
-                sub_digit_w,
-            );
-            let pct_w = tabular_advance_width(
-                &pct_str,
-                T_SUB,
-                FONT_COND_SEMI,
-                layout.aspect,
-                sub_digit_w,
-            );
-            let sub_slot_w = sub_base_slot_w.max(wkg_w).max(pct_w);
-            draw_tabular_slot_unit_baseline(
+            draw_tabular_value_and_unit(
                 &wkg_str,
                 "W/kg",
                 lx,
-                sub_slot_w,
                 baseline_from_cap_top(b1_hero_cap_y, T_SUB),
                 T_SUB,
                 FONT_COND_SEMI,
@@ -1200,11 +1159,10 @@ impl HudRenderer {
                 if has_weight { C_PRIMARY } else { C_MUTED },
                 SUB_GAP_HU,
             );
-            draw_tabular_slot_unit_baseline(
+            draw_tabular_value_and_unit(
                 &pct_str,
                 "% FTP",
                 lx,
-                sub_slot_w,
                 b1_hero_base_y,
                 T_SUB,
                 FONT_COND_SEMI,
@@ -1256,41 +1214,27 @@ impl HudRenderer {
             );
 
             let grade_num = format!("{:+.1}", clean_signed_tenth(display_grade));
-            let grade_num_w = draw_tabular_text(
+            let grade_end_x = draw_tabular_value_and_unit(
                 &grade_num,
+                "%",
                 layout.content_x,
-                text_y_for_cap_top(b2_val_cap_y, T_VAL),
+                b2_val_base_y,
                 T_VAL,
-                hud_grade_color(display_grade),
-                ALIGN_LEFT,
                 FONT_COND_BOLD,
                 layout.aspect,
-            );
-            let pct_gap = hu_to_x(PCT_GAP_HU, layout.aspect);
-            draw_text_font(
-                "%",
-                layout.content_x + grade_num_w + pct_gap,
-                text_y_for_baseline(b2_val_base_y, T_UNIT),
-                T_UNIT,
-                C_MUTED,
-                ALIGN_LEFT,
-                FONT_COND_SEMI,
+                hud_grade_color(display_grade),
+                PCT_GAP_HU,
             );
             if show_trainer {
-                // Keep TRAINER locked after the "+8.8%" slot while `%` hugs the live grade.
-                let grade_slot_w = (val_digit_w * 3.0 + val_dot_w).max(grade_num_w);
-                let pct_w = measure_text("%", T_UNIT, FONT_COND_SEMI, layout.aspect);
-                let trainer_x = layout.content_x
-                    + grade_slot_w
-                    + pct_gap
-                    + pct_w
-                    + hu_to_x(INLINE_SUB_GAP_HU, layout.aspect);
+                let trainer_x = grade_end_x + hu_to_x(INLINE_SUB_GAP_HU, layout.aspect);
                 let tr_num = format!("{:+.1}", clean_signed_tenth(cmd.trainer_grade_pct));
-                draw_value_with_muted_unit_baseline(
+                draw_tabular_value_and_unit(
                     &tr_num,
                     "% TRAINER",
                     trainer_x,
                     b2_val_base_y,
+                    T_SUB,
+                    FONT_COND_SEMI,
                     layout.aspect,
                     C_PRIMARY,
                     PCT_GAP_HU,
@@ -1427,7 +1371,7 @@ impl HudRenderer {
                 ingame_speed,
                 speed_unit,
             );
-            draw_metric_cell_right_slot(
+            draw_metric_cell_tight(
                 layout.col2_x,
                 r1_lbl_cap_y,
                 r1_val_cap_y,
@@ -1435,8 +1379,8 @@ impl HudRenderer {
                 "CADENCE",
                 &format!("{:.0}", cmd.cadence_rpm.max(0.0)),
                 "rpm",
-                val_digit_w * 3.0,
                 C_PRIMARY,
+                UNIT_GAP_HU,
             );
 
             if let Some(rt) = frame.route.filter(|r| r.active) {
@@ -1450,7 +1394,7 @@ impl HudRenderer {
                     imperial,
                 );
             } else {
-                draw_metric_cell_right_slot(
+                draw_metric_cell_tight(
                     layout.content_x,
                     r2_lbl_cap_y,
                     r2_val_cap_y,
@@ -1458,8 +1402,8 @@ impl HudRenderer {
                     "DIST",
                     &format!("{dist_val:.1}"),
                     dist_unit,
-                    val_digit_w * 3.0 + val_dot_w,
                     C_SOFT,
+                    UNIT_GAP_HU,
                 );
             }
             draw_metric_cell_tight(
@@ -1513,32 +1457,16 @@ impl HudRenderer {
             );
 
             let watts_str = format!("{safe_power:.0}");
-            let watts_w = tabular_advance_width(
+            draw_tabular_value_and_unit(
                 &watts_str,
-                T_HERO,
-                FONT_COND_BOLD,
-                layout.aspect,
-                hero_digit_w,
-            );
-            let watts_slot_w = (hero_digit_w * 3.0).max(watts_w);
-            draw_tabular_text(
-                &watts_str,
-                layout.content_x + watts_slot_w,
-                text_y_for_cap_top(hero_cap_y, T_HERO),
-                T_HERO,
-                C_PRIMARY,
-                ALIGN_RIGHT,
-                FONT_COND_BOLD,
-                layout.aspect,
-            );
-            draw_text_font(
                 "W",
-                layout.content_x + watts_slot_w + hu_to_x(UNIT_GAP_HU, layout.aspect),
-                text_y_for_baseline(hero_base_y, T_UNIT),
-                T_UNIT,
-                C_MUTED,
-                ALIGN_LEFT,
-                FONT_COND_SEMI,
+                layout.content_x,
+                hero_base_y,
+                T_HERO,
+                FONT_COND_BOLD,
+                layout.aspect,
+                C_PRIMARY,
+                UNIT_GAP_HU,
             );
 
             let wkg_color = if has_weight && has_power {
@@ -1597,7 +1525,7 @@ impl HudRenderer {
                 hud_grade_color(display_grade),
                 PCT_GAP_HU,
             );
-            draw_metric_cell_right_slot(
+            draw_metric_cell_tight(
                 layout.content_x,
                 r2_lbl,
                 r2_val,
@@ -1605,8 +1533,8 @@ impl HudRenderer {
                 "CADENCE",
                 &format!("{:.0}", cmd.cadence_rpm.max(0.0)),
                 "rpm",
-                val_digit_w * 3.0,
                 C_PRIMARY,
+                UNIT_GAP_HU,
             );
             draw_label_with_leading_badge(
                 "HEART",
@@ -1621,22 +1549,14 @@ impl HudRenderer {
                 "--".to_string()
             };
             let r2_base_y = baseline_from_cap_top(r2_val, T_VAL);
-            let hr_slot_w = (val_digit_w * 3.0).max(tabular_advance_width(
-                &hr_val_str,
-                T_VAL,
-                FONT_COND_BOLD,
-                layout.aspect,
-                val_digit_w,
-            ));
-            draw_tabular_slot_unit_baseline(
+            draw_value_unit_right_baseline(
                 &hr_val_str,
                 "bpm",
-                layout.col2_x,
-                hr_slot_w,
+                layout.right_x,
                 r2_base_y,
+                layout.aspect,
                 T_VAL,
                 FONT_COND_BOLD,
-                layout.aspect,
                 if has_hr { C_HR_LIVE } else { C_MUTED },
                 UNIT_GAP_HU,
             );
@@ -1655,7 +1575,7 @@ impl HudRenderer {
                     imperial,
                 );
             } else {
-                draw_metric_cell_right_slot(
+                draw_metric_cell_tight(
                     layout.content_x,
                     sec_lbl,
                     sec_val,
@@ -1663,8 +1583,8 @@ impl HudRenderer {
                     "DIST",
                     &format!("{dist_val:.1}"),
                     dist_unit,
-                    val_digit_w * 3.0 + val_dot_w,
                     C_SOFT,
+                    UNIT_GAP_HU,
                 );
             }
             draw_metric_cell_tight(
@@ -1765,21 +1685,16 @@ impl HudRenderer {
             "--".to_string()
         };
         let gap = hu_to_x(MINIMAL_ITEM_GAP_HU, layout.aspect);
-        let val_digit_w = tabular_digit_slot_w(T_VAL, FONT_COND_BOLD, layout.aspect);
-        let sub_digit_w = tabular_digit_slot_w(T_SUB, FONT_COND_SEMI, layout.aspect);
-        let sub_dot_w = measure_text(".", T_SUB, FONT_COND_SEMI, layout.aspect);
-
         let mut cx = dot_x + dot_sz_w + hu_to_x(0.009, layout.aspect);
 
-        // 1. Power (`150 W` at T_VAL inside fixed 3-digit slot + muted T_UNIT)
+        // 1. Power (`150 W` at T_VAL + muted T_UNIT)
         let val_cap_top = mid_y - cap_h(T_VAL) * 0.5;
         let val_base_y = baseline_from_cap_top(val_cap_top, T_VAL);
         let p_num = format!("{safe_power:.0}");
-        cx = draw_tabular_slot_unit_baseline(
+        cx = draw_tabular_value_and_unit(
             &p_num,
             "W",
             cx,
-            val_digit_w * 3.0,
             val_base_y,
             T_VAL,
             FONT_COND_BOLD,
@@ -1789,11 +1704,10 @@ impl HudRenderer {
         ) + gap;
 
         // 2. W/kg
-        cx = draw_tabular_slot_unit_baseline(
+        cx = draw_tabular_value_and_unit(
             &wkg_num,
             "W/kg",
             cx,
-            sub_digit_w * 3.0 + sub_dot_w,
             meta_base_y,
             T_SUB,
             FONT_COND_SEMI,
@@ -1803,11 +1717,10 @@ impl HudRenderer {
         ) + gap;
 
         // 3. Virtual speed
-        cx = draw_tabular_slot_unit_baseline(
+        cx = draw_tabular_value_and_unit(
             &format!("{virt_speed:.1}"),
             speed_unit,
             cx,
-            sub_digit_w * 3.0 + sub_dot_w,
             meta_base_y,
             T_SUB,
             FONT_COND_SEMI,
@@ -1817,11 +1730,10 @@ impl HudRenderer {
         ) + gap;
 
         // 4. Grade with muted `%`
-        cx = draw_tabular_slot_unit_baseline(
+        cx = draw_tabular_value_and_unit(
             &format!("{:+.1}", clean_signed_tenth(display_grade)),
             "%",
             cx,
-            sub_digit_w * 3.0 + sub_dot_w,
             meta_base_y,
             T_SUB,
             FONT_COND_SEMI,
@@ -1831,11 +1743,10 @@ impl HudRenderer {
         ) + gap;
 
         // 5. Heart rate
-        cx = draw_tabular_slot_unit_baseline(
+        cx = draw_tabular_value_and_unit(
             &hr_num,
             "bpm",
             cx,
-            sub_digit_w * 3.0,
             meta_base_y,
             T_SUB,
             FONT_COND_SEMI,
@@ -1856,14 +1767,30 @@ impl HudRenderer {
     }
 }
 
-/// Draw tabular `value` right-aligned inside `max(min_slot_w, val_w)` + muted `unit` locked
-/// to `baseline_y`, returning the end X coordinate.
+/// Return `(unit_x, end_x)` for a left-aligned tabular `value` followed by `unit` with `gap_x`.
+#[inline]
+fn tabular_value_unit_positions(
+    x: f32,
+    val_w: f32,
+    gap_x: f32,
+    unit_w: f32,
+    has_unit: bool,
+) -> (f32, f32) {
+    if has_unit {
+        let unit_x = x + val_w + gap_x;
+        (unit_x, unit_x + unit_w)
+    } else {
+        (x + val_w, x + val_w)
+    }
+}
+
+/// Draw tabular `value` left-aligned at `x` + muted `unit` immediately after its actual
+/// tabular advance width, locked to `baseline_y`, returning the end X coordinate.
 #[allow(clippy::too_many_arguments)]
-fn draw_tabular_slot_unit_baseline(
+fn draw_tabular_value_and_unit(
     value: &str,
     unit: &str,
     x: f32,
-    min_slot_w: f32,
     baseline_y: f32,
     val_size: f32,
     val_font: i32,
@@ -1871,61 +1798,38 @@ fn draw_tabular_slot_unit_baseline(
     val_rgba: u32,
     gap_hu: f32,
 ) -> f32 {
-    let digit_w = tabular_digit_slot_w(val_size, val_font, aspect);
-    let val_w = tabular_advance_width(value, val_size, val_font, aspect, digit_w);
-    let slot_w = min_slot_w.max(val_w);
-    draw_tabular_text(
+    let val_w = draw_tabular_text(
         value,
-        x + slot_w,
+        x,
         text_y_for_baseline(baseline_y, val_size),
         val_size,
         val_rgba,
-        ALIGN_RIGHT,
+        ALIGN_LEFT,
         val_font,
         aspect,
     );
-    let mut end_x = x + slot_w;
-    if !unit.is_empty() {
-        end_x += hu_to_x(gap_hu, aspect);
+    let has_unit = !unit.is_empty();
+    let gap_x = if has_unit {
+        hu_to_x(gap_hu, aspect)
+    } else {
+        0.0
+    };
+    let unit_w = if has_unit {
+        measure_text(unit, T_UNIT, FONT_COND_SEMI, aspect)
+    } else {
+        0.0
+    };
+    let (unit_x, end_x) = tabular_value_unit_positions(x, val_w, gap_x, unit_w, has_unit);
+    if has_unit {
         draw_text_font(
             unit,
-            end_x,
+            unit_x,
             text_y_for_baseline(baseline_y, T_UNIT),
             T_UNIT,
             C_MUTED,
             ALIGN_LEFT,
             FONT_COND_SEMI,
         );
-        end_x += measure_text(unit, T_UNIT, FONT_COND_SEMI, aspect);
-    }
-    end_x
-}
-
-/// Draw tabular `value` (`T_SUB`) + muted `unit` (`T_SUB`) aligned to `baseline_y`, returning end X.
-fn draw_value_with_muted_unit_baseline(
-    value: &str,
-    unit: &str,
-    x: f32,
-    baseline_y: f32,
-    aspect: f32,
-    val_rgba: u32,
-    gap_hu: f32,
-) -> f32 {
-    let ty = text_y_for_baseline(baseline_y, T_SUB);
-    let mut end_x = x + draw_tabular_text(
-        value,
-        x,
-        ty,
-        T_SUB,
-        val_rgba,
-        ALIGN_LEFT,
-        FONT_COND_SEMI,
-        aspect,
-    );
-    if !unit.is_empty() {
-        end_x += hu_to_x(gap_hu, aspect);
-        draw_text_font(unit, end_x, ty, T_SUB, C_MUTED, ALIGN_LEFT, FONT_COND_SEMI);
-        end_x += measure_text(unit, T_SUB, FONT_COND_SEMI, aspect);
     }
     end_x
 }
@@ -2373,62 +2277,16 @@ fn draw_metric_cell_tight(
         FONT_COND_SEMI,
     );
     let base_y = baseline_from_cap_top(val_cap_y, T_VAL);
-    let vw = draw_tabular_text(
-        value,
-        x,
-        text_y_for_cap_top(val_cap_y, T_VAL),
-        T_VAL,
-        value_rgba,
-        ALIGN_LEFT,
-        FONT_COND_BOLD,
-        aspect,
-    );
-    if !unit.is_empty() {
-        draw_text_font(
-            unit,
-            x + vw + hu_to_x(unit_gap_hu, aspect),
-            text_y_for_baseline(base_y, T_UNIT),
-            T_UNIT,
-            C_MUTED,
-            ALIGN_LEFT,
-            FONT_COND_SEMI,
-        );
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn draw_metric_cell_right_slot(
-    x: f32,
-    lbl_cap_y: f32,
-    val_cap_y: f32,
-    aspect: f32,
-    label: &str,
-    value: &str,
-    unit: &str,
-    min_slot_w: f32,
-    value_rgba: u32,
-) {
-    draw_text_font(
-        label,
-        x,
-        text_y_for_cap_top(lbl_cap_y, T_LABEL),
-        T_LABEL,
-        C_MUTED,
-        ALIGN_LEFT,
-        FONT_COND_SEMI,
-    );
-    let base_y = baseline_from_cap_top(val_cap_y, T_VAL);
-    draw_tabular_slot_unit_baseline(
+    draw_tabular_value_and_unit(
         value,
         unit,
         x,
-        min_slot_w,
         base_y,
         T_VAL,
         FONT_COND_BOLD,
         aspect,
         value_rgba,
-        UNIT_GAP_HU,
+        unit_gap_hu,
     );
 }
 
@@ -2452,14 +2310,11 @@ fn draw_speed_cell(
         FONT_COND_SEMI,
     );
     let base_y = baseline_from_cap_top(val_cap_y, T_VAL);
-    let val_digit_w = tabular_digit_slot_w(T_VAL, FONT_COND_BOLD, aspect);
-    let val_dot_w = measure_text(".", T_VAL, FONT_COND_BOLD, aspect);
     let val_str = format!("{virt_speed:.1}");
-    let mut cx = draw_tabular_slot_unit_baseline(
+    let mut cx = draw_tabular_value_and_unit(
         &val_str,
         unit,
         x,
-        val_digit_w * 3.0 + val_dot_w,
         base_y,
         T_VAL,
         FONT_COND_BOLD,
@@ -2469,13 +2324,10 @@ fn draw_speed_cell(
     );
     if let Some(actual) = ingame_speed {
         cx += hu_to_x(INLINE_SUB_GAP_HU, aspect);
-        let sub_digit_w = tabular_digit_slot_w(T_SUB, FONT_COND_SEMI, aspect);
-        let sub_dot_w = measure_text(".", T_SUB, FONT_COND_SEMI, aspect);
-        draw_tabular_slot_unit_baseline(
+        draw_tabular_value_and_unit(
             &format!("{actual:.1}"),
             "GAME",
             cx,
-            sub_digit_w * 2.0 + sub_dot_w,
             base_y,
             T_SUB,
             FONT_COND_SEMI,
@@ -2639,13 +2491,10 @@ fn draw_route_dist_cell(
     );
 
     let base_y = baseline_from_cap_top(val_cap_y, T_VAL);
-    let val_digit_w = tabular_digit_slot_w(T_VAL, FONT_COND_BOLD, layout.aspect);
-    let val_dot_w = measure_text(".", T_VAL, FONT_COND_BOLD, layout.aspect);
-    let mut cx = draw_tabular_slot_unit_baseline(
+    let mut cx = draw_tabular_value_and_unit(
         &display.done_text,
         display.unit_text,
         layout.content_x,
-        val_digit_w * 3.0 + val_dot_w,
         base_y,
         T_VAL,
         FONT_COND_BOLD,
@@ -2655,13 +2504,10 @@ fn draw_route_dist_cell(
     );
     cx += hu_to_x(INLINE_SUB_GAP_HU, layout.aspect);
 
-    let sub_digit_w = tabular_digit_slot_w(T_SUB, FONT_COND_SEMI, layout.aspect);
-    let sub_dot_w = measure_text(".", T_SUB, FONT_COND_SEMI, layout.aspect);
-    draw_tabular_slot_unit_baseline(
+    draw_tabular_value_and_unit(
         &display.rem_text,
         "LEFT",
         cx,
-        sub_digit_w * 3.0 + sub_dot_w,
         base_y,
         T_SUB,
         FONT_COND_SEMI,
@@ -3067,6 +2913,28 @@ mod tests {
         assert!((w_p - w_n).abs() < 1e-6);
         assert!((w_p - (3.0 * digit_w + 0.2266)).abs() < 1e-6);
         assert!((g_p[2].slot_w - 0.2266).abs() < 1e-6);
+
+        // Natural flow places units right after actual tabular advance width (no phantom 3rd digit),
+        // while equal-length numbers ("111" vs "488") still share the exact same width.
+        let x0 = 0.12;
+        let gap = UNIT_GAP_HU;
+        let w_unit = 0.015;
+        let (_, w_98) = tabular_glyph_positions("98", digit_w, bahnschrift);
+        let (u98_x, end98_x) = tabular_value_unit_positions(x0, w_98, gap, w_unit, true);
+        assert!((u98_x - (x0 + 2.0 * digit_w + gap)).abs() < 1e-6);
+        assert!(
+            (u98_x - (x0 + 3.0 * digit_w + gap)).abs() > digit_w * 0.5,
+            "98 W must not reserve a phantom 3rd digit slot"
+        );
+        assert!((end98_x - (u98_x + w_unit)).abs() < 1e-6);
+        let (u111_x, _) = tabular_value_unit_positions(x0, w_narrow, gap, w_unit, true);
+        let (u488_x, _) = tabular_value_unit_positions(x0, w_wide, gap, w_unit, true);
+        assert!((u111_x - u488_x).abs() < 1e-6);
+        assert!((u111_x - (x0 + 3.0 * digit_w + gap)).abs() < 1e-6);
+        assert_eq!(
+            tabular_value_unit_positions(x0, w_98, gap, w_unit, false),
+            (x0 + w_98, x0 + w_98)
+        );
     }
 
     #[test]
@@ -3341,23 +3209,17 @@ mod tests {
                 let layout = HudLayout::compute(aspect, mode);
                 let col_w = layout.col_mid_x - hu_to_x(CELL_MID_GAP_HU, layout.aspect) - layout.content_x;
                 let val_d_hu = estimate_text_width_hu("4", T_VAL);
-                let val_dot_hu = estimate_text_width_hu(".", T_VAL);
                 let sub_d_hu = estimate_text_width_hu("4", T_SUB);
-                let sub_dot_hu = estimate_text_width_hu(".", T_SUB);
                 let mut buf = [0u8; 4];
                 for rt in &routes {
                     for imperial in [false, true] {
                         let d = format_route_dist(rt, imperial);
-                        let done_w = (val_d_hu * 3.0 + val_dot_hu).max(tabular_advance_width_with(
-                            &d.done_text,
-                            val_d_hu,
-                            |ch| estimate_text_width_hu(ch.encode_utf8(&mut buf), T_VAL),
-                        ));
-                        let rem_w = (sub_d_hu * 3.0 + sub_dot_hu).max(tabular_advance_width_with(
-                            &d.rem_text,
-                            sub_d_hu,
-                            |ch| estimate_text_width_hu(ch.encode_utf8(&mut buf), T_SUB),
-                        ));
+                        let done_w = tabular_advance_width_with(&d.done_text, val_d_hu, |ch| {
+                            estimate_text_width_hu(ch.encode_utf8(&mut buf), T_VAL)
+                        });
+                        let rem_w = tabular_advance_width_with(&d.rem_text, sub_d_hu, |ch| {
+                            estimate_text_width_hu(ch.encode_utf8(&mut buf), T_SUB)
+                        });
                         let val_w = done_w / layout.aspect
                             + hu_to_x(UNIT_GAP_HU, layout.aspect)
                             + estimate_text_width_hu(d.unit_text, T_UNIT) / layout.aspect
